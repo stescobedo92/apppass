@@ -1,3 +1,4 @@
+pub mod error;
 pub mod keyring;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]

@@ -200,6 +200,23 @@ Auto-lock set to 60 seconds.
 
 ---
 
+### 🚦 **Exit Codes**
+
+Results are written to standard output and errors to standard error, so `apppass` can be used
+safely in scripts:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `1` | The credential store failed |
+| `2` | Invalid command line |
+| `3` | No password is stored for that application |
+| `4` | A password already exists for that application |
+| `5` | Invalid value |
+| `6` | A file could not be read or written |
+
+---
+
 ### 🖥️ **Interactive TUI Mode**
 
 Launch the interactive terminal user interface (requires `tui` feature):

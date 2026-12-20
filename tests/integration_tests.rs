@@ -40,9 +40,15 @@ impl Sandbox {
 
     /// Runs `apppass` with the given arguments against this sandbox's store.
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(&[], args)
+    }
+
+    /// Like [`Sandbox::run`], with extra environment variables (used to emulate store failures).
+    fn run_with_env(&self, env: &[(&str, &str)], args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_apppass"))
             .args(args)
             .env("APPPASS_TEST_STORE", self.dir.join("store"))
+            .envs(env.iter().copied())
             .output()
             .expect("failed to execute apppass")
     }
@@ -56,6 +62,14 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// Extracts the password from output shaped like "Application Name: xxx\nPassword: yyy".
@@ -241,4 +255,69 @@ fn test_store_build_refuses_to_run_without_a_store_directory() {
 
     assert!(!output.status.success(), "a test-store build must never fall back to the real keyring");
     assert!(String::from_utf8_lossy(&output.stderr).contains("APPPASS_TEST_STORE"));
+}
+
+// --- Errors: exit codes, the error channel and truthful messages --------------------------
+
+#[test]
+fn getting_a_missing_entry_fails_on_stderr_with_the_not_found_code() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--get", "nope"]);
+
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout_of(&output), "", "nothing a script could mistake for a password");
+    assert!(stderr_of(&output).contains("nope"));
+}
+
+#[test]
+fn creating_a_duplicate_fails_with_the_already_exists_code() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run(&["--app", "gmail"]);
+
+    assert_eq!(output.status.code(), Some(4));
+    assert!(stderr_of(&output).contains("already exists"));
+}
+
+#[test]
+fn deleting_and_updating_a_missing_entry_fail_with_the_not_found_code() {
+    let sandbox = Sandbox::new();
+
+    assert_eq!(sandbox.run(&["--delete", "nope"]).status.code(), Some(3));
+    assert_eq!(sandbox.run(&["--update", "nope"]).status.code(), Some(3));
+}
+
+#[test]
+fn a_store_failure_is_reported_as_such_and_not_as_a_duplicate() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run_with_env(&[("APPPASS_TEST_DENY_READS_OF", "apppass")], &["--app", "gmail"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("credential store"), "stderr={stderr}");
+    assert!(!stderr.contains("already exists"), "stderr={stderr}");
+}
+
+#[test]
+fn exporting_to_an_unwritable_path_fails_with_the_file_code_and_names_the_path() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let unwritable = sandbox.file("missing-dir/export.csv");
+
+    let output = sandbox.run(&["--export", &unwritable]);
+
+    assert_eq!(output.status.code(), Some(6));
+    assert!(stderr_of(&output).contains("missing-dir"));
+}
+
+#[test]
+fn importing_a_missing_file_fails_with_the_file_code() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--import", &sandbox.file("does-not-exist.csv")]);
+
+    assert_eq!(output.status.code(), Some(6));
 }

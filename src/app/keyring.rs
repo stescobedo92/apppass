@@ -1,8 +1,7 @@
-#[warn(unused_imports)]
-
-use keyring::Error as KeyringError;
-use std::collections::{HashSet};
+use crate::app::error::{for_entry, AppError, AppResult};
 use crate::app::{APP_INDEX, APP_SERVICE};
+use keyring::Error as KeyringError;
+use std::collections::HashSet;
 
 /// Saves the given password to the keyring for the specified application.
 ///
@@ -11,14 +10,10 @@ use crate::app::{APP_INDEX, APP_SERVICE};
 /// * `app_name` - The name of the application.
 /// * `password` - The password to save.
 ///
-/// # Returns
-///
-/// * `Result<(), KeyringError>` - Returns `Ok(())` if the password is saved successfully, otherwise returns a `KeyringError`.
-pub fn save_to_keyring(app_name: &str, password: &str) -> Result<(), KeyringError> {
-    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
-    entry.set_password(password)?;
-    update_index(app_name, true)?;
-    Ok(())
+pub fn save_to_keyring(app_name: &str, password: &str) -> AppResult<()> {
+    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
+    entry.set_password(password).map_err(AppError::Store)?;
+    update_index(app_name, true)
 }
 
 /// Retrieves the password from the keyring for the specified application.
@@ -27,12 +22,13 @@ pub fn save_to_keyring(app_name: &str, password: &str) -> Result<(), KeyringErro
 ///
 /// * `app_name` - The name of the application.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Result<String, KeyringError>` - Returns the password as a `String` if found, otherwise returns a `KeyringError`.
-pub fn get_from_keyring(app_name: &str) -> Result<String, KeyringError> {
-    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
-    entry.get_password()
+/// [`AppError::NotFound`] if nothing is stored under `app_name`; [`AppError::Store`] if the
+/// credential store could not be read.
+pub fn get_from_keyring(app_name: &str) -> AppResult<String> {
+    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
+    entry.get_password().map_err(for_entry(app_name))
 }
 
 /// Deletes the password from the keyring for the specified application.
@@ -41,12 +37,12 @@ pub fn get_from_keyring(app_name: &str) -> Result<String, KeyringError> {
 ///
 /// * `app_name` - The name of the application.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Result<(), KeyringError>` - Returns `Ok(())` if the password is deleted successfully, otherwise returns a `KeyringError`.
-pub fn delete_from_keyring(app_name: &str) -> Result<(), KeyringError> {
-    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
-    entry.delete_credential()?;
+/// [`AppError::NotFound`] if nothing is stored under `app_name`.
+pub fn delete_from_keyring(app_name: &str) -> AppResult<()> {
+    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
+    entry.delete_credential().map_err(for_entry(app_name))?;
     update_index(app_name, false)?;
     
     // Also delete type metadata if it exists
@@ -69,10 +65,7 @@ pub fn delete_from_keyring(app_name: &str) -> Result<(), KeyringError> {
 /// * `app_name` - The name of the application to add or remove from the index.
 /// * `add` - A boolean indicating whether to add (`true`) or remove (`false`) the application name.
 ///
-/// # Returns
-///
-/// * `Result<(), KeyringError>` - Returns `Ok(())` if the index is updated successfully, otherwise returns a `KeyringError`.
-fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
+fn update_index(app_name: &str, add: bool) -> AppResult<()> {
     // Skip if app_name is a metadata key (shouldn't be in index anyway)
     if app_name == crate::app::PASSWORD_LENGTH_KEY 
         || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
@@ -81,9 +74,9 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
         return Ok(());
     }
 
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX)?;
-    
-    // Read current index with retry logic for race conditions
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
+
+    // Read the current index
     let mut index: HashSet<String> = match entry.get_password() {
         Ok(data) => {
             // Parse and filter in one pass for efficiency
@@ -103,7 +96,7 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
                 .collect()
         }
         Err(KeyringError::NoEntry) => HashSet::new(),
-        Err(e) => return Err(e),
+        Err(e) => return Err(AppError::Store(e)),
     };
 
     // Update index
@@ -125,7 +118,7 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
     real_entries.sort(); // Sort for deterministic output
     
     let updated_index = real_entries.join(",");
-    entry.set_password(&updated_index)
+    entry.set_password(&updated_index).map_err(AppError::Store)
 }
 
 /// Lists all applications stored in the keyring along with their passwords.
@@ -140,50 +133,50 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
 /// This function will panic if it fails to access the keyring or retrieve
 /// the index of applications.
 #[allow(dead_code)]
-pub fn show_list_applications() {
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX);
-    match entry {
-        Ok(index_entry) => match index_entry.get_password() {
-            Ok(data) => {
-                let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-                let mut has_any_passwords = false;
-                
-                for app_name in app_names {
-                    // Skip metadata entries and internal index
-                    if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                        || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                        || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                        || app_name == APP_INDEX {
-                        continue;
-                    }
-                    
-                    // Verify password exists before displaying
-                    match get_from_keyring(app_name) {
-                        Ok(password) => {
-                            println!("Application Name: {}", app_name);
-                            println!("Password: {}", password);
-                            println!();
-                            has_any_passwords = true;
-                        }
-                        Err(_) => {
-                            // Orphaned entry - remove from index silently
-                            // Don't show error to user, just clean it up
-                            let _ = update_index(app_name, false);
-                        }
-                    }
-                }
-                
-                if !has_any_passwords {
-                    println!("No applications stored.");
-                }
+pub fn show_list_applications() -> AppResult<()> {
+    let index_entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
+    let data = match index_entry.get_password() {
+        Ok(data) => data,
+        Err(KeyringError::NoEntry) => {
+            println!("No applications stored.");
+            return Ok(());
+        }
+        Err(e) => return Err(AppError::Store(e)),
+    };
+
+    let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
+    let mut has_any_passwords = false;
+
+    for app_name in app_names {
+        // Skip metadata entries and internal index
+        if app_name == crate::app::PASSWORD_LENGTH_KEY
+            || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
+            || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
+            || app_name == APP_INDEX
+        {
+            continue;
+        }
+
+        // Verify password exists before displaying
+        match get_from_keyring(app_name) {
+            Ok(password) => {
+                println!("Application Name: {}", app_name);
+                println!("Password: {}", password);
+                println!();
+                has_any_passwords = true;
             }
-            Err(KeyringError::NoEntry) => {
-                println!("No applications stored.");
+            Err(_) => {
+                // Orphaned entry - remove from index silently
+                // Don't show error to user, just clean it up
+                let _ = update_index(app_name, false);
             }
-            Err(e) => eprintln!("Failed to retrieve index: {}", e),
-        },
-        Err(e) => eprintln!("Failed to access index: {}", e),
+        }
     }
+
+    if !has_any_passwords {
+        println!("No applications stored.");
+    }
+    Ok(())
 }
 
 /// Sets the type of password (auto-generated or custom) for tracking purposes.
@@ -193,14 +186,10 @@ pub fn show_list_applications() {
 /// * `app_name` - The name of the application.
 /// * `password_type` - The type of password: "auto" or "custom".
 ///
-/// # Returns
-///
-/// * `Result<(), KeyringError>` - Returns `Ok(())` if successful.
-pub fn set_password_type(app_name: &str, password_type: &str) -> Result<(), KeyringError> {
+pub fn set_password_type(app_name: &str, password_type: &str) -> AppResult<()> {
     let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    let entry = crate::app::store::entry(APP_SERVICE, &type_key)?;
-    entry.set_password(password_type)?;
-    Ok(())
+    let entry = crate::app::store::entry(APP_SERVICE, &type_key).map_err(AppError::Store)?;
+    entry.set_password(password_type).map_err(AppError::Store)
 }
 
 /// Gets the type of password for a given application.
@@ -575,8 +564,7 @@ mod tests {
         
         save_to_keyring(test_app, "password").unwrap();
         
-        // Should not panic
-        show_list_applications();
+        show_list_applications().unwrap();
         
         cleanup_test_entry(test_app);
     }

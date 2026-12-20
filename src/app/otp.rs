@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::thread;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
+use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{save_to_keyring, delete_from_keyring, set_password_type};
 use crate::app::{APP_SERVICE, APP_INDEX, OTP_EXPIRY_SUFFIX, PASSWORD_TYPE_SUFFIX, PASSWORD_LENGTH_KEY};
 
@@ -13,14 +14,10 @@ use crate::app::{APP_SERVICE, APP_INDEX, OTP_EXPIRY_SUFFIX, PASSWORD_TYPE_SUFFIX
 ///
 /// * `app_name` - The name of the application.
 /// * `expiry_timestamp` - Unix timestamp when the OTP expires.
-fn save_otp_expiry(app_name: &str, expiry_timestamp: u64) -> Result<(), String> {
+fn save_otp_expiry(app_name: &str, expiry_timestamp: u64) -> AppResult<()> {
     let expiry_key = format!("{}{}", app_name, OTP_EXPIRY_SUFFIX);
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &expiry_key) {
-        entry.set_password(&expiry_timestamp.to_string())
-            .map_err(|e| format!("Failed to save OTP expiry: {}", e))
-    } else {
-        Err("Failed to create keyring entry for OTP expiry".to_string())
-    }
+    let entry = crate::app::store::entry(APP_SERVICE, &expiry_key).map_err(AppError::Store)?;
+    entry.set_password(&expiry_timestamp.to_string()).map_err(AppError::Store)
 }
 
 /// Gets the expiry timestamp for an OTP.
@@ -59,9 +56,9 @@ fn delete_otp_expiry(app_name: &str) {
 /// # Arguments
 ///
 /// * `app_name` - The name of the application.
-pub fn delete_otp(app_name: &str) -> Result<(), String> {
+pub fn delete_otp(app_name: &str) -> AppResult<()> {
     // Delete the OTP itself
-    delete_from_keyring(app_name).map_err(|e| format!("Failed to delete OTP: {}", e))?;
+    delete_from_keyring(app_name)?;
     // Delete the expiry metadata
     delete_otp_expiry(app_name);
     Ok(())
@@ -134,16 +131,16 @@ pub fn cleanup_expired_otps() {
 /// * `ttl_seconds` - The time-to-live for the OTP in seconds.
 /// * `length` - The length of the OTP to generate.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Result<String, String>` - Returns the generated OTP on success, or an error message on failure.
+/// [`AppError::Store`] if the credential store could not save the OTP.
 ///
 /// # Behavior
 ///
 /// The OTP is saved to the system keyring along with its expiry timestamp. A background thread
 /// is spawned to delete it after the TTL expires. If the program exits before the TTL expires,
 /// the OTP will be cleaned up on next startup via `cleanup_expired_otps()`.
-pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> Result<String, String> {
+pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
     let otp: String = thread_rng()
         .sample_iter(&Alphanumeric)
         .take(length)
@@ -153,37 +150,34 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> Result<S
     // Calculate expiry timestamp
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| format!("Failed to get current time: {}", e))?
+        .unwrap_or(Duration::from_secs(0))
         .as_secs();
     let expiry_timestamp = now + ttl_seconds;
 
     // Save OTP to keyring
-    match save_to_keyring(app_name, &otp) {
-        Ok(_) => {
-            // Mark as auto-generated (OTP type)
-            if let Err(e) = set_password_type(app_name, "auto") {
-                eprintln!("Warning: Failed to set password type for OTP: {}", e);
-            }
-            
-            // Save expiry timestamp
-            if let Err(e) = save_otp_expiry(app_name, expiry_timestamp) {
-                eprintln!("Warning: Failed to save OTP expiry: {}", e);
-            }
-            
-            // Spawn a background thread to delete the OTP after TTL expires
-            let app_name_owned = app_name.to_string();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(ttl_seconds));
-                // Attempt to delete the OTP from keyring
-                if let Err(e) = delete_otp(&app_name_owned) {
-                    eprintln!("Warning: Failed to auto-delete OTP for '{}': {}", app_name_owned, e);
-                }
-            });
+    save_to_keyring(app_name, &otp)?;
 
-            Ok(otp)
-        }
-        Err(e) => Err(format!("Failed to save OTP to keyring: {}", e)),
+    // Mark as auto-generated (OTP type)
+    if let Err(e) = set_password_type(app_name, "auto") {
+        eprintln!("Warning: Failed to set password type for OTP: {}", e);
     }
+
+    // Save expiry timestamp
+    if let Err(e) = save_otp_expiry(app_name, expiry_timestamp) {
+        eprintln!("Warning: Failed to save OTP expiry: {}", e);
+    }
+
+    // Spawn a background thread to delete the OTP after TTL expires
+    let app_name_owned = app_name.to_string();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(ttl_seconds));
+        // Attempt to delete the OTP from keyring
+        if let Err(e) = delete_otp(&app_name_owned) {
+            eprintln!("Warning: Failed to auto-delete OTP for '{}': {}", app_name_owned, e);
+        }
+    });
+
+    Ok(otp)
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ mod ui;
 use clap::{Arg, ArgAction, Command};
 
 #[cfg(feature = "console")]
+use crate::app::error::{AppError, AppResult};
+#[cfg(feature = "console")]
 use crate::app::keyring::show_list_applications;
 #[cfg(feature = "console")]
 use crate::app::keyring::cleanup_orphaned_index;
@@ -21,35 +23,57 @@ use crate::app::password::{delete_password, export_passwords, generate_memorizab
                            generate_save_safety_password, get_password_for_specify_app,
                            import_passwords, update_password, update_password_regenerate};
 
+/// Shown at the end of `--help`.
+#[cfg(feature = "console")]
+const EXIT_CODES_HELP: &str = "Exit codes:\n  \
+    0  success\n  \
+    1  the credential store failed\n  \
+    2  invalid command line\n  \
+    3  no password is stored for that application\n  \
+    4  a password already exists for that application\n  \
+    5  invalid value\n  \
+    6  a file could not be read or written";
+
 fn main() {
+    std::process::exit(run());
+}
+
+/// Runs the application and returns the process exit code.
+fn run() -> i32 {
     #[cfg(feature = "console")]
-    run_cli();
-    
+    {
+        run_cli()
+    }
+
     #[cfg(all(not(feature = "console"), feature = "tui"))]
     {
-        if let Err(e) = ui::run_tui() {
-            eprintln!("Error running UI: {}", e);
-            std::process::exit(1);
+        match ui::run_tui() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error running UI: {}", e);
+                1
+            }
         }
     }
-    
+
     #[cfg(all(not(feature = "console"), not(feature = "tui")))]
     {
         eprintln!("No features enabled. Please enable 'console' or 'tui' feature.");
-        std::process::exit(1);
+        1
     }
 }
 
 #[cfg(feature = "console")]
-fn run_cli() {
+fn run_cli() -> i32 {
     // Cleanup at startup
     cleanup_orphaned_index();
     cleanup_expired_otps();
-    
+
     let apppass = Command::new("apppass")
         .version(env!("CARGO_PKG_VERSION"))
         .author("Sergio Triana Escobedo")
         .about("Generate secure passwords for your applications.")
+        .after_help(EXIT_CODES_HELP)
         .arg(
             Arg::new("app")
                 .short('a')
@@ -162,88 +186,84 @@ fn run_cli() {
     // If interactive flag is set, launch the interactive console menu
     if *apppass.get_one::<bool>("interactive").unwrap_or(&false) {
         run_interactive_console();
-        return;
+        return 0;
     }
 
     // If UI flag is set, launch the interactive TUI
     #[cfg(feature = "tui")]
     if *apppass.get_one::<bool>("ui").unwrap_or(&false) {
-        if let Err(e) = ui::run_tui() {
-            eprintln!("Error running UI: {}", e);
-            std::process::exit(1);
-        }
-        return;
+        return match ui::run_tui() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error running UI: {}", e);
+                1
+            }
+        };
     }
 
-    if let Some(name) = apppass.get_one::<String>("app") {
-        let length = apppass
-            .get_one::<String>("length")
-            .and_then(|l| l.parse::<usize>().ok());
-        match generate_save_safety_password(name, length) {
-            Ok(_) => println!("Password saved securely for '{}'.", name),
-            Err(_) => eprintln!("Password already exists for '{}'. Use update to change it.", name),
+    match execute(&apppass) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            error.exit_code()
         }
+    }
+}
+
+/// Runs the actions requested on the command line, stopping at the first one that fails.
+/// Results go to standard output; the caller reports the error on standard error.
+#[cfg(feature = "console")]
+fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
+    let length = apppass
+        .get_one::<String>("length")
+        .and_then(|l| l.parse::<usize>().ok());
+
+    if let Some(name) = apppass.get_one::<String>("app") {
+        generate_save_safety_password(name, length)?;
+        println!("Password saved securely for '{}'.", name);
     }
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
-        show_list_applications();
+        show_list_applications()?;
     }
 
     if let Some(name) = apppass.get_one::<String>("get") {
-        match get_password_for_specify_app(name) {
-            Ok(password) => {
-                println!("Application Name: {}", name);
-                println!("Password: {}", password);
-            }
-            Err(_) => println!("No password found for '{}'.", name),
-        }
+        let password = get_password_for_specify_app(name)?;
+        println!("Application Name: {}", name);
+        println!("Password: {}", password);
     }
 
     if let Some(name) = apppass.get_one::<String>("delete") {
-        match delete_password(name) {
-            Ok(_) => println!("Password for '{}' deleted successfully.", name),
-            Err(_) => println!("No password found for '{}'.", name),
-        }
+        delete_password(name)?;
+        println!("Password for '{}' deleted successfully.", name);
     }
 
     // Update command - regenerates a new secure password
     if let Some(name) = apppass.get_one::<String>("update") {
-        let length = apppass
-            .get_one::<String>("length")
-            .and_then(|l| l.parse::<usize>().ok());
-        match update_password_regenerate(name, length) {
-            Ok(new_password) => {
-                println!("Password updated successfully for '{}'.", name);
-                println!("New Password: {}", new_password);
-            }
-            Err(_) => eprintln!("No password found for '{}'. Use -a/--app to create a new password.", name),
-        }
+        let new_password = update_password_regenerate(name, length)?;
+        println!("Password updated successfully for '{}'.", name);
+        println!("New Password: {}", new_password);
     }
 
     // Update custom command - uses user-provided password
     if let Some(name) = apppass.get_one::<String>("update-custom") {
-        if let Some(new_pass) = apppass.get_one::<String>("password") {
-            match update_password(name, new_pass) {
-                Ok(_) => println!("Password updated successfully for '{}'.", name),
-                Err(_) => eprintln!("No password found for '{}'. Use -a/--app to create a new password.", name),
-            }
-        } else {
-            eprintln!("Error: --update-custom requires --password/-p to specify the new password.");
-        }
+        let new_pass = apppass.get_one::<String>("password").ok_or_else(|| {
+            AppError::InvalidInput(
+                "--update-custom requires --password/-p to specify the new password".to_string(),
+            )
+        })?;
+        update_password(name, new_pass)?;
+        println!("Password updated successfully for '{}'.", name);
     }
 
     if let Some(path) = apppass.get_one::<String>("export") {
-        match export_passwords(path) {
-            Ok(_) => println!("Passwords exported to '{}'.", path),
-            Err(_) => eprintln!("Failed to export passwords to '{}'.", path),
-        }
+        export_passwords(path)?;
+        println!("Passwords exported to '{}'.", path);
     }
 
     if let Some(path) = apppass.get_one::<String>("import") {
-        match import_passwords(path) {
-            Ok(_) => println!("Passwords imported from '{}'.", path),
-            Err(_) => eprintln!("Failed to import passwords from '{}'.", path),
-        }
+        import_passwords(path)?;
+        println!("Passwords imported from '{}'.", path);
     }
 
     if let Some(name) = apppass.get_one::<String>("otp") {
@@ -251,35 +271,31 @@ fn run_cli() {
             .get_one::<String>("ttl")
             .and_then(|t| t.parse::<u64>().ok())
             .unwrap_or(300);
-        
+
         // Load password length from keyring, default to 30
         let password_length = crate::app::keyring::get_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(30);
-        
-        match generate_otp(name, ttl, password_length) {
-            Ok(otp) => {
-                println!("OTP generated and saved for '{}'", name);
-                println!("Temporary Password: {}", otp);
-                println!("Expires in: {} seconds", ttl);
-                println!("\nThis password will be automatically deleted from the keyring after {} seconds.", ttl);
-            }
-            Err(e) => eprintln!("Failed to generate OTP: {}", e),
-        }
+
+        let otp = generate_otp(name, ttl, password_length)?;
+        println!("OTP generated and saved for '{}'", name);
+        println!("Temporary Password: {}", otp);
+        println!("Expires in: {} seconds", ttl);
+        println!("\nThis password will be automatically deleted from the keyring after {} seconds.", ttl);
     }
 
     if let Some(name) = apppass.get_one::<String>("memorizable") {
-        match generate_memorizable_password(name) {
-            Ok(_) => println!("Memorizable password saved for '{}'.", name),
-            Err(_) => eprintln!("Password already exists for '{}'. Use update to change it.", name),
-        }
+        generate_memorizable_password(name)?;
+        println!("Memorizable password saved for '{}'.", name);
     }
 
     if let Some(lock_time) = apppass.get_one::<String>("lock") {
         let timeout = lock_time.parse::<u64>().unwrap_or(60);
         start_auto_lock(timeout);
     }
+
+    Ok(())
 }
 
 /// Helper function to read a line from stdin
@@ -388,7 +404,7 @@ fn run_interactive_console() {
                 
                 match generate_save_safety_password(&app_name, length) {
                     Ok(_) => println!("✓ Password saved for '{}'", app_name),
-                    Err(_) => println!("✗ Password already exists for '{}'", app_name),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "2" => {
@@ -418,7 +434,9 @@ fn run_interactive_console() {
                     continue;
                 }
                 println!("\n--- Stored Passwords ---");
-                show_list_applications();
+                if let Err(e) = show_list_applications() {
+                    println!("✗ Error: {}", e);
+                }
             }
             "4" => {
                 if !crate::app::keyring::has_any_passwords() {
@@ -431,7 +449,7 @@ fn run_interactive_console() {
                         println!("Application: {}", app_name);
                         println!("Password: {}", password);
                     }
-                    Err(_) => println!("✗ No password found for '{}'", app_name),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "5" => {
@@ -452,7 +470,7 @@ fn run_interactive_console() {
                         println!("✓ Password updated for '{}'", app_name);
                         println!("New Password: {}", new_password);
                     }
-                    Err(_) => println!("✗ No password found for '{}'", app_name),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "6" => {
@@ -469,7 +487,7 @@ fn run_interactive_console() {
                 
                 match update_password(&app_name, &password) {
                     Ok(_) => println!("✓ Password updated for '{}'", app_name),
-                    Err(_) => println!("✗ No password found for '{}'", app_name),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "7" => {
@@ -483,7 +501,7 @@ fn run_interactive_console() {
                 if confirm.to_lowercase() == "y" {
                     match delete_password(&app_name) {
                         Ok(_) => println!("✓ Password deleted for '{}'", app_name),
-                        Err(_) => println!("✗ No password found for '{}'", app_name),
+                        Err(e) => println!("✗ Error: {}", e),
                     }
                 } else {
                     println!("Cancelled.");
@@ -524,7 +542,7 @@ fn run_interactive_console() {
                 let app_name = prompt("Application name: ");
                 match generate_memorizable_password(&app_name) {
                     Ok(_) => println!("✓ Memorizable password saved for '{}'", app_name),
-                    Err(_) => println!("✗ Password already exists for '{}'", app_name),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "10" => {
@@ -535,14 +553,14 @@ fn run_interactive_console() {
                 let path = prompt("Export file path: ");
                 match export_passwords(&path) {
                     Ok(_) => println!("✓ Exported to '{}'", path),
-                    Err(_) => println!("✗ Export failed"),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "11" => {
                 let path = prompt("Import file path: ");
                 match import_passwords(&path) {
                     Ok(_) => println!("✓ Imported from '{}'", path),
-                    Err(_) => println!("✗ Import failed"),
+                    Err(e) => println!("✗ Error: {}", e),
                 }
             }
             "0" | "q" | "exit" => {

@@ -157,18 +157,16 @@ impl App {
     }
 
     /// Save password length setting to keyring
-    fn save_password_length_setting(length: usize) -> Result<(), String> {
+    fn save_password_length_setting(length: usize) -> crate::app::error::AppResult<()> {
         save_to_keyring(crate::app::PASSWORD_LENGTH_KEY, &length.to_string())
-            .map_err(|e| format!("Failed to save setting: {}", e))
     }
 
     /// Delete password length setting from keyring (resets to default)
     /// Note: Currently unused - user can change value instead of deleting.
     /// Kept for potential future use (e.g., explicit "Reset to Default" option).
     #[allow(dead_code)]
-    fn delete_password_length_setting() -> Result<(), String> {
+    fn delete_password_length_setting() -> crate::app::error::AppResult<()> {
         delete_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
-            .map_err(|e| format!("Failed to delete setting: {}", e))
     }
 
     /// Handles keyboard input
@@ -1085,5 +1083,39 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn fresh_app() -> App {
+        crate::app::teststore::memory::fresh();
+        App::new()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn creating_a_duplicate_says_that_the_entry_already_exists() {
+        let mut app = fresh_app();
+        save_to_keyring("gmail", "existing").unwrap();
+        app.selected_menu = 0; // Create New Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "gmail");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
     }
 }

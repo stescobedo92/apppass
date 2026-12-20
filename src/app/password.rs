@@ -1,3 +1,4 @@
+use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type};
 use keyring::Error as KeyringError;
 use rand::distributions::Alphanumeric;
@@ -5,145 +6,103 @@ use rand::prelude::SliceRandom;
 use rand::{thread_rng, Rng};
 
 /// Retrieves the password for the specified application from the keyring.
-///
-/// # Arguments
-///
-/// * `app_name` - A string slice that holds the name of the application for which the password is retrieved.
 #[allow(dead_code)]
-pub fn get_password_for_specify_app(app_name: &str) -> Result<String, KeyringError> {
+pub fn get_password_for_specify_app(app_name: &str) -> AppResult<String> {
     get_from_keyring(app_name)
 }
 
-/// Updates the password for the specified application in the keyring with a custom password.
-///
-/// # Arguments
-///
-/// * `app_name` - A string slice that holds the name of the application for which the password is updated.
-/// * `new_password` - A string slice that holds the new password to be saved.
-#[allow(dead_code)]
-pub fn update_password(app_name: &str, new_password: &str) -> Result<(), KeyringError> {
-    // Check if password exists before updating
+/// Fails with [`AppError::AlreadyExists`] if a password is already stored for `app_name`.
+fn ensure_absent(app_name: &str) -> AppResult<()> {
     match get_from_keyring(app_name) {
-        Ok(_) => {
-            // Password exists, proceed with update
-            save_to_keyring(app_name, new_password)?;
-            set_password_type(app_name, "custom")?;
-            Ok(())
-        }
-        Err(KeyringError::NoEntry) => {
-            Err(KeyringError::NoEntry)
-        }
-        Err(e) => Err(e),
+        Ok(_) => Err(AppError::AlreadyExists(app_name.to_string())),
+        Err(AppError::NotFound(_)) => Ok(()),
+        Err(other) => Err(other),
     }
 }
 
-/// Updates the password for the specified application by regenerating a new secure password.
+/// Replaces the password of an existing application with a custom one.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `app_name` - A string slice that holds the name of the application for which the password is updated.
-/// * `length` - An optional length for the generated password (defaults to 30).
-///
-/// # Returns
-///
-/// * `Result<String, KeyringError>` - Returns the new password on success.
+/// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
-pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> Result<String, KeyringError> {
-    // Check if password exists before updating
-    match get_from_keyring(app_name) {
-        Ok(_) => {
-            let length = length.unwrap_or(30);
-            
-            // Generate new secure password
-            let new_password: String = thread_rng()
-                .sample_iter(&Alphanumeric)
-                .take(length)
-                .map(char::from)
-                .collect();
-            
-            // Save the new password
-            save_to_keyring(app_name, &new_password)?;
-            set_password_type(app_name, "auto")?;
-            Ok(new_password)
-        }
-        Err(KeyringError::NoEntry) => {
-            Err(KeyringError::NoEntry)
-        }
-        Err(e) => Err(e),
-    }
+pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
+    get_from_keyring(app_name)?;
+    save_to_keyring(app_name, new_password)?;
+    set_password_type(app_name, "custom")
+}
+
+/// Replaces the password of an existing application with a newly generated one and returns it.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if the application has no password yet.
+#[allow(dead_code)]
+pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppResult<String> {
+    get_from_keyring(app_name)?;
+
+    let new_password: String = thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(length.unwrap_or(30))
+        .map(char::from)
+        .collect();
+
+    save_to_keyring(app_name, &new_password)?;
+    set_password_type(app_name, "auto")?;
+    Ok(new_password)
 }
 
 /// Generates a random password for the specified application and saves it to the keyring.
 ///
-/// The password is composed of alphanumeric characters and has a default length of 30 characters if not specified.
+/// The password is composed of alphanumeric characters and has a default length of 30
+/// characters if not specified.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `app_name` - A string slice that holds the name of the application for which the password is generated.
-/// * `length` - An optional length for the generated password.
-pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> Result<(), KeyringError> {
-    // Check if password already exists
-    match get_from_keyring(app_name) {
-        Ok(_) => {
-            return Err(KeyringError::NoEntry);
-        }
-        Err(KeyringError::NoEntry) => {
-            // Continue - this is what we want
-        }
-        Err(e) => return Err(e),
-    }
-
-    let length = length.unwrap_or(30);
+/// [`AppError::AlreadyExists`] if the application already has a password.
+pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<()> {
+    ensure_absent(app_name)?;
 
     let rand_password: String = thread_rng()
         .sample_iter(&Alphanumeric)
-        .take(length)
+        .take(length.unwrap_or(30))
         .map(char::from)
         .collect();
 
     save_to_keyring(app_name, &rand_password)?;
-    set_password_type(app_name, "auto")?;
-    Ok(())
+    set_password_type(app_name, "auto")
 }
 
 /// Deletes the password for the specified application from the keyring.
-///
-/// # Arguments
-///
-/// * `app_name` - A string slice that holds the name of the application for which the password is deleted.
 #[allow(dead_code)]
-pub fn delete_password(app_name: &str) -> Result<(), KeyringError> {
+pub fn delete_password(app_name: &str) -> AppResult<()> {
     delete_from_keyring(app_name)
 }
 
 /// Exports all stored passwords to a specified file.
 ///
-/// The passwords are retrieved from the keyring and written to the file in the format `app_name,password`.
-///
-/// # Arguments
-///
-/// * `file_path` - A string slice that holds the path to the file where passwords will be exported.
-pub fn export_passwords(file_path: &str) -> Result<(), KeyringError> {
-    use crate::app::{APP_SERVICE, APP_INDEX};
-    
+/// The passwords are retrieved from the keyring and written to the file in the format
+/// `app_name,password`.
+pub fn export_passwords(file_path: &str) -> AppResult<()> {
+    use crate::app::{APP_INDEX, APP_SERVICE};
+
     // Get the index of all applications from keyring
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX)?;
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
     let app_names_str = match entry.get_password() {
         Ok(data) => data,
-        Err(KeyringError::NoEntry) => {
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+        Err(KeyringError::NoEntry) => return Ok(()),
+        Err(e) => return Err(AppError::Store(e)),
     };
-    
+
     let app_names: Vec<&str> = app_names_str.split(',').filter(|s| !s.is_empty()).collect();
     let mut content = String::new();
 
     for app_name in app_names {
         // Skip metadata entries (password_length, _type suffixes, and internal index)
-        if app_name == crate::app::PASSWORD_LENGTH_KEY 
+        if app_name == crate::app::PASSWORD_LENGTH_KEY
             || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-            || app_name == crate::app::APP_INDEX {
+            || app_name == crate::app::APP_INDEX
+        {
             continue;
         }
         if let Ok(password) = get_from_keyring(app_name) {
@@ -152,57 +111,39 @@ pub fn export_passwords(file_path: &str) -> Result<(), KeyringError> {
     }
 
     if content.is_empty() {
-        Ok(())
-    } else if std::fs::write(file_path, content).is_ok() {
-        Ok(())
-    } else {
-        Err(KeyringError::NoEntry)
+        return Ok(());
     }
+    std::fs::write(file_path, content).map_err(|e| AppError::file(file_path, e))
 }
 
 /// Imports passwords from a specified file and saves them to the keyring.
 ///
 /// The file should contain lines in the format `app_name,password`.
-///
-/// # Arguments
-///
-/// * `file_path` - A string slice that holds the path to the file from which passwords are imported.
-pub fn import_passwords(file_path: &str) -> Result<(), KeyringError> {
-    if let Ok(content) = std::fs::read_to_string(file_path) {
-        let lines = content.lines();
-        for line in lines {
-            let key_value: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-            if key_value.len() == 2 {
-                let app_name = key_value[0];
-                let password = key_value[1];
-                save_to_keyring(app_name, password)?;
-                set_password_type(app_name, "custom")?; // Mark imported passwords as custom
-            }
+pub fn import_passwords(file_path: &str) -> AppResult<()> {
+    let content = std::fs::read_to_string(file_path).map_err(|e| AppError::file(file_path, e))?;
+
+    for line in content.lines() {
+        let key_value: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if key_value.len() == 2 {
+            let app_name = key_value[0];
+            let password = key_value[1];
+            save_to_keyring(app_name, password)?;
+            set_password_type(app_name, "custom")?; // Mark imported passwords as custom
         }
-        Ok(())
-    } else {
-        Err(KeyringError::NoEntry)
     }
+    Ok(())
 }
 
 /// Generates a memorizable password for the specified application and saves it to the keyring.
 ///
-/// The password is composed of two random words from a predefined list and a random number between 10 and 99.
+/// The password is composed of two random words from a predefined list and a random number
+/// between 10 and 99.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `app_name` - A string slice that holds the name of the application for which the password is generated.
-pub fn generate_memorizable_password(app_name: &str) -> Result<(), KeyringError> {
-    // Check if password already exists
-    match get_from_keyring(app_name) {
-        Ok(_) => {
-            return Err(KeyringError::NoEntry);
-        }
-        Err(KeyringError::NoEntry) => {
-            // Continue - this is what we want
-        }
-        Err(e) => return Err(e),
-    }
+/// [`AppError::AlreadyExists`] if the application already has a password.
+pub fn generate_memorizable_password(app_name: &str) -> AppResult<()> {
+    ensure_absent(app_name)?;
 
     let words = vec!["Tiger", "Orange", "Mountain", "River", "Cloud", "Sky", "Sun", "Moon"];
     let mut rng = thread_rng();
@@ -215,8 +156,7 @@ pub fn generate_memorizable_password(app_name: &str) -> Result<(), KeyringError>
     );
 
     save_to_keyring(app_name, &password)?;
-    set_password_type(app_name, "auto")?;
-    Ok(())
+    set_password_type(app_name, "auto")
 }
 
 #[cfg(test)]
@@ -419,6 +359,26 @@ mod tests {
         assert!(password.chars().all(|c| c.is_alphanumeric()));
         
         cleanup_test_password(app_name);
+    }
+
+    #[test]
+    fn creating_over_an_existing_entry_reports_that_it_already_exists() {
+        fresh_store();
+        generate_save_safety_password("gmail", None).unwrap();
+
+        let error = generate_save_safety_password("gmail", None).unwrap_err();
+
+        assert!(matches!(error, AppError::AlreadyExists(ref name) if name == "gmail"), "got {error:?}");
+    }
+
+    #[test]
+    fn operating_on_a_missing_entry_reports_that_it_was_not_found() {
+        fresh_store();
+
+        assert!(matches!(get_password_for_specify_app("nope"), Err(AppError::NotFound(_))));
+        assert!(matches!(update_password("nope", "x"), Err(AppError::NotFound(_))));
+        assert!(matches!(update_password_regenerate("nope", None), Err(AppError::NotFound(_))));
+        assert!(matches!(delete_password("nope"), Err(AppError::NotFound(_))));
     }
 
     #[test]
