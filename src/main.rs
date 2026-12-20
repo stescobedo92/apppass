@@ -65,10 +65,6 @@ fn run() -> i32 {
 
 #[cfg(feature = "console")]
 fn run_cli() -> i32 {
-    // Cleanup at startup
-    cleanup_orphaned_index();
-    cleanup_expired_otps();
-
     let apppass = Command::new("apppass")
         .version(env!("CARGO_PKG_VERSION"))
         .author("Sergio Triana Escobedo")
@@ -183,8 +179,12 @@ fn run_cli() -> i32 {
     
     let apppass = apppass.get_matches();
 
+    // The command line is fully parsed before anything reaches the credential store:
+    // `--help`, `--version` and usage errors never read or modify it.
+
     // If interactive flag is set, launch the interactive console menu
     if *apppass.get_one::<bool>("interactive").unwrap_or(&false) {
+        prepare_vault();
         run_interactive_console();
         return 0;
     }
@@ -210,10 +210,28 @@ fn run_cli() -> i32 {
     }
 }
 
+/// Arguments that read or modify the vault.
+#[cfg(feature = "console")]
+const VAULT_ACTIONS: [&str; 10] = [
+    "app", "list", "get", "delete", "update", "update-custom", "export", "import", "otp", "memorizable",
+];
+
+/// Housekeeping done once before a command works with the vault.
+#[cfg(feature = "console")]
+fn prepare_vault() {
+    cleanup_orphaned_index();
+    cleanup_expired_otps();
+}
+
 /// Runs the actions requested on the command line, stopping at the first one that fails.
 /// Results go to standard output; the caller reports the error on standard error.
 #[cfg(feature = "console")]
 fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
+    let given = |id: &str| apppass.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    if VAULT_ACTIONS.iter().any(|id| given(id)) {
+        prepare_vault();
+    }
+
     let length = apppass
         .get_one::<String>("length")
         .and_then(|l| l.parse::<usize>().ok());

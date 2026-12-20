@@ -321,3 +321,43 @@ fn importing_a_missing_file_fails_with_the_file_code() {
 
     assert_eq!(output.status.code(), Some(6));
 }
+
+// --- The credential store is only reached by the commands that need it --------------------
+
+/// Runs the binary with no store directory at all: a `test-store` build aborts on its first
+/// access to the credential store, so success proves the store was never reached.
+fn run_without_a_store(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_apppass"))
+        .args(args)
+        .env_remove("APPPASS_TEST_STORE")
+        .output()
+        .expect("failed to execute apppass")
+}
+
+#[test]
+fn help_does_not_touch_the_credential_store() {
+    let output = run_without_a_store(&["--help"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn version_does_not_touch_the_credential_store() {
+    let output = run_without_a_store(&["--version"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn running_without_arguments_does_not_touch_the_credential_store() {
+    let output = run_without_a_store(&[]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn an_invalid_command_line_does_not_touch_the_credential_store() {
+    let output = run_without_a_store(&["--no-such-flag"]);
+
+    assert_eq!(output.status.code(), Some(2), "stderr={}", stderr_of(&output));
+}
