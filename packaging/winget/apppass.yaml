@@ -5,7 +5,8 @@ PackageVersion: 1.0.0
 PackageName: apppass
 Publisher: stescobedo92
 PackageLocale: en-US
-License: MIT
+License: GPL-3.0-only
+LicenseUrl: https://github.com/stescobedo92/apppass/blob/main/LICENSE
 ShortDescription: Generate secure passwords for your applications.
 Description: |
   apppass is a powerful command-line application to generate and manage secure passwords.

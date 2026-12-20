@@ -2,7 +2,7 @@
   "version": "1.0.0",
   "description": "Powerful command-line and TUI tool to generate and manage secure passwords.",
   "homepage": "https://github.com/stescobedo92/apppass",
-  "license": "GPL-3.0",
+  "license": "GPL-3.0-only",
   "architecture": {
     "64bit": {
       "url": "https://github.com/stescobedo92/apppass/releases/download/v1.0.0/apppass-x86_64-pc-windows-msvc.zip",

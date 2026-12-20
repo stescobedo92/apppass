@@ -1,15 +1,16 @@
 [package]
 name = "apppass"
-version = "0.2.0"
+# The only place where the version is written. A release tag must match it (checked in CI).
+version = "2.0.0"
 edition = "2021"
 # File locking in the standard library (std::fs::File::try_lock) is stable since 1.89.
 rust-version = "1.89"
 authors = ["Sergio Triana Escobedo <stescobedo.31@gmail.com>"]
-license = "MIT OR Apache-2.0"
+# The same licence as the LICENSE file. Keep the package manifests under packaging/ in step.
+license = "GPL-3.0-only"
 description = "Generate secure passwords for your applications."
-homepage = "https://github.com/stescobedo92/apppass"
 repository = "https://github.com/stescobedo92/apppass"
-keywords = ["cli"]
+keywords = ["cli", "password", "password-generator", "keyring", "tui"]
 readme = "README.md"
 categories = ["command-line-utilities"]
 

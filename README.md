@@ -1,6 +1,7 @@
 # apppass 🚀🔒
 
-[![Crates.io Link](https://crates.io/crates/apppass)](https://crates.io/crates/apppass)
+[![Crates.io](https://img.shields.io/crates/v/apppass.svg)](https://crates.io/crates/apppass)
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 `apppass` is a powerful command-line application that allows you to generate, manage, and secure passwords efficiently. With advanced features like temporary passwords (OTP), memorable passwords, import/export, and auto-lock, `apppass` takes password management to the next level. ✨
 
@@ -451,7 +452,15 @@ so do not enable that feature for a binary you intend to use.
 
 ## 🙌 **Contribute**
 
-Have an idea to improve `apppass`? We welcome contributions! You can send a pull request or open an issue on the [GitHub repository](https://github.com/your-username/apppass).
+Have an idea to improve `apppass`? We welcome contributions! You can send a pull request or open an issue on the [GitHub repository](https://github.com/stescobedo92/apppass).
+
+---
+
+## 📄 **License**
+
+`apppass` is free software, distributed under the terms of the GNU General Public License,
+version 3 (`GPL-3.0-only`). See [LICENSE](LICENSE). The changes of each version are listed in the
+[changelog](CHANGELOG.md).
 
 ---
 

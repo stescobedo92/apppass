@@ -1,0 +1,68 @@
+# Changelog
+
+## 2.0.0 (unreleased)
+
+A security release. It resolves the 26 findings of the security review of December 2026, and
+changes how passwords are entered and shown, which is why it is a new major version.
+
+### Upgrading from 1.x
+
+- **Your passwords stay where they are.** They are the same entries in the credential store of
+  your system, and are not moved or rewritten.
+- **The list of applications is converted** the first time 2.0 runs. Version 1.x cannot read the
+  new list, so do not go back to 1.x afterwards.
+- **Temporary passwords created with 1.x become permanent**, and `apppass` tells you which ones.
+  The old layout cannot tell a live expiry from one left behind by a deleted temporary password,
+  and honouring a stale one could delete a password you meant to keep. Delete the ones you no
+  longer need.
+- **CSV files exported by 1.x can still be imported.**
+- Building from source needs Rust 1.89 or newer.
+
+### Changed: how passwords are shown
+
+- A password is **copied to the clipboard instead of printed** when you are at a terminal, and the
+  clipboard is cleared after 45 seconds (`--clipboard-timeout`). Add `--show` to print it. When
+  the output is captured, as in `$(apppass --get app)`, the password is still written to it.
+- `--list` prints names only. `--list --show` includes the passwords.
+- The interactive interface (`--ui`) masks passwords until you ask to see them, copies new
+  passwords instead of displaying them, and asks before deleting or regenerating.
+
+### Changed: how passwords are entered
+
+- A password is **no longer accepted as a command-line argument**, where it ended up in the shell
+  history and in the process list. `--update-custom <app>` asks for it at a hidden prompt, or reads
+  it from standard input. `--password` / `-p` is refused with an explanation.
+- `--length` accepts 8 to 128, and `--ttl` 1 to 31536000. A value outside those limits, or one that
+  is not a number, is an error; it used to be replaced silently by the default.
+- Application names are validated: not empty, at most 128 characters, no control characters.
+
+### Changed: behaviour
+
+- `--memorizable` generates a diceware passphrase of random words (`--words`, six by default,
+  about 84 bits) instead of a pronounceable string that was far weaker than it looked.
+- `--otp` is now `--temporary` (the old name still works): it is a random password that expires,
+  not a one-time code. It expires when its time is up even if `apppass` was not running.
+- `--export` refuses to replace an existing file unless `--force` is given, leaves temporary
+  passwords out, and writes a header row. `--import` checks the whole file before changing
+  anything and does not replace existing passwords unless `--on-conflict overwrite` is given.
+- `--lock` is removed: it printed a message and locked nothing. The interactive interface now
+  closes itself after five minutes without input.
+- Exit codes are defined and listed in `--help`. Errors are written to standard error.
+
+### Added
+
+- `--doctor` checks that every listed application still has its password, `--repair` fixes the
+  list, and `--adopt` lists a password that is in the store but not in the list.
+- `--dry-run` for imports.
+- A security model in the README and a security policy in `SECURITY.md`.
+- Release archives carry a signed build provenance attestation.
+
+### Fixed
+
+- Two commands running at the same time could lose a password or corrupt the list.
+- A failure of the credential store could be reported as "not found" and lead to data loss.
+- Special characters in names or passwords could corrupt an exported file, run formulas in a
+  spreadsheet, or change what the terminal displayed.
+- On Linux, passwords crossed the session bus unencrypted.
+- The licence declared by the package manifests (MIT) did not match the licence of the project
+  (GPL-3.0), and the version in `Cargo.toml` (0.2.0) was behind the published release (1.0.0).

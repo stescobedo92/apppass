@@ -1104,3 +1104,100 @@ fn the_lock_option_that_did_nothing_is_refused_with_an_explanation() {
     assert!(stderr_of(&output).contains("--ui"), "it points to where auto-lock lives: {}", stderr_of(&output));
     assert_eq!(stdout_of(&output), "", "it must not claim that anything was locked");
 }
+
+// ---------------------------------------------------------------------------------------
+// The project agrees with itself: one licence, one version, no template leftovers.
+// ---------------------------------------------------------------------------------------
+
+/// The text of a file of the project, by its path from the project root.
+fn project_file(relative: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// Every file below a directory of the project, as (path from the project root, text).
+fn project_files_under(relative: &str) -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, found: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                found.push((name, std::fs::read_to_string(&path).unwrap_or_default()));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    walk(&root.join(relative), root, &mut found);
+    found
+}
+
+/// The first `major.minor.patch` that follows `marker` in `text`.
+fn version_after(text: &str, marker: &str) -> (u64, u64, u64) {
+    let rest = &text[text.find(marker).unwrap_or_else(|| panic!("no {marker:?} found")) + marker.len()..];
+    let version: String = rest
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
+    (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap())
+}
+
+#[test]
+fn every_manifest_declares_the_licence_of_the_licence_file() {
+    let licence = project_file("LICENSE");
+    assert!(licence.contains("GNU GENERAL PUBLIC LICENSE") && licence.contains("Version 3, 29 June 2007"));
+
+    let declared = [
+        ("Cargo.toml", "license = \"GPL-3.0-only\""),
+        ("packaging/winget/apppass.yaml", "License: GPL-3.0-only"),
+        ("packaging/homebrew/apppass.rb", "license \"GPL-3.0-only\""),
+        ("packaging/scoop/apppass.json", "\"license\": \"GPL-3.0-only\""),
+        ("packaging/chocolatey/apppass/apppass.nuspec", "/blob/main/LICENSE</licenseUrl>"),
+    ];
+    for (file, expected) in declared {
+        let text = project_file(file);
+        assert!(text.contains(expected), "{file} should contain {expected:?}");
+        assert!(!text.contains("MIT") && !text.contains("Apache"), "{file} still names another licence");
+    }
+}
+
+#[test]
+fn the_version_is_written_once_and_is_not_behind_what_is_published() {
+    // The program reports the version of the manifest, which is the only place it is written.
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--version"]);
+    let reported = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert_eq!(reported, format!("apppass {}", env!("CARGO_PKG_VERSION")));
+
+    // The package manifests describe the last published release. The code can be ahead of it,
+    // never behind: that would mean the manifest was not updated when a release was made.
+    let ours = version_after(&project_file("Cargo.toml"), "\nversion = ");
+    let published = [
+        ("packaging/winget/apppass.yaml", "PackageVersion:"),
+        ("packaging/scoop/apppass.json", "\"version\":"),
+        ("packaging/chocolatey/apppass/apppass.nuspec", "<version>"),
+        ("packaging/homebrew/apppass.rb", "/archive/refs/tags/v"),
+    ];
+    for (file, marker) in published {
+        let theirs = version_after(&project_file(file), marker);
+        assert!(ours >= theirs, "Cargo.toml says {ours:?} but {file} already publishes {theirs:?}");
+    }
+}
+
+#[test]
+fn no_template_placeholders_are_left_in_the_project() {
+    let leftovers = ["<Insert", "<insert", "===DELETE ABOVE", "<Include details", "your-username", "__REPLACE"];
+
+    let mut files = project_files_under("packaging");
+    files.push(("README.md".to_string(), project_file("README.md")));
+    for (name, text) in &files {
+        for leftover in leftovers {
+            assert!(!text.contains(leftover), "{name} still contains the placeholder {leftover:?}");
+        }
+        assert!(!name.ends_with("_TODO.txt"), "{name} is a template file that should not be shipped");
+    }
+}

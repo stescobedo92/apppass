@@ -9,8 +9,8 @@
     <iconUrl>https://raw.githubusercontent.com/stescobedo92/apppass/main/assets/binarycoffee.png</iconUrl>
     
     <projectUrl>https://github.com/stescobedo92/apppass</projectUrl>
-    <packageSourceUrl>https://github.com/stescobedo92/apppass/packaging/chocolatey</packageSourceUrl>
-    <licenseUrl>https://github.com/stescobedo92/apppass/LICENSE</licenseUrl>
+    <packageSourceUrl>https://github.com/stescobedo92/apppass/tree/main/packaging/chocolatey</packageSourceUrl>
+    <licenseUrl>https://github.com/stescobedo92/apppass/blob/main/LICENSE</licenseUrl>
     <bugTrackerUrl>https://github.com/stescobedo92/apppass/issues</bugTrackerUrl>
     
     <summary>Powerful command-line and TUI tool to generate and manage secure passwords.</summary>
