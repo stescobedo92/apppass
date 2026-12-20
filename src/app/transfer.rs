@@ -1,11 +1,21 @@
-//! Importing passwords from a file.
+//! Exporting passwords to a file and importing them back.
 //!
 //! The file is CSV as defined by RFC 4180 with two columns: application name and password.
 //!
-//! * The current format starts with the header row `application,password`. Values that a
-//!   spreadsheet would run as a formula were written with a leading apostrophe, which is
-//!   removed here.
+//! * The current format starts with the header row `application,password`. A value that a
+//!   spreadsheet would run as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
+//!   carriage return) is written with a leading apostrophe, and so is a value that itself
+//!   starts with an apostrophe, which makes the mark unambiguous. Importing removes it.
 //! * A file without that header is an export from 1.x, where every value is literal.
+//!
+//! An export is a plain-text copy of the vault. It never replaces an existing file unless
+//! asked, and it is all or nothing: if any password cannot be read, no file is written.
+//!
+//! Who can read the file depends on the platform. On Unix it is created with mode 0600,
+//! readable only by its owner wherever it is. On Windows a file gets the permissions of the
+//! folder it is created in, and restricting them further needs calls that are not available
+//! in safe Rust; the user is told so instead of being promised a privacy that would only
+//! hold inside their own profile.
 //!
 //! An import is planned before it is applied: the whole file is read and validated, and
 //! every name is checked against the vault, before a single password is written. A file with
@@ -77,6 +87,134 @@ pub struct ImportSummary {
     pub created: usize,
     pub replaced: usize,
     pub skipped: usize,
+}
+
+/// What an export did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExportSummary {
+    /// Passwords written to the file. Zero means the vault had nothing to export and no file
+    /// was created.
+    pub exported: usize,
+    /// Temporary passwords, which are deliberately not exported: an import would turn them
+    /// into permanent ones.
+    pub temporary_left_out: usize,
+}
+
+/// Puts an apostrophe before a value that a spreadsheet would run as a formula, or that
+/// already starts with an apostrophe. [`restore`] undoes it.
+fn protect(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\'']) {
+        format!("'{value}").into()
+    } else {
+        value.into()
+    }
+}
+
+/// Exports every permanent password to `path`.
+///
+/// # Errors
+///
+/// [`AppError::Inconsistent`] if a listed application has no password in the credential
+/// store, and [`AppError::Store`] if the store cannot be read: in both cases no file is
+/// written, because a backup that silently lacks entries is worse than none.
+/// [`AppError::File`] if `path` exists and `force` is false, or cannot be written.
+pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
+    let mut summary = ExportSummary::default();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut without_password: Vec<String> = Vec::new();
+
+    keyring::purge_expired();
+    for (record, password) in keyring::records_with_passwords()? {
+        if record.kind == Kind::Temporary {
+            summary.temporary_left_out += 1;
+            continue;
+        }
+        match password {
+            Some(password) => rows.push((record.name, password)),
+            None => without_password.push(record.name),
+        }
+    }
+    if !without_password.is_empty() {
+        return Err(AppError::Inconsistent(format!(
+            "nothing was exported: these applications are listed but have no password in the \
+             credential store: {}. Run `apppass --doctor` to see and repair them",
+            without_password.join(", ")
+        )));
+    }
+    if rows.is_empty() {
+        return Ok(summary);
+    }
+
+    let mut writer = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(Vec::new());
+    let file_error = |error: std::io::Error| AppError::file(path, error);
+    let csv_error = |error: csv::Error| AppError::file(path, std::io::Error::other(error));
+    writer.write_record(HEADER).map_err(csv_error)?;
+    for (name, password) in &rows {
+        writer.write_record([protect(name).as_ref(), protect(password).as_ref()]).map_err(csv_error)?;
+    }
+    let content = writer.into_inner().map_err(|error| file_error(error.into_error()))?;
+
+    write_private(path, &content, force).map_err(file_error)?;
+    summary.exported = rows.len();
+    Ok(summary)
+}
+
+/// Writes `content` to `path` as a file created by this call, which on Unix only its owner
+/// can read (see the module documentation for other platforms).
+///
+/// The content is never written into a file that already existed. Without `replace`, an
+/// existing path is an error. With `replace`, the content goes to a new file next to the
+/// target, which is then renamed over it: a link at the path is replaced instead of followed,
+/// and nobody can be holding the new file open from before.
+fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<()> {
+    use std::path::Path;
+
+    if !replace {
+        return create_and_write(Path::new(path), content).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                std::io::Error::new(error.kind(), "the file already exists; use --force to replace it")
+            } else {
+                error
+            }
+        });
+    }
+
+    let target = Path::new(path);
+    let directory = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path does not name a file")
+    })?;
+    // An unpredictable name, created exclusively: nothing can be waiting at that path.
+    let suffix = crate::app::password::random_alphanumeric(16);
+    let temporary = directory.join(format!(".{}.{suffix}.tmp", name.to_string_lossy()));
+
+    create_and_write(&temporary, content)?;
+    std::fs::rename(&temporary, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
+}
+
+/// Creates `path`, which must not exist, private to its owner on Unix, and writes `content`
+/// to it. A file that could not be written completely is removed.
+fn create_and_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    // `create_new` fails if anything is at the path, including a link.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Removes the apostrophe the current format puts before a value that a spreadsheet would
@@ -211,6 +349,206 @@ mod tests {
     fn names() -> Vec<String> {
         records().unwrap().into_iter().map(|record| record.name).collect()
     }
+
+    // --- Exporting ------------------------------------------------------------------------
+
+    use crate::app::keyring::{delete_from_keyring, save_temporary};
+
+    fn read(file: &TempPath) -> String {
+        std::fs::read_to_string(file.as_str()).unwrap()
+    }
+
+    /// Values that broke the 1.x format, which wrote `name,password` without any quoting.
+    const AWKWARD: [(&str, &str); 6] = [
+        ("with comma", "pa,ss"),
+        ("with quote", "pa\"ss\"word"),
+        ("with spaces", "  spaced pass  "),
+        ("with newline", "first line\nsecond line"),
+        ("aws,prod", "comma-in-the-name"),
+        ("apostrophe", "'starts with one"),
+    ];
+
+    #[test]
+    fn an_export_followed_by_an_import_restores_every_password_exactly() {
+        memory::fresh();
+        for (name, password) in AWKWARD {
+            save_password(name, password, Kind::Custom).unwrap();
+        }
+        let file = TempPath::new("roundtrip.csv");
+
+        let summary = export_passwords(file.as_str(), false).unwrap();
+        for (name, _) in AWKWARD {
+            delete_from_keyring(name).unwrap();
+        }
+        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+
+        assert_eq!(summary.exported, AWKWARD.len());
+        for (name, password) in AWKWARD {
+            assert_eq!(get_from_keyring(name).unwrap(), password, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_export_starts_with_the_header_of_the_current_format() {
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let file = TempPath::new("header.csv");
+
+        export_passwords(file.as_str(), false).unwrap();
+
+        assert_eq!(read(&file), "application,password\r\ngmail,s3cret\r\n");
+    }
+
+    #[test]
+    fn values_a_spreadsheet_would_run_as_formulas_are_neutralised_and_restored_on_import() {
+        memory::fresh();
+        let dangerous = [("=cmd|calc", "=1+1"), ("+plus", "+SUM(A1)"), ("-minus", "-2+3"), ("@at", "@import")];
+        for (name, password) in dangerous {
+            save_password(name, password, Kind::Custom).unwrap();
+        }
+        let file = TempPath::new("formulas.csv");
+
+        export_passwords(file.as_str(), false).unwrap();
+
+        let exported = read(&file);
+        for line in exported.lines().skip(1) {
+            for field in line.split(',') {
+                let field = field.trim_matches('"');
+                assert!(field.starts_with('\''), "a field that looks like a formula is not protected: {line}");
+            }
+        }
+        for (name, _) in dangerous {
+            delete_from_keyring(name).unwrap();
+        }
+        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        for (name, password) in dangerous {
+            assert_eq!(get_from_keyring(name).unwrap(), password, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_existing_file_is_not_replaced_unless_forced() {
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let file = TempPath::new("existing.csv");
+        std::fs::write(file.as_str(), "something the user wants to keep").unwrap();
+
+        let refused = export_passwords(file.as_str(), false);
+
+        assert!(matches!(refused, Err(AppError::File { .. })), "{refused:?}");
+        assert_eq!(read(&file), "something the user wants to keep");
+
+        export_passwords(file.as_str(), true).unwrap();
+        assert!(read(&file).contains("gmail,s3cret"));
+    }
+
+    #[test]
+    fn an_empty_vault_exports_nothing_and_creates_no_file() {
+        memory::fresh();
+        let file = TempPath::new("empty.csv");
+
+        let summary = export_passwords(file.as_str(), false).unwrap();
+
+        assert_eq!(summary.exported, 0);
+        assert!(!std::path::Path::new(file.as_str()).exists());
+    }
+
+    #[test]
+    fn temporary_passwords_are_left_out_of_the_export() {
+        memory::fresh();
+        save_password("gmail", "permanent", Kind::Auto).unwrap();
+        save_temporary("vpn", "temporary", crate::app::keyring::now() + 600).unwrap();
+        let file = TempPath::new("temporary.csv");
+
+        let summary = export_passwords(file.as_str(), false).unwrap();
+
+        assert_eq!((summary.exported, summary.temporary_left_out), (1, 1));
+        assert!(!read(&file).contains("vpn"));
+    }
+
+    #[test]
+    fn an_export_that_would_be_incomplete_fails_and_creates_no_file() {
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        save_password("ghost", "s3cret", Kind::Auto).unwrap();
+        crate::app::store::entry(crate::app::SECRET_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        let file = TempPath::new("incomplete.csv");
+
+        let result = export_passwords(file.as_str(), false);
+
+        assert!(matches!(result, Err(AppError::Inconsistent(ref why)) if why.contains("ghost")), "{result:?}");
+        assert!(!std::path::Path::new(file.as_str()).exists());
+    }
+
+    #[test]
+    fn forcing_an_export_replaces_the_file_and_leaves_nothing_else_behind() {
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let dir = TempPath::new("export-dir");
+        std::fs::create_dir(dir.as_str()).unwrap();
+        let file = format!("{}/vault.csv", dir.as_str());
+        std::fs::write(&file, "an older export").unwrap();
+
+        export_passwords(&file, true).unwrap();
+
+        assert!(std::fs::read_to_string(&file).unwrap().contains("gmail,s3cret"));
+        let left: Vec<_> = std::fs::read_dir(dir.as_str()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["vault.csv"], "no temporary file may be left next to the export");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forcing_an_export_replaces_a_link_instead_of_writing_through_it() {
+        use std::os::unix::fs::PermissionsExt;
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let dir = TempPath::new("export-link-dir");
+        std::fs::create_dir(dir.as_str()).unwrap();
+        let elsewhere = format!("{}/elsewhere.txt", dir.as_str());
+        let file = format!("{}/vault.csv", dir.as_str());
+        std::fs::write(&elsewhere, "someone else's file").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+
+        export_passwords(&file, true).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "someone else's file");
+        let exported = std::fs::symlink_metadata(&file).unwrap();
+        assert!(exported.file_type().is_file(), "the link is replaced by a regular file");
+        assert_eq!(exported.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forcing_an_export_over_a_world_readable_file_leaves_a_private_one() {
+        use std::os::unix::fs::PermissionsExt;
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let file = TempPath::new("was-public.csv");
+        std::fs::write(file.as_str(), "old").unwrap();
+        std::fs::set_permissions(file.as_str(), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        export_passwords(file.as_str(), true).unwrap();
+
+        let mode = std::fs::metadata(file.as_str()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode is {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exported_file_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let file = TempPath::new("private.csv");
+
+        export_passwords(file.as_str(), false).unwrap();
+
+        let mode = std::fs::metadata(file.as_str()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode is {mode:o}");
+    }
+
+    // --- Importing ------------------------------------------------------------------------
 
     #[test]
     fn rows_are_imported_as_custom_passwords() {

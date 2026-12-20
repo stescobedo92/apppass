@@ -22,11 +22,11 @@ use crate::app::otp::generate_otp;
 #[cfg(feature = "console")]
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
 #[cfg(feature = "console")]
-use crate::app::password::{delete_password, export_passwords, generate_memorizable_password,
+use crate::app::password::{delete_password, generate_memorizable_password,
                            generate_save_safety_password, get_password_for_specify_app,
                            update_password, update_password_regenerate};
 #[cfg(feature = "console")]
-use crate::app::transfer::{import_passwords, plan_import, ImportSummary, OnConflict};
+use crate::app::transfer::{export_passwords, import_passwords, plan_import, ExportSummary, ImportSummary, OnConflict};
 
 /// Shown at the end of `--help`.
 #[cfg(feature = "console")]
@@ -134,7 +134,14 @@ fn run_cli() -> i32 {
             Arg::new("export")
                 .long("export")
                 .action(ArgAction::Set)
-                .help("Export passwords to CSV"),
+                .help("Export passwords to a CSV file, in plain text"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .requires("export")
+                .help("With --export: replace the file if it already exists"),
         )
         .arg(
             Arg::new("import")
@@ -403,8 +410,11 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(path) = apppass.get_one::<String>("export") {
-        export_passwords(path)?;
-        println!("Passwords exported to '{}'.", path);
+        let summary = export_passwords(path, *apppass.get_one::<bool>("force").unwrap_or(&false))?;
+        println!("{}", describe_export(path, &summary));
+        if summary.exported > 0 {
+            eprintln!("{}", PLAIN_TEXT_WARNING);
+        }
     }
 
     if let Some(path) = apppass.get_one::<String>("import") {
@@ -481,6 +491,31 @@ fn prompt(message: &str) -> String {
     print!("{}", message);
     io::stdout().flush().ok();
     read_line()
+}
+
+/// Shown after every export that wrote a file. It says who can read the file, which depends on
+/// the platform: only Unix lets the file be created private regardless of where it is.
+#[cfg(all(feature = "console", unix))]
+const PLAIN_TEXT_WARNING: &str = "Warning: the exported file holds your passwords in plain text. It was created \
+                                  readable only by you; keep it that way and delete it when you no longer need it.";
+#[cfg(all(feature = "console", not(unix)))]
+const PLAIN_TEXT_WARNING: &str = "Warning: the exported file holds your passwords in plain text. It has the \
+                                  permissions of the folder it was written to, so everyone who can read that folder \
+                                  can read your passwords. Keep it in a folder only you can open and delete it when \
+                                  you no longer need it.";
+
+/// Says what an export did, including when it wrote no file.
+#[cfg(feature = "console")]
+fn describe_export(path: &str, summary: &ExportSummary) -> String {
+    let left_out = match summary.temporary_left_out {
+        0 => String::new(),
+        n => format!(" ({n} temporary left out)"),
+    };
+    if summary.exported == 0 {
+        format!("Nothing to export{left_out}: no file was written.")
+    } else {
+        format!("{} passwords exported to '{}'{left_out}.", summary.exported, path)
+    }
 }
 
 /// "2 created, 1 replaced, 0 skipped"
@@ -713,8 +748,13 @@ fn run_interactive_console() {
                     continue;
                 }
                 let path = prompt("Export file path: ");
-                match export_passwords(&path) {
-                    Ok(_) => println!("✓ Exported to '{}'", path),
+                match export_passwords(&path, false) {
+                    Ok(summary) => {
+                        println!("✓ {}", describe_export(&path, &summary));
+                        if summary.exported > 0 {
+                            println!("{}", PLAIN_TEXT_WARNING);
+                        }
+                    }
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

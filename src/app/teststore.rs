@@ -24,7 +24,8 @@ pub fn ensure_installed() {
     });
 }
 
-/// A unique path in the system temporary directory, removed when the value is dropped.
+/// A unique path in the system temporary directory, removed when the value is dropped
+/// (whether a test made it a file or a directory).
 /// Tests use it for the files they ask the application to write, so nothing lands in the
 /// repository even when an assertion fails.
 #[cfg(test)]
@@ -52,6 +53,7 @@ impl TempPath {
 impl Drop for TempPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

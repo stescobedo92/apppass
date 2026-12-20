@@ -929,8 +929,8 @@ fn render_export(f: &mut Frame, area: Rect, app: &App) {
 
     // Info section
     let info_text = "ℹ️  Export Passwords to CSV\n\
-                     Exports all stored passwords to a CSV file for backup.\n\
-                     Example: Enter 'my_passwords.csv' to create an export file.";
+                     Writes every permanent password to a new CSV file, in PLAIN TEXT.\n\
+                     The file must not exist yet. Keep it safe and delete it afterwards.";
     let info = Paragraph::new(info_text)
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))

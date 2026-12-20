@@ -920,11 +920,15 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
-                    match crate::app::password::export_passwords(&self.app_name_input.value) {
-                        Ok(_) => {
+                    // An existing file is never replaced from here.
+                    match crate::app::transfer::export_passwords(&self.app_name_input.value, false) {
+                        Ok(summary) if summary.exported == 0 => {
+                            self.status_message = "✗ Nothing to export: no file was written".to_string();
+                        }
+                        Ok(summary) => {
                             self.status_message = format!(
-                                "✓ Passwords exported to '{}'",
-                                self.app_name_input.value
+                                "✓ {} passwords exported in PLAIN TEXT to '{}': keep that file safe",
+                                summary.exported, self.app_name_input.value
                             );
                             self.app_name_input.clear();
                         }

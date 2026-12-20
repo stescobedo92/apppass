@@ -1,6 +1,6 @@
-use crate::app::error::{AppError, AppResult};
+use crate::app::error::AppResult;
 use crate::app::index::Kind;
-use crate::app::keyring::{self, create_password, delete_from_keyring, get_from_keyring, replace_password};
+use crate::app::keyring::{create_password, delete_from_keyring, get_from_keyring, replace_password};
 use crate::app::limits::{check_length, configured_length};
 use crate::app::passphrase::{self, Passphrase};
 use rand::distributions::Alphanumeric;
@@ -66,24 +66,6 @@ pub fn delete_password(app_name: &str) -> AppResult<()> {
     delete_from_keyring(app_name)
 }
 
-/// Exports all stored passwords to a specified file.
-///
-/// The passwords are retrieved from the keyring and written to the file in the format
-/// `app_name,password`.
-pub fn export_passwords(file_path: &str) -> AppResult<()> {
-    let mut content = String::new();
-    for record in keyring::records()? {
-        if let Ok(password) = get_from_keyring(&record.name) {
-            content.push_str(&format!("{},{}\n", record.name, password));
-        }
-    }
-
-    if content.is_empty() {
-        return Ok(());
-    }
-    std::fs::write(file_path, content).map_err(|e| AppError::file(file_path, e))
-}
-
 /// Generates a memorizable password (a diceware passphrase) for the specified application,
 /// saves it and returns its entropy in bits.
 ///
@@ -103,6 +85,7 @@ pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::error::AppError;
     use crate::app::keyring::save_to_keyring;
 
     /// Every test starts from an empty in-memory store; the real keyring is never involved.
@@ -352,19 +335,5 @@ mod tests {
         assert!(matches!(save_to_keyring("new", ""), Err(AppError::InvalidInput(_))));
         assert!(matches!(update_password("gmail", ""), Err(AppError::InvalidInput(_))));
         assert_eq!(get_from_keyring("gmail").unwrap(), "current-password");
-    }
-
-    #[test]
-    fn test_export_import_passwords_roundtrip() {
-        fresh_store();
-        let file = crate::app::teststore::TempPath::new("roundtrip.csv");
-        save_to_keyring("gmail", "export_test_pwd").unwrap();
-
-        export_passwords(file.as_str()).unwrap();
-        delete_password("gmail").unwrap();
-        assert!(get_from_keyring("gmail").is_err(), "password should be deleted before import");
-        crate::app::transfer::import_passwords(file.as_str(), crate::app::transfer::OnConflict::Fail).unwrap();
-
-        assert_eq!(get_from_keyring("gmail").unwrap(), "export_test_pwd");
     }
 }

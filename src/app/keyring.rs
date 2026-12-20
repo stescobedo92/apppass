@@ -233,6 +233,17 @@ pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
     Ok(listed)
 }
 
+/// Every listed application with its record and its password, `None` when the password is
+/// no longer in the credential store.
+pub fn records_with_passwords() -> AppResult<Vec<(Record, Option<String>)>> {
+    let mut listed = Vec::new();
+    for record in records()? {
+        let password = read_secret(&record.name)?;
+        listed.push((record, password));
+    }
+    Ok(listed)
+}
+
 /// What the credential store holds for a listed application.
 #[derive(Debug)]
 pub enum Health {

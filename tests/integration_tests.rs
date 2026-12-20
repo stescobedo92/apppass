@@ -805,3 +805,72 @@ fn conflicts_are_resolved_only_when_a_policy_is_given() {
 
     assert_eq!(sandbox.run(&["--import", &file, "--on-conflict", "whatever"]).status.code(), Some(5));
 }
+
+// --- Exporting ----------------------------------------------------------------------------------
+
+#[test]
+fn an_export_warns_that_the_file_is_plain_text() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run(&["--export", &sandbox.file("vault.csv")]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("1 passwords exported"), "{}", stdout_of(&output));
+    let warning = stderr_of(&output);
+    assert!(warning.contains("plain text"), "{warning}");
+    // The warning must say who can read the file, and that differs between platforms.
+    #[cfg(unix)]
+    assert!(warning.contains("readable only by you"), "{warning}");
+    #[cfg(not(unix))]
+    assert!(warning.contains("permissions of the folder"), "{warning}");
+}
+
+#[test]
+fn an_export_does_not_replace_an_existing_file_unless_forced() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let file = sandbox.file("precious.txt");
+    std::fs::write(&file, "do not lose me").unwrap();
+
+    let refused = sandbox.run(&["--export", &file]);
+    assert_eq!(refused.status.code(), Some(6), "stderr={}", stderr_of(&refused));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "do not lose me");
+
+    assert!(sandbox.run(&["--export", &file, "--force"]).status.success());
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("application,password"));
+}
+
+#[test]
+fn exporting_an_empty_vault_says_that_no_file_was_written() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("empty.csv");
+
+    let output = sandbox.run(&["--export", &file]);
+
+    assert!(output.status.success());
+    assert!(stdout_of(&output).contains("no file was written"), "{}", stdout_of(&output));
+    assert!(!std::path::Path::new(&file).exists());
+}
+
+#[test]
+fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("awkward.csv");
+    for (name, password) in [("site1", "pa,ss\"word"), ("site2", "  spaced pass  "), ("site3", "=cmd|calc")] {
+        assert!(sandbox.run(&["--app", name]).status.success());
+        assert!(sandbox.run(&["--update-custom", name, "--password", password]).status.success());
+    }
+
+    assert!(sandbox.run(&["--export", &file]).status.success());
+    for name in ["site1", "site2", "site3"] {
+        assert!(sandbox.run(&["--delete", name]).status.success());
+    }
+    assert!(sandbox.run(&["--import", &file]).status.success());
+
+    // `--get` prints "Password: <value>"; compare the raw line to keep the surrounding spaces.
+    let get = |name: &str| sandbox.stdout(&["--get", name]);
+    assert!(get("site1").contains("Password: pa,ss\"word"));
+    assert!(get("site2").contains("Password:   spaced pass  "));
+    assert!(get("site3").contains("Password: =cmd|calc"));
+}

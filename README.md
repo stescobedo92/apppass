@@ -65,7 +65,7 @@ $ cargo install apppass --no-default-features --features tui
 - 🤓 **Memorable Passwords**: Diceware passphrases of six random words (about 84 bits of entropy).
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
 - 🕗 **Auto-Lock**: Locks the application after a period of inactivity.
-- 📂 **Export/Import**: Exchange passwords via CSV files.
+- 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
 
 ---
 
@@ -149,12 +149,28 @@ Password updated successfully for 'gmail'.
 
 ### 📂 **Export Passwords to a CSV File**
 
-Save all your passwords to a file:
+Save all your permanent passwords to a file:
 
 ```bash
 $ ./apppass --export passwords.csv
-Passwords exported to 'passwords.csv'.
+12 passwords exported to 'passwords.csv'.
+Warning: the exported file holds your passwords in plain text. ...
 ```
+
+What to expect from an export:
+
+- **It is plain text.** Anyone who gets the file gets your passwords. On Linux and macOS it is
+  created readable only by you. On Windows it gets the permissions of the folder you export to, so
+  export into a folder only you can open (your user profile, for example). Delete the file when
+  you no longer need it.
+- **It never replaces an existing file** unless you add `--force`.
+- **It is complete or it is not written.** If any listed password cannot be read, no file is
+  created and the problem is reported.
+- **It round-trips exactly.** The file is standard CSV (RFC 4180) with the header
+  `application,password`; commas, quotes, spaces and line breaks are preserved. Values that a
+  spreadsheet would run as a formula are written with a leading apostrophe, which `--import`
+  removes again.
+- Temporary passwords are left out.
 
 ---
 
