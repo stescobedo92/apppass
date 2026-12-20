@@ -9,9 +9,9 @@
 
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// First argument of the helper process. Its second argument is the time to wait in seconds.
 pub const HELPER_FLAG: &str = "--clipboard-helper";
@@ -45,7 +45,11 @@ pub fn parse_clear_after(text: &str) -> AppResult<u64> {
 ///
 /// [`AppError::Clipboard`] if there is no clipboard to copy to (a session without a display,
 /// for example). Nothing has been printed or copied in that case.
+#[cfg(not(test))]
 pub fn copy_secret(secret: &str, clear_after: u64) -> AppResult<()> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
     let unavailable = |reason: String| AppError::Clipboard(reason);
 
     let program = std::env::current_exe().map_err(|error| unavailable(error.to_string()))?;
@@ -82,8 +86,28 @@ pub fn copy_secret(secret: &str, clear_after: u64) -> AppResult<()> {
     }
 }
 
+/// In unit tests nothing is copied and no process is started: the secret is only remembered
+/// so that a test can ask what would have been copied.
+#[cfg(test)]
+pub fn copy_secret(secret: &str, _clear_after: u64) -> AppResult<()> {
+    COPIED.with(|copied| *copied.borrow_mut() = Some(secret.to_string()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the code under test last asked to copy, in this thread.
+#[cfg(test)]
+pub fn last_copied() -> Option<String> {
+    COPIED.with(|copied| copied.borrow().clone())
+}
+
 /// Keeps the helper running after this process has ended and its terminal has closed.
-fn detach(command: &mut Command) {
+#[cfg(not(test))]
+fn detach(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -111,7 +135,7 @@ fn detach(command: &mut Command) {
 /// The helper is unaffected: it gets its own pipes.
 ///
 /// This is the only `unsafe` code in the application.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 #[allow(unsafe_code)]
 fn keep_standard_streams_out_of_children() {
     use std::os::windows::io::AsRawHandle;
@@ -139,7 +163,8 @@ fn keep_standard_streams_out_of_children() {
 /// standard output, waits `clear_after` seconds and clears the clipboard if it still holds
 /// the secret. Returns the process exit code.
 pub fn run_helper(clear_after: u64) -> i32 {
-    let mut secret = String::new();
+    // Wiped when the helper ends, so the secret does not linger in freed memory.
+    let mut secret = Zeroizing::new(String::new());
     if std::io::stdin().read_to_string(&mut secret).is_err() || secret.is_empty() {
         println!("no secret was received");
         return 1;

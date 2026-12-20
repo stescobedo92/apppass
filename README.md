@@ -320,6 +320,13 @@ The TUI provides a menu-driven interface with keyboard navigation:
 - **Tab**: Switch between input fields
 - **Esc**: Go back / Cancel
 - **q**: Quit
+- **c**: Copy the selected password to the clipboard (in the list and in the view screen)
+- **s**: Show or hide the password in the view screen
+- **F2**: Show or hide a password while typing it
+
+Passwords stay masked until you ask to see them. Lists hold only names: a password is read from
+the credential store at the moment you view, copy or edit it, and forgotten when you leave that
+screen. A newly generated password is copied to the clipboard instead of being displayed.
 
 Features available in TUI:
 - Create auto-generated or custom passwords

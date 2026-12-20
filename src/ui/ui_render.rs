@@ -10,6 +10,25 @@ use ratatui::{
 /// Shown in place of a password. Its length says nothing about the password.
 const PASSWORD_MASK: &str = "********";
 
+/// A password being typed, as it is drawn: one dot per character unless the user asked to
+/// see it. The dots let the user follow what they type; the text itself stays off the screen.
+fn typed_password(app: &App) -> String {
+    if app.reveal {
+        app.password_input.value.clone()
+    } else {
+        "•".repeat(app.password_input.value.chars().count())
+    }
+}
+
+/// Column of the cursor in the password field: every dot is one cell wide.
+fn typed_password_cursor(app: &App) -> u16 {
+    if app.reveal {
+        app.password_input.cursor_column()
+    } else {
+        app.password_input.cursor_position.min(u16::MAX as usize) as u16
+    }
+}
+
 /// Main render function
 pub fn render(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -61,11 +80,11 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let help_text = match app.mode {
         Mode::Menu => "↑↓: Navigate | Enter: Select | q/Esc: Quit",
         Mode::Create => "Enter: Create | Esc: Back",
-        Mode::CreateCustom => "Tab: Switch Field | Enter: Create | Esc: Back",
-        Mode::List => "↑↓: Navigate | Enter: View | r: Refresh | Esc: Back",
-        Mode::View => "Enter/Esc: Back",
+        Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
+        Mode::List => "↑↓: Navigate | Enter: View | c: Copy | r: Refresh | Esc: Back",
+        Mode::View => "s: Show/Hide | c: Copy | Enter/Esc: Back",
         Mode::UpdateAuto => "↑↓: Navigate | Enter: Select/Save | r: Refresh | Esc: Back",
-        Mode::UpdateCustom => "↑↓: Navigate | Enter: Select | Tab: Switch Field | Esc: Back",
+        Mode::UpdateCustom => "↑↓: Navigate | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back",
         Mode::Delete => "↑↓: Navigate | Enter: Delete | r: Refresh | Esc: Back",
         Mode::GenerateOTP => "Tab: Switch Field | Enter: Generate | Esc: Back",
         Mode::Memorizable => "Enter: Generate | Esc: Back",
@@ -370,11 +389,11 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(Color::White)
     };
     
-    let password_input = Paragraph::new(app.password_input.value.as_str())
+    let password_input = Paragraph::new(typed_password(app))
         .style(password_style)
         .block(
             Block::default()
-                .title("Custom Password (any length)")
+                .title("Custom Password (F2: show/hide)")
                 .borders(Borders::ALL),
         );
     f.render_widget(password_input, chunks[1]);
@@ -408,7 +427,7 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
         let cursor_y = chunks[0].y + 1;
         f.set_cursor_position((cursor_x, cursor_y));
     } else {
-        let cursor_x = chunks[1].x + app.password_input.cursor_column().min(chunks[1].width.saturating_sub(2)) + 1;
+        let cursor_x = chunks[1].x + typed_password_cursor(app).min(chunks[1].width.saturating_sub(2)) + 1;
         let cursor_y = chunks[1].y + 1;
         f.set_cursor_position((cursor_x, cursor_y));
     }
@@ -488,16 +507,28 @@ fn render_view(f: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     f.render_widget(app_name, chunks[0]);
 
-    let password = Paragraph::new(entry.password.as_str())
+    // The password was read when this screen was opened and is forgotten when it closes. It
+    // is drawn only if the user asks.
+    let shown = match (&app.viewed, app.reveal) {
+        (Some(password), true) => password.as_str(),
+        _ => PASSWORD_MASK,
+    };
+    let password = Paragraph::new(shown)
         .style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
         .block(Block::default().title("Password").borders(Borders::ALL))
         .wrap(Wrap { trim: false });
     f.render_widget(password, chunks[1]);
 
-    let info = Paragraph::new("Press Enter or Esc to go back to the list")
+    let help = if app.status_message.is_empty() {
+        "s: show or hide the password | c: copy it to the clipboard | Enter or Esc: back to the list".to_string()
+    } else {
+        app.status_message.clone()
+    };
+    let info = Paragraph::new(help)
         .style(Style::default().fg(Color::Gray))
         .alignment(Alignment::Center)
-        .block(Block::default().borders(Borders::ALL).title("Info"));
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[2]);
 }
 
@@ -650,11 +681,11 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::White)
         };
         
-        let password_input = Paragraph::new(app.password_input.value.as_str())
+        let password_input = Paragraph::new(typed_password(app))
             .style(password_style)
             .block(
                 Block::default()
-                    .title("Password")
+                    .title("Password (F2: show/hide)")
                     .borders(Borders::ALL),
             );
         f.render_widget(password_input, chunks[1]);
@@ -688,7 +719,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             let cursor_y = chunks[0].y + 1;
             f.set_cursor_position((cursor_x, cursor_y));
         } else {
-            let cursor_x = chunks[1].x + app.password_input.cursor_column().min(chunks[1].width.saturating_sub(2)) + 1;
+            let cursor_x = chunks[1].x + typed_password_cursor(app).min(chunks[1].width.saturating_sub(2)) + 1;
             let cursor_y = chunks[1].y + 1;
             f.set_cursor_position((cursor_x, cursor_y));
         }

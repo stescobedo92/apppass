@@ -26,6 +26,7 @@ pub enum AppError {
     /// The index and the credential store disagree; `apppass --doctor` gives the details.
     Inconsistent(String),
     /// The secret could not be copied because there is no usable clipboard.
+    #[cfg_attr(test, allow(dead_code))] // unit tests never start the clipboard helper
     Clipboard(String),
     /// Another apppass process kept the vault locked for too long.
     #[cfg_attr(test, allow(dead_code))] // unit tests never wait for the lock

@@ -6,6 +6,7 @@ use crate::app::keyring::{
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 /// How often the running TUI removes temporary passwords that have expired.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -52,8 +53,8 @@ pub enum Pending {
     Regenerate { from: String, to: String },
 }
 
-/// Input field for forms
-#[derive(Debug, Clone)]
+/// Input field for forms. It may hold a password, so its text is wiped when it is cleared or
+/// dropped, it cannot be cloned, and its `Debug` form does not include the text.
 pub struct InputField {
     pub value: String,
     /// Position of the cursor, counted in characters (not bytes) from the start of `value`.
@@ -70,6 +71,7 @@ impl InputField {
 
     /// Replaces the text and puts the cursor at its end.
     pub fn set(&mut self, value: String) {
+        self.value.zeroize();
         self.cursor_position = value.chars().count();
         self.value = value;
     }
@@ -97,7 +99,7 @@ impl InputField {
     }
 
     pub fn clear(&mut self) {
-        self.value.clear();
+        self.value.zeroize();
         self.cursor_position = 0;
     }
 
@@ -121,6 +123,21 @@ impl InputField {
     }
 }
 
+impl Drop for InputField {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+impl std::fmt::Debug for InputField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputField")
+            .field("value", &"<hidden>")
+            .field("cursor_position", &self.cursor_position)
+            .finish()
+    }
+}
+
 /// The name the interface uses for each kind of password
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
@@ -130,11 +147,11 @@ fn kind_label(kind: Kind) -> &'static str {
     }
 }
 
-/// Password entry
+/// An application in a list. The password is deliberately not here: lists only show names,
+/// and a password is read from the vault at the moment it is viewed, copied or edited.
 #[derive(Debug, Clone)]
 pub struct PasswordEntry {
     pub app_name: String,
-    pub password: String,
     #[allow(dead_code)]
     pub password_type: String, // "auto", "custom" or "temporary"
 }
@@ -175,6 +192,10 @@ pub struct App {
     pub closed_for_inactivity: bool,
     /// A destructive action that has been asked for and not yet confirmed
     pub pending: Option<Pending>,
+    /// The password being viewed, held only while its screen is open
+    pub viewed: Option<Zeroizing<String>>,
+    /// Whether the password on screen (viewed or being typed) is shown instead of masked
+    pub reveal: bool,
 }
 
 impl App {
@@ -201,6 +222,8 @@ impl App {
             last_activity: Instant::now(),
             closed_for_inactivity: false,
             pending: None,
+            viewed: None,
+            reveal: false,
         }
     }
 
@@ -240,7 +263,35 @@ impl App {
         self.app_name_input.clear();
         self.password_input.clear();
         self.length_input.clear();
-        self.status_message.clear();
+        self.status_message.zeroize();
+        self.viewed = None;
+        self.reveal = false;
+        self.pending = None;
+    }
+
+    /// Copies `secret` to the clipboard and returns what to tell the user about it.
+    fn copy(&self, secret: &str) -> String {
+        use crate::app::clipboard::{copy_secret, DEFAULT_CLEAR_AFTER};
+        match copy_secret(secret, DEFAULT_CLEAR_AFTER) {
+            Ok(()) => format!("Copied to the clipboard, which will be cleared in {} seconds.", DEFAULT_CLEAR_AFTER),
+            Err(_) => "The clipboard is not available: open it from the list to see it.".to_string(),
+        }
+    }
+
+    /// The application selected in the current list, if there is one.
+    fn selected_name(&self) -> Option<String> {
+        self.password_list.get(self.selected_list_item).map(|entry| entry.app_name.clone())
+    }
+
+    /// Copies the password of `name` without displaying it.
+    fn copy_password_of(&mut self, name: &str) {
+        self.status_message = match get_from_keyring(name) {
+            Ok(password) => {
+                let password = Zeroizing::new(password);
+                format!("✓ Password for '{}'. {}", name, self.copy(&password))
+            }
+            Err(e) => format!("✗ Error: {}", e),
+        };
     }
 
     /// Save the default password length among the settings
@@ -303,12 +354,15 @@ impl App {
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
             },
             Pending::Regenerate { from, to } => {
-                let new_password = crate::app::password::random_alphanumeric(self.default_password_length);
+                let new_password =
+                    Zeroizing::new(crate::app::password::random_alphanumeric(self.default_password_length));
                 match rename_and_replace(&from, &to, &new_password, Kind::Auto) {
                     Ok(_) => {
                         self.status_message = format!(
-                            "✓ Password updated for '{}' (regenerated with {} chars)",
-                            to, self.default_password_length
+                            "✓ Password updated for '{}' (regenerated with {} chars). {}",
+                            to,
+                            self.default_password_length,
+                            self.copy(&new_password)
                         );
                         self.is_editing = false;
                         self.app_name_input.clear();
@@ -355,6 +409,7 @@ impl App {
                         self.mode = Mode::CreateCustom;
                         self.app_name_input.clear();
                         self.password_input.clear();
+                        self.reveal = false;
                         self.active_input = 0;
                     }
                     2 => {
@@ -464,11 +519,13 @@ impl App {
                         &self.app_name_input.value,
                         Some(self.default_password_length),
                     ) {
-                        Ok(_) => {
+                        Ok(password) => {
+                            let password = Zeroizing::new(password);
                             self.status_message = format!(
-                                "✓ Password auto-generated ({} chars) for '{}'",
+                                "✓ Password auto-generated ({} chars) for '{}'. {}",
                                 self.default_password_length,
-                                self.app_name_input.value
+                                self.app_name_input.value,
+                                self.copy(&password)
                             );
                             self.app_name_input.clear();
                         }
@@ -499,7 +556,12 @@ impl App {
     fn handle_create_custom_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
             KeyCode::Esc => {
+                self.password_input.clear();
+                self.reveal = false;
                 self.mode = Mode::Menu;
+            }
+            KeyCode::F(2) => {
+                self.reveal = !self.reveal;
             }
             KeyCode::Tab => {
                 self.active_input = (self.active_input + 1) % 2;
@@ -518,6 +580,7 @@ impl App {
                                 "✓ Custom password saved for '{}'",
                                 self.app_name_input.value
                             );
+                            self.reveal = false;
                             self.app_name_input.clear();
                             self.password_input.clear();
                             self.active_input = 0;
@@ -583,13 +646,10 @@ impl App {
             }
         };
         for record in listed.into_iter().filter(|record| wanted(record.kind)) {
-            if let Ok(password) = get_from_keyring(&record.name) {
-                self.password_list.push(PasswordEntry {
-                    app_name: record.name,
-                    password,
-                    password_type: kind_label(record.kind).to_string(),
-                });
-            }
+            self.password_list.push(PasswordEntry {
+                password_type: kind_label(record.kind).to_string(),
+                app_name: record.name,
+            });
         }
     }
 
@@ -617,10 +677,21 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if !self.password_list.is_empty()
-                    && self.selected_list_item < self.password_list.len()
-                {
-                    self.mode = Mode::View;
+                // The password is read now, for this screen only, and starts out masked.
+                if let Some(name) = self.selected_name() {
+                    match get_from_keyring(&name) {
+                        Ok(password) => {
+                            self.viewed = Some(Zeroizing::new(password));
+                            self.reveal = false;
+                            self.mode = Mode::View;
+                        }
+                        Err(e) => self.status_message = format!("✗ Error: {}", e),
+                    }
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(name) = self.selected_name() {
+                    self.copy_password_of(&name);
                 }
             }
             KeyCode::Char('r') => {
@@ -636,7 +707,20 @@ impl App {
     fn handle_view_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
             KeyCode::Esc | KeyCode::Enter => {
+                // Leaving the screen forgets the password.
+                self.viewed = None;
+                self.reveal = false;
                 self.mode = Mode::List;
+            }
+            KeyCode::Char('s') => {
+                self.reveal = !self.reveal;
+            }
+            KeyCode::Char('c') => {
+                if let Some(password) = self.viewed.take() {
+                    let note = self.copy(&password);
+                    self.status_message = format!("✓ {}", note);
+                    self.viewed = Some(password);
+                }
             }
             _ => {}
         }
@@ -730,12 +814,18 @@ impl App {
                 if self.is_editing {
                     // Cancel editing, return to list selection
                     self.is_editing = false;
+                    self.reveal = false;
                     self.app_name_input.clear();
                     self.password_input.clear();
                     self.active_input = 0;
                     self.status_message = "Editing cancelled".to_string();
                 } else {
                     self.mode = Mode::Menu;
+                }
+            }
+            KeyCode::F(2) => {
+                if self.is_editing {
+                    self.reveal = !self.reveal;
                 }
             }
             KeyCode::Up => {
@@ -756,13 +846,19 @@ impl App {
             KeyCode::Enter => {
                 if !self.is_editing {
                     // First Enter: Load selected password for editing
-                    if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
-                        let entry = &self.password_list[self.selected_list_item];
-                        self.is_editing = true;
-                        self.app_name_input.set(entry.app_name.clone());
-                        self.password_input.set(entry.password.clone());
-                        self.active_input = 0;
-                        self.status_message = "Edit app name/password, press Enter to save (Tab to switch fields, Esc to cancel)".to_string();
+                    if let Some(name) = self.selected_name() {
+                        // The password is read only now that it is going to be edited.
+                        match get_from_keyring(&name) {
+                            Ok(password) => {
+                                self.is_editing = true;
+                                self.reveal = false;
+                                self.app_name_input.set(name);
+                                self.password_input.set(password);
+                                self.active_input = 0;
+                                self.status_message = "Edit app name/password, press Enter to save (Tab to switch fields, F2 to show, Esc to cancel)".to_string();
+                            }
+                            Err(e) => self.status_message = format!("✗ Error: {}", e),
+                        }
                     }
                 } else {
                     // Validate inputs
@@ -778,7 +874,7 @@ impl App {
                     // Save changes
                     let old_app_name = self.password_list[self.selected_list_item].app_name.clone();
                     let new_app_name = self.app_name_input.value.clone();
-                    let new_password = self.password_input.value.clone();
+                    let new_password = Zeroizing::new(self.password_input.value.clone());
                     
                     // Saved under the new name before anything of the old one is removed,
                     // and never over another application.
@@ -786,6 +882,7 @@ impl App {
                         Ok(_) => {
                             self.status_message = format!("✓ Custom password updated for '{}'", new_app_name);
                             self.is_editing = false;
+                            self.reveal = false;
                             self.app_name_input.clear();
                             self.password_input.clear();
                             self.active_input = 0;
@@ -909,9 +1006,12 @@ impl App {
                     // Use the configured default password length for OTP
                     match crate::app::otp::generate_otp(&self.app_name_input.value, ttl, self.default_password_length) {
                         Ok(otp) => {
+                            let otp = Zeroizing::new(otp);
                             self.status_message = format!(
-                                "✓ Temporary password saved for '{}' (expires in {} seconds): {}",
-                                self.app_name_input.value, ttl, otp
+                                "✓ Temporary password saved for '{}' (expires in {} seconds). {}",
+                                self.app_name_input.value,
+                                ttl,
+                                self.copy(&otp)
                             );
                         }
                         Err(e) => {
@@ -965,12 +1065,14 @@ impl App {
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
                     match crate::app::password::generate_memorizable_password(&self.app_name_input.value, None) {
-                        Ok((_, bits)) => {
+                        Ok((password, bits)) => {
+                            let password = Zeroizing::new(password);
                             self.status_message = format!(
-                                "✓ Memorizable password generated for '{}' ({} words, about {:.0} bits)",
+                                "✓ Memorizable password generated for '{}' ({} words, about {:.0} bits). {}",
                                 self.app_name_input.value,
                                 crate::app::passphrase::DEFAULT_WORDS,
-                                bits
+                                bits,
+                                self.copy(&password)
                             );
                             self.app_name_input.clear();
                         }
@@ -1292,6 +1394,128 @@ mod tests {
         let mask = |name: &str| row_of(&rows, name).matches('*').count();
         assert!(mask("short-one") > 0, "passwords are masked");
         assert_eq!(mask("short-one"), mask("long-one"), "the mask must not depend on the password");
+    }
+
+    fn shows(app: &App, text: &str) -> bool {
+        screen(app).iter().any(|row| row.contains(text))
+    }
+
+    /// A vault with one custom password, opened at the given menu entry.
+    fn app_with_bank_password(menu: usize) -> App {
+        let mut app = fresh_app();
+        crate::app::keyring::save_password("bank", "Sup3rS3cretBank", Kind::Custom).unwrap();
+        app.selected_menu = menu;
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn a_password_being_typed_is_masked_until_the_user_asks_to_see_it() {
+        let mut app = fresh_app();
+        app.selected_menu = 1; // Create Custom Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "github");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "MyTypedSecret42");
+
+        assert!(!shows(&app, "MyTypedSecret42"), "the password is on screen in clear");
+        assert!(shows(&app, "github"), "the name is not a secret");
+
+        press(&mut app, KeyCode::F(2));
+        assert!(shows(&app, "MyTypedSecret42"), "F2 shows it");
+
+        press(&mut app, KeyCode::F(2));
+        assert!(!shows(&app, "MyTypedSecret42"), "and F2 hides it again");
+    }
+
+    #[test]
+    fn screens_that_only_show_names_hold_no_passwords_in_memory() {
+        for menu in [2, 4, 5] {
+            // List, Update Custom, Delete
+            let app = app_with_bank_password(menu);
+
+            assert!(!app.password_list.is_empty());
+            assert!(!format!("{:?}", app.password_list).contains("Sup3rS3cretBank"), "menu {menu}");
+            assert_eq!(app.password_input.value, "", "menu {menu}");
+            assert!(app.viewed.is_none(), "menu {menu}");
+        }
+    }
+
+    #[test]
+    fn a_viewed_password_stays_hidden_until_asked_and_is_forgotten_on_leaving() {
+        let mut app = app_with_bank_password(2); // List All Passwords
+
+        press(&mut app, KeyCode::Enter); // view "bank"
+        assert_eq!(app.mode, Mode::View);
+        assert!(!shows(&app, "Sup3rS3cretBank"), "viewing does not put the password on screen by itself");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert!(shows(&app, "Sup3rS3cretBank"));
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::List);
+        assert!(app.viewed.is_none(), "the password is not kept after leaving the screen");
+        assert!(!shows(&app, "Sup3rS3cretBank"));
+    }
+
+    #[test]
+    fn a_password_can_be_copied_from_the_list_without_ever_being_shown() {
+        let mut app = app_with_bank_password(2);
+
+        press(&mut app, KeyCode::Char('c'));
+
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("Sup3rS3cretBank"));
+        assert!(app.status_message.contains("clipboard"), "status: {}", app.status_message);
+        assert!(!shows(&app, "Sup3rS3cretBank"));
+        assert!(app.viewed.is_none());
+    }
+
+    #[test]
+    fn a_new_temporary_password_is_copied_instead_of_being_left_in_the_status_bar() {
+        let mut app = fresh_app();
+        app.selected_menu = 6; // Generate Temporary Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "vpn");
+
+        press(&mut app, KeyCode::Enter);
+
+        let stored = get_from_keyring("vpn").unwrap();
+        assert!(!app.status_message.contains(&stored), "status: {}", app.status_message);
+        assert!(!shows(&app, &stored));
+        assert_eq!(crate::app::clipboard::last_copied(), Some(stored));
+    }
+
+    #[test]
+    fn a_newly_generated_password_is_copied_so_it_can_be_used() {
+        let mut app = fresh_app();
+        app.selected_menu = 0; // Create New Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "gmail");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(crate::app::clipboard::last_copied(), Some(get_from_keyring("gmail").unwrap()));
+        assert!(app.status_message.contains("clipboard"), "status: {}", app.status_message);
+    }
+
+    #[test]
+    fn a_custom_password_is_loaded_only_while_it_is_being_edited() {
+        let mut app = app_with_bank_password(4); // Update Custom Password
+        assert_eq!(app.password_input.value, "");
+
+        press(&mut app, KeyCode::Enter); // start editing
+        assert_eq!(app.password_input.value, "Sup3rS3cretBank");
+        assert!(!shows(&app, "Sup3rS3cretBank"), "and it is masked while editing");
+
+        press(&mut app, KeyCode::Esc); // cancel
+        assert_eq!(app.password_input.value, "");
+    }
+
+    #[test]
+    fn the_debug_form_of_an_input_field_does_not_contain_what_was_typed() {
+        let field = typed("s3cret-typed");
+
+        assert!(!format!("{field:?}").contains("s3cret-typed"));
     }
 
     // --- Nothing is destroyed without a confirmation ---------------------------------------
