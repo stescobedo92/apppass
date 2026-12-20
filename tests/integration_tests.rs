@@ -699,3 +699,43 @@ fn only_one_of_several_simultaneous_creations_of_the_same_name_succeeds() {
         assert_eq!((succeeded, refused), (1, 9), "round {round}: exit codes {codes:?}");
     }
 }
+
+// --- The size limit of the Windows credential store ------------------------------------------
+
+#[test]
+fn a_vault_can_grow_well_past_what_one_windows_credential_can_hold() {
+    let sandbox = Sandbox::new();
+    let windows_limit = [("APPPASS_TEST_BLOB_LIMIT", "2560")];
+
+    for n in 0..80 {
+        let name = format!("service-account-{n:04}");
+        let output = sandbox.run_with_env(&windows_limit, &["--app", &name]);
+        assert!(output.status.success(), "{name}: {}", stderr_of(&output));
+    }
+
+    let listed = stdout_of(&sandbox.run_with_env(&windows_limit, &["--list"]));
+    assert_eq!(listed.matches("service-account-").count(), 80);
+    assert!(sandbox.run_with_env(&windows_limit, &["--doctor"]).status.success());
+}
+
+#[test]
+fn listing_while_other_processes_write_never_fails_or_reports_damage() {
+    let sandbox = Sandbox::new();
+    let windows_limit = [("APPPASS_TEST_BLOB_LIMIT", "2560")];
+    // Enough applications for the list to span several pieces.
+    for n in 0..40 {
+        assert!(sandbox.run_with_env(&windows_limit, &["--app", &format!("service-account-{n:04}")]).status.success());
+    }
+
+    let writers: Vec<_> = (0..8).map(|n| sandbox.spawn(&["--app", &format!("late-{n}")])).collect();
+    for _ in 0..12 {
+        let output = sandbox.run(&["--list"]);
+        assert!(output.status.success(), "a reader failed: {}", stderr_of(&output));
+        assert!(stdout_of(&output).matches("service-account-").count() == 40, "a reader saw a partial list");
+    }
+    for mut writer in writers {
+        assert!(writer.wait().unwrap().success());
+    }
+
+    assert_eq!(sandbox.stdout(&["--list"]).matches("late-").count(), 8);
+}

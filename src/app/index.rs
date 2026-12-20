@@ -13,8 +13,15 @@ use serde::{Deserialize, Serialize};
 /// Version of the index format written by this build.
 pub const FORMAT_VERSION: u32 = 2;
 
-/// Key of the index inside [`META_SERVICE`].
-const INDEX_KEY: &str = "index";
+/// Key of the head of the index inside [`META_SERVICE`].
+const HEAD_KEY: &str = "index";
+
+/// Largest piece of the index, in UTF-16 code units.
+///
+/// The Windows credential store rejects a secret over 2560 bytes and measures it in UTF-16,
+/// which is 1280 units. A single entry holding the whole list would therefore stop growing
+/// after a few dozen applications. The list is stored in pieces that stay well below that.
+const MAX_PIECE_UNITS: usize = 1000;
 
 /// How a password came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,15 +53,47 @@ impl Record {
 }
 
 /// The list of applications, sorted by name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
-    version: u32,
     entries: Vec<Record>,
 }
 
-impl Default for Index {
-    fn default() -> Self {
-        Self { version: FORMAT_VERSION, entries: Vec::new() }
+/// Where the pieces of the index are. This is the only part written in a single step, so
+/// replacing it is what makes a new version of the index take effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Head {
+    version: u32,
+    slot: Slot,
+    pieces: usize,
+    /// Goes up by one on every save. A reader that finds the same generation before and after
+    /// reading the pieces knows that all of them belong to one version.
+    generation: u64,
+}
+
+/// The index alternates between two sets of keys. A new version is written to the set that
+/// is not in use, and only then does the head point to it: the version in use is never
+/// modified in place, so an interrupted save leaves it intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Slot {
+    A,
+    B,
+}
+
+impl Slot {
+    fn other(self) -> Self {
+        match self {
+            Slot::A => Slot::B,
+            Slot::B => Slot::A,
+        }
+    }
+
+    fn piece_key(self, number: usize) -> String {
+        let letter = match self {
+            Slot::A => 'a',
+            Slot::B => 'b',
+        };
+        format!("{HEAD_KEY}.{letter}.{number}")
     }
 }
 
@@ -87,6 +126,38 @@ impl Index {
     }
 }
 
+/// The value stored under `key`, `None` if there is none.
+fn read(key: &str) -> AppResult<Option<String>> {
+    let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
+    match entry.get_password() {
+        Ok(text) => Ok(Some(text)),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+fn write(key: &str, value: &str) -> AppResult<()> {
+    let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
+    entry.set_password(value).map_err(AppError::Store)
+}
+
+/// Deletes `key` and says whether there was anything to delete.
+fn delete(key: &str) -> AppResult<bool> {
+    let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(KeyringError::NoEntry) => Ok(false),
+        Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+fn damaged(detail: impl std::fmt::Display) -> AppError {
+    AppError::Inconsistent(format!(
+        "the list of applications is damaged and was left untouched ({detail}); \
+         the passwords themselves are still in the credential store"
+    ))
+}
+
 /// Reads the index. A vault that has never been used is an empty index, and a vault in the
 /// 1.x layout is migrated first.
 ///
@@ -97,61 +168,149 @@ impl Index {
 /// anything modified.
 pub fn load() -> AppResult<Index> {
     match read_stored()? {
-        // A single read is atomic in every credential store: no lock is needed.
-        Some(text) => parse(&text),
+        Some((_, index)) => Ok(index),
         // There is no index yet. Finding out whether a 1.x vault must be migrated writes to
         // the store, so it happens with the lock held.
         None => {
             let _lock = guard::acquire()?;
-            load_locked()
+            Ok(load_locked()?.1)
         }
     }
 }
 
-/// The index as stored, `None` if none has been written yet.
-fn read_stored() -> AppResult<Option<String>> {
-    let entry = store::entry(META_SERVICE, INDEX_KEY).map_err(AppError::Store)?;
-    match entry.get_password() {
-        Ok(text) => Ok(Some(text)),
-        Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(AppError::Store(error)),
+/// The index as stored, with its head. `None` if none has been written yet.
+fn read_stored() -> AppResult<Option<(Head, Index)>> {
+    read_consistent(&mut |key| read(key))
+}
+
+/// How many times a read is repeated when saves by other processes keep overtaking it.
+const READ_ATTEMPTS: usize = 20;
+
+/// Reads the head and its pieces as one consistent version, without taking the lock.
+///
+/// A save writes its pieces to the slot that is not in use, replaces the head, and then
+/// removes the pieces of the previous version. A reader that started before the head was
+/// replaced may therefore find a piece gone, or, if the slot was reused meanwhile, pieces of
+/// a later version. The head is read again after the pieces: if it has not changed, nothing
+/// was written in between and what was read is one version. Otherwise the read starts over.
+///
+/// `read` returns the value stored under a key.
+fn read_consistent(
+    read: &mut dyn FnMut(&str) -> AppResult<Option<String>>,
+) -> AppResult<Option<(Head, Index)>> {
+    for _ in 0..READ_ATTEMPTS {
+        let Some(head) = read_head(read)? else {
+            return Ok(None);
+        };
+        let pieces = read_pieces(&head, read)?;
+        if read_head(read)? != Some(head) {
+            continue; // another process saved while this one was reading
+        }
+        let mut entries = pieces?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.dedup_by(|a, b| a.name == b.name);
+        return Ok(Some((head, Index { entries })));
     }
+    Err(AppError::Busy)
+}
+
+fn read_head(read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> AppResult<Option<Head>> {
+    let Some(text) = read(HEAD_KEY)? else {
+        return Ok(None);
+    };
+    let head: Head = serde_json::from_str(&text).map_err(damaged)?;
+    if head.version > FORMAT_VERSION {
+        return Err(AppError::Inconsistent(format!(
+            "this vault was written by a newer apppass (format {}, this build understands {}); \
+             update apppass to use it",
+            head.version, FORMAT_VERSION
+        )));
+    }
+    Ok(Some(head))
+}
+
+/// The records in the pieces of `head`. The outer error is a store that cannot be read; the
+/// inner one is a piece that is missing or unreadable, which only counts as damage if the
+/// head turns out not to have changed meanwhile.
+fn read_pieces(
+    head: &Head,
+    read: &mut dyn FnMut(&str) -> AppResult<Option<String>>,
+) -> AppResult<AppResult<Vec<Record>>> {
+    let mut entries = Vec::new();
+    for number in 0..head.pieces {
+        let Some(piece) = read(&head.slot.piece_key(number))? else {
+            return Ok(Err(damaged(format!("piece {} of {} is missing", number + 1, head.pieces))));
+        };
+        match serde_json::from_str::<Vec<Record>>(&piece) {
+            Ok(records) => entries.extend(records),
+            Err(error) => return Ok(Err(damaged(error))),
+        }
+    }
+    Ok(Ok(entries))
 }
 
 /// Reads the index, migrating a 1.x vault if there is one. The caller must hold the lock.
-fn load_locked() -> AppResult<Index> {
+/// The head is `None` while nothing has been written.
+fn load_locked() -> AppResult<(Option<Head>, Index)> {
     match read_stored()? {
-        Some(text) => parse(&text),
+        Some((head, index)) => Ok((Some(head), index)),
         None => legacy::migrate(),
     }
 }
 
-fn parse(text: &str) -> AppResult<Index> {
-    let mut index: Index = serde_json::from_str(text).map_err(|error| {
-        AppError::Inconsistent(format!(
-            "the list of applications is damaged and was left untouched ({error}); \
-             the passwords themselves are still in the credential store"
-        ))
-    })?;
-    if index.version > FORMAT_VERSION {
-        return Err(AppError::Inconsistent(format!(
-            "this vault was written by a newer apppass (format {}, this build understands {}); \
-             update apppass to use it",
-            index.version, FORMAT_VERSION
-        )));
+/// Splits the records into pieces of at most [`MAX_PIECE_UNITS`], each a JSON array.
+fn pieces_of(records: &[Record]) -> AppResult<Vec<String>> {
+    let mut pieces = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut units = 2; // the brackets
+    for record in records {
+        let json = serde_json::to_string(record)
+            .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
+        let needed = json.encode_utf16().count() + usize::from(!current.is_empty());
+        if !current.is_empty() && units + needed > MAX_PIECE_UNITS {
+            pieces.push(format!("[{}]", current.join(",")));
+            current.clear();
+            units = 2;
+        }
+        units += json.encode_utf16().count() + usize::from(!current.is_empty());
+        current.push(json);
     }
-    index.version = FORMAT_VERSION;
-    index.entries.sort_by(|a, b| a.name.cmp(&b.name));
-    index.entries.dedup_by(|a, b| a.name == b.name);
-    Ok(index)
+    if !current.is_empty() {
+        pieces.push(format!("[{}]", current.join(",")));
+    }
+    Ok(pieces)
 }
 
-/// Writes the index.
-fn save(index: &Index) -> AppResult<()> {
-    let text = serde_json::to_string(index)
+/// Writes the index and returns its new head. The caller must hold the lock.
+///
+/// The pieces go to the slot that is not in use and the head is replaced last. If anything
+/// fails before that, the head still points to the previous, untouched version.
+fn save(index: &Index, current: Option<Head>) -> AppResult<Head> {
+    let slot = current.map_or(Slot::A, |head| head.slot.other());
+    let pieces = pieces_of(index.records())?;
+
+    for (number, piece) in pieces.iter().enumerate() {
+        write(&slot.piece_key(number), piece)?;
+    }
+    // Pieces left in this slot by an interrupted save must not outlive it.
+    let mut stale = pieces.len();
+    while delete(&slot.piece_key(stale))? {
+        stale += 1;
+    }
+
+    let generation = current.map_or(1, |head| head.generation + 1);
+    let head = Head { version: FORMAT_VERSION, slot, pieces: pieces.len(), generation };
+    let text = serde_json::to_string(&head)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
-    let entry = store::entry(META_SERVICE, INDEX_KEY).map_err(AppError::Store)?;
-    entry.set_password(&text).map_err(AppError::Store)
+    write(HEAD_KEY, &text)?;
+
+    // The new version is in effect. The old pieces are no longer referenced by anything.
+    if let Some(old) = current {
+        for number in 0..old.pieces {
+            let _ = delete(&old.slot.piece_key(number));
+        }
+    }
+    Ok(head)
 }
 
 /// Loads the index, applies `change` and saves the result if it is different. If `change`
@@ -163,13 +322,37 @@ fn save(index: &Index) -> AppResult<()> {
 /// call back into this module: the lock is not re-entrant.
 pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T> {
     let _lock = guard::acquire()?;
-    let before = load_locked()?;
+    let (head, before) = load_locked()?;
     let mut index = before.clone();
     let outcome = change(&mut index)?;
     if index != before {
-        save(&index)?;
+        save(&index, head)?;
     }
     Ok(outcome)
+}
+
+/// Like [`update`], followed by `then`: the index is changed and saved first, and if `then`
+/// fails the index is put back as it was.
+///
+/// This is how a password is written. Recording the application first means that a password
+/// the store refuses, or an interruption between the two steps, can at worst leave a record
+/// without a password, which `--doctor` reports and repairs. The other order could leave a
+/// password that nothing lists.
+pub fn update_then<T>(
+    change: impl FnOnce(&mut Index) -> AppResult<()>,
+    then: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    let _lock = guard::acquire()?;
+    let (head, before) = load_locked()?;
+    let mut index = before.clone();
+    change(&mut index)?;
+    let saved = if index != before { Some(save(&index, head)?) } else { None };
+
+    then().inspect_err(|_| {
+        if let Some(new_head) = saved {
+            let _ = save(&before, Some(new_head));
+        }
+    })
 }
 
 /// Migration from the 1.x layout.
@@ -179,9 +362,9 @@ pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T
 /// of applications called `name_type` and `name_otp_expiry`, all under the same service as
 /// the real passwords.
 mod legacy {
-    use super::{save, Index, Kind, Record};
+    use super::{save, write, Head, Index, Kind, Record};
     use crate::app::error::{AppError, AppResult};
-    use crate::app::{store, META_SERVICE, SECRET_SERVICE};
+    use crate::app::{store, SECRET_SERVICE};
     use keyring::Error as KeyringError;
 
     const INDEX: &str = "apppass_index";
@@ -211,9 +394,9 @@ mod legacy {
     /// Everything is read before anything is written: if the store cannot be read, the
     /// migration fails and the old layout stays exactly as it was. Passwords are never
     /// moved, changed or deleted.
-    pub fn migrate() -> AppResult<Index> {
+    pub fn migrate() -> AppResult<(Option<Head>, Index)> {
         let Some(list) = read(INDEX)? else {
-            return Ok(Index::default());
+            return Ok((None, Index::default()));
         };
 
         let mut index = Index::default();
@@ -258,15 +441,14 @@ mod legacy {
         // Anything else stored under that name is not an old index: it may be the password of
         // an application that happens to be called like it, and it is left alone.
         if index.records().is_empty() {
-            return Ok(Index::default());
+            return Ok((None, Index::default()));
         }
         let password_length = read(PASSWORD_LENGTH)?.filter(|value| value.parse::<usize>().is_ok());
 
         // Nothing has been modified up to here. Write the new layout first, then retire the old.
-        save(&index)?;
+        let head = save(&index, None)?;
         if let Some(length) = &password_length {
-            let entry = store::entry(META_SERVICE, PASSWORD_LENGTH).map_err(AppError::Store)?;
-            entry.set_password(length).map_err(AppError::Store)?;
+            write(PASSWORD_LENGTH, length)?;
             bookkeeping.push(PASSWORD_LENGTH.to_string());
         }
         for key in &bookkeeping {
@@ -285,7 +467,7 @@ mod legacy {
                 made_permanent.join(", ")
             );
         }
-        Ok(index)
+        Ok((Some(head), index))
     }
 }
 
@@ -377,13 +559,242 @@ mod tests {
     #[test]
     fn an_index_written_by_a_newer_version_is_refused_and_left_alone() {
         memory::fresh();
-        let newer = r#"{"version":99,"entries":[]}"#;
+        let newer = r#"{"version":99,"slot":"a","pieces":0,"generation":1}"#;
         raw_set(META_SERVICE, "index", newer);
 
         assert!(matches!(load(), Err(AppError::Inconsistent(_))));
         let attempt = update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) });
         assert!(attempt.is_err());
         assert_eq!(raw_get(META_SERVICE, "index").as_deref(), Some(newer));
+    }
+
+    // --- The index is stored in pieces that fit any credential store -----------------------
+
+    /// The Windows credential store rejects secrets over 2560 bytes, measured in UTF-16.
+    const WINDOWS_LIMIT: usize = 2560;
+
+    fn many_records(count: usize) -> Vec<Record> {
+        (0..count).map(|n| record(&format!("service-account-{n:04}"), Kind::Auto)).collect()
+    }
+
+    fn store_all(records: &[Record]) {
+        update(|index| {
+            for record in records {
+                index.upsert(record.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_large_index_is_stored_within_the_size_limit_of_the_store() {
+        memory::fresh();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+        let records = many_records(500);
+
+        store_all(&records);
+
+        assert_eq!(load().unwrap().records(), records.as_slice());
+        assert!(memory::users_of(META_SERVICE).len() > 2, "it took several pieces");
+    }
+
+    #[test]
+    fn names_with_wide_characters_still_fit_the_limit() {
+        // A character outside the basic plane takes two UTF-16 units: sizes are measured in
+        // the units the store counts, not in characters.
+        memory::fresh();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+        let records: Vec<Record> = (0..60).map(|n| record(&format!("{}{n:03}", "🔐".repeat(40)), Kind::Custom)).collect();
+
+        store_all(&records);
+
+        assert_eq!(load().unwrap().records().len(), 60);
+    }
+
+    #[test]
+    fn shrinking_the_index_leaves_no_stale_pieces_behind() {
+        memory::fresh();
+        let records = many_records(300);
+        store_all(&records);
+
+        update(|index| {
+            for record in &records[1..] {
+                index.remove(&record.name);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(load().unwrap().records(), &records[..1]);
+        assert_eq!(memory::users_of(META_SERVICE).len(), 2, "the head and one piece: {:?}", memory::users_of(META_SERVICE));
+    }
+
+    #[test]
+    fn an_empty_index_after_deleting_everything_is_still_an_index() {
+        memory::fresh();
+        store_all(&many_records(3));
+
+        update(|index| { for record in many_records(3) { index.remove(&record.name); } Ok(()) }).unwrap();
+
+        assert!(load().unwrap().records().is_empty());
+        assert_eq!(memory::users_of(META_SERVICE), ["index"]);
+    }
+
+    #[test]
+    fn a_save_that_fails_half_way_keeps_the_previous_index() {
+        memory::fresh();
+        store_all(&many_records(100));
+        // From now on nothing larger than a few bytes can be written: the next save fails
+        // after the store has already accepted nothing or only part of the new pieces.
+        memory::set_blob_limit(Some(8));
+
+        let attempt = update(|index| { index.upsert(record("one-more", Kind::Auto)); Ok(()) });
+
+        assert!(matches!(attempt, Err(AppError::Store(_))), "got {attempt:?}");
+        memory::set_blob_limit(None);
+        assert_eq!(load().unwrap().records().len(), 100);
+        assert!(load().unwrap().get("one-more").is_none());
+    }
+
+    #[test]
+    fn a_missing_piece_is_reported_and_nothing_is_overwritten() {
+        memory::fresh();
+        store_all(&many_records(300));
+        let piece = memory::users_of(META_SERVICE).into_iter().find(|key| key != "index").unwrap();
+        store::entry(META_SERVICE, &piece).unwrap().delete_credential().unwrap();
+
+        assert!(matches!(load(), Err(AppError::Inconsistent(_))));
+        assert!(update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) }).is_err());
+    }
+
+    #[test]
+    fn when_the_follow_up_fails_the_index_change_is_undone() {
+        memory::fresh();
+        store_all(&[record("gmail", Kind::Custom)]);
+
+        let outcome: AppResult<()> = update_then(
+            |index| {
+                index.upsert(record("gmail", Kind::Auto));
+                index.upsert(record("new", Kind::Auto));
+                Ok(())
+            },
+            || Err(AppError::InvalidInput("the password could not be written".into())),
+        );
+
+        assert!(outcome.is_err());
+        assert_eq!(load().unwrap().records(), [record("gmail", Kind::Custom)]);
+    }
+
+    // --- Reading while another process is saving --------------------------------------------
+
+    /// A store whose content changes when a given key is read, as if another process saved a
+    /// new version of the index at that moment.
+    struct ChangingStore {
+        entries: std::collections::HashMap<String, String>,
+        when_reading: String,
+        then: Option<Vec<(String, Option<String>)>>,
+    }
+
+    impl ChangingStore {
+        fn read(&mut self, key: &str) -> AppResult<Option<String>> {
+            if key == self.when_reading {
+                for (key, value) in self.then.take().unwrap_or_default() {
+                    match value {
+                        Some(value) => self.entries.insert(key, value),
+                        None => self.entries.remove(&key),
+                    };
+                }
+            }
+            Ok(self.entries.get(key).cloned())
+        }
+    }
+
+    fn head_json(slot: &str, pieces: usize, generation: u64) -> String {
+        format!(r#"{{"version":2,"slot":"{slot}","pieces":{pieces},"generation":{generation}}}"#)
+    }
+
+    fn piece_json(names: &[&str]) -> String {
+        let records: Vec<String> = names.iter().map(|name| format!(r#"{{"name":"{name}","kind":"auto"}}"#)).collect();
+        format!("[{}]", records.join(","))
+    }
+
+    fn names_of(index: &Index) -> Vec<&str> {
+        index.records().iter().map(|record| record.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reader_overtaken_by_a_save_reads_the_new_version_instead_of_reporting_damage() {
+        // The reader has the head of generation 1 (slot a, two pieces). While it reads the
+        // second piece another process saves generation 2 in slot b and removes slot a.
+        let mut store = ChangingStore {
+            entries: [
+                ("index".to_string(), head_json("a", 2, 1)),
+                ("index.a.0".to_string(), piece_json(&["alpha"])),
+                ("index.a.1".to_string(), piece_json(&["beta"])),
+            ]
+            .into(),
+            when_reading: "index.a.1".to_string(),
+            then: Some(vec![
+                ("index.b.0".to_string(), Some(piece_json(&["alpha", "beta", "gamma"]))),
+                ("index".to_string(), Some(head_json("b", 1, 2))),
+                ("index.a.0".to_string(), None),
+                ("index.a.1".to_string(), None),
+            ]),
+        };
+
+        let (head, index) = read_consistent(&mut |key| store.read(key)).unwrap().unwrap();
+
+        assert_eq!(head.generation, 2);
+        assert_eq!(names_of(&index), ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn a_reader_never_mixes_pieces_of_two_versions() {
+        // Slot a is reused: between the reader's first and second piece, two saves happen and
+        // slot a ends up holding generation 3. Without the generation check the reader would
+        // combine "alpha" from generation 1 with "omega" from generation 3.
+        let mut store = ChangingStore {
+            entries: [
+                ("index".to_string(), head_json("a", 2, 1)),
+                ("index.a.0".to_string(), piece_json(&["alpha"])),
+                ("index.a.1".to_string(), piece_json(&["beta"])),
+            ]
+            .into(),
+            when_reading: "index.a.1".to_string(),
+            then: Some(vec![
+                ("index.a.0".to_string(), Some(piece_json(&["psi"]))),
+                ("index.a.1".to_string(), Some(piece_json(&["omega"]))),
+                ("index".to_string(), Some(head_json("a", 2, 3))),
+            ]),
+        };
+
+        let (head, index) = read_consistent(&mut |key| store.read(key)).unwrap().unwrap();
+
+        assert_eq!(head.generation, 3);
+        assert_eq!(names_of(&index), ["omega", "psi"]);
+    }
+
+    #[test]
+    fn a_piece_missing_from_a_stable_index_is_real_damage() {
+        let mut store = ChangingStore {
+            entries: [("index".to_string(), head_json("a", 2, 1)), ("index.a.0".to_string(), piece_json(&["alpha"]))].into(),
+            when_reading: String::new(),
+            then: None,
+        };
+
+        assert!(matches!(read_consistent(&mut |key| store.read(key)), Err(AppError::Inconsistent(_))));
+    }
+
+    #[test]
+    fn every_save_gets_a_new_generation() {
+        memory::fresh();
+        store_all(&many_records(1));
+        let first = read_stored().unwrap().unwrap().0.generation;
+
+        store_all(&many_records(2));
+
+        assert_eq!(read_stored().unwrap().unwrap().0.generation, first + 1);
     }
 
     #[test]

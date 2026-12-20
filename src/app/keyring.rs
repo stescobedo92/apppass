@@ -54,19 +54,27 @@ pub fn create_temporary(name: &str, password: &str, expires_at: u64) -> AppResul
 
 fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
     check(name, password)?;
-    index::update(|index| {
-        match index.get(name) {
-            // A temporary password whose time is up no longer counts.
-            Some(existing) if existing.is_expired(now()) => {}
-            Some(existing) if kind == Kind::Temporary && existing.kind == Kind::Temporary => {}
-            Some(_) => return Err(AppError::AlreadyExists(name.to_string())),
-            None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
-            None => {}
-        }
-        secret(name)?.set_password(password).map_err(AppError::Store)?;
-        index.upsert(Record { name: name.to_string(), kind, expires_at });
-        Ok(())
-    })
+    index::update_then(
+        |index| {
+            match index.get(name) {
+                // A temporary password whose time is up no longer counts.
+                Some(existing) if existing.is_expired(now()) => {}
+                Some(existing) if kind == Kind::Temporary && existing.kind == Kind::Temporary => {}
+                Some(_) => return Err(AppError::AlreadyExists(name.to_string())),
+                None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
+                None => {}
+            }
+            index.upsert(Record { name: name.to_string(), kind, expires_at });
+            Ok(())
+        },
+        || write_secret(name, password),
+    )
+}
+
+/// Writes the password itself. Called once its record is in the index (see
+/// [`index::update_then`]).
+fn write_secret(name: &str, password: &str) -> AppResult<()> {
+    secret(name)?.set_password(password).map_err(AppError::Store)
 }
 
 /// Replaces the password of an application that already has one, making it a permanent
@@ -77,18 +85,20 @@ fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> Ap
 /// [`AppError::NotFound`] if the application has no password (or only an expired one).
 pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
     check(name, password)?;
-    index::update(|index| {
-        let alive = match index.get(name) {
-            Some(existing) => !existing.is_expired(now()),
-            None => read_secret(name)?.is_some(),
-        };
-        if !alive {
-            return Err(AppError::NotFound(name.to_string()));
-        }
-        secret(name)?.set_password(password).map_err(AppError::Store)?;
-        index.upsert(Record { name: name.to_string(), kind, expires_at: None });
-        Ok(())
-    })
+    index::update_then(
+        |index| {
+            let alive = match index.get(name) {
+                Some(existing) => !existing.is_expired(now()),
+                None => read_secret(name)?.is_some(),
+            };
+            if !alive {
+                return Err(AppError::NotFound(name.to_string()));
+            }
+            index.upsert(Record { name: name.to_string(), kind, expires_at: None });
+            Ok(())
+        },
+        || write_secret(name, password),
+    )
 }
 
 fn check(name: &str, password: &str) -> AppResult<()> {
@@ -130,14 +140,16 @@ pub fn save_to_keyring(name: &str, password: &str) -> AppResult<()> {
 
 fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
     check(name, password)?;
-    index::update(|index| {
-        // The index is loaded, and a 1.x vault migrated, before the password is written.
-        // Written the other way round, a first password stored for an application called
-        // like the old index would be mistaken for old bookkeeping.
-        secret(name)?.set_password(password).map_err(AppError::Store)?;
-        index.upsert(Record { name: name.to_string(), kind, expires_at });
-        Ok(())
-    })
+    // The index is loaded, and a 1.x vault migrated, before the password is written.
+    // Written the other way round, a first password stored for an application called like
+    // the old index would be mistaken for old bookkeeping.
+    index::update_then(
+        |index| {
+            index.upsert(Record { name: name.to_string(), kind, expires_at });
+            Ok(())
+        },
+        || write_secret(name, password),
+    )
 }
 
 /// Retrieves the password of an application.
@@ -483,6 +495,49 @@ mod tests {
 
         assert_eq!(get_from_keyring("gmail").unwrap(), "chosen");
         assert_eq!(record_of("gmail").unwrap().unwrap().kind, Kind::Custom);
+    }
+
+    // --- A password that cannot be stored leaves no trace in the index ----------------------
+
+    /// The Windows credential store rejects secrets over 2560 bytes, measured in UTF-16.
+    const WINDOWS_LIMIT: usize = 2560;
+
+    #[test]
+    fn creating_a_password_the_store_rejects_does_not_list_the_application() {
+        fresh_store();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+
+        let result = create_password("gmail", &"x".repeat(2000), Kind::Custom);
+
+        assert!(matches!(result, Err(AppError::Store(_))), "got {result:?}");
+        assert!(names().is_empty(), "nothing may be listed for a password that was not stored");
+        assert!(memory::users_of(SECRET_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn replacing_with_a_password_the_store_rejects_keeps_the_old_one_and_its_record() {
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+
+        let result = replace_password("gmail", &"x".repeat(2000), Kind::Auto);
+
+        assert!(matches!(result, Err(AppError::Store(_))), "got {result:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current");
+        assert_eq!(record_of("gmail").unwrap().unwrap().kind, Kind::Custom);
+    }
+
+    #[test]
+    fn hundreds_of_applications_fit_under_the_windows_size_limit() {
+        fresh_store();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+
+        for n in 0..200 {
+            create_password(&format!("service-account-{n:04}"), "s3cret", Kind::Auto).unwrap();
+        }
+
+        assert_eq!(names().len(), 200);
+        assert!(diagnose().unwrap().iter().all(|(_, health)| matches!(health, Health::Ok)));
     }
 
     // --- Passwords and bookkeeping live in different namespaces -----------------------------
