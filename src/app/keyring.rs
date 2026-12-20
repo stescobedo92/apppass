@@ -1,64 +1,16 @@
-use crate::app::error::{for_entry, AppError, AppResult};
-use crate::app::{APP_INDEX, APP_SERVICE};
+//! The vault: the passwords in the credential store and the index that lists them.
+//!
+//! A password is stored under [`SECRET_SERVICE`] keyed by the application name, exactly as
+//! in 1.x. What the vault knows about it (that it exists, how it was made, when it expires)
+//! is a [`Record`] in the index, which lives in a separate namespace. See [`crate::app::index`].
+
+use crate::app::error::{AppError, AppResult};
+use crate::app::index::{self, Kind, Record};
+use crate::app::{names, store, META_SERVICE, SECRET_SERVICE};
 use keyring::Error as KeyringError;
-use std::collections::HashSet;
 
-/// Saves the given password to the keyring for the specified application.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application.
-/// * `password` - The password to save.
-///
-///
-/// A password saved this way is permanent: if the name held a temporary password before, its
-/// expiry is cleared so that the new password is not deleted when the old one would have expired.
-pub fn save_to_keyring(app_name: &str, password: &str) -> AppResult<()> {
-    if password.is_empty() {
-        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
-    }
-
-    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
-    entry.set_password(password).map_err(AppError::Store)?;
-    clear_expiry(app_name);
-    update_index(app_name, true)
-}
-
-/// Forgets the expiry of `app_name`, if it has one.
-pub fn clear_expiry(app_name: &str) {
-    delete_bookkeeping_entry(app_name, crate::app::OTP_EXPIRY_SUFFIX);
-}
-
-/// Deletes one of the bookkeeping entries kept next to a password. Not having one is fine.
-fn delete_bookkeeping_entry(app_name: &str, suffix: &str) {
-    let key = format!("{app_name}{suffix}");
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &key) {
-        let _ = entry.delete_credential();
-    }
-}
-
-/// Retrieves the password from the keyring for the specified application.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application.
-///
-/// # Errors
-///
-/// [`AppError::NotFound`] if nothing is stored under `app_name`; [`AppError::Store`] if the
-/// credential store could not be read.
-pub fn get_from_keyring(app_name: &str) -> AppResult<String> {
-    // An expired temporary password is gone for every purpose. It is removed on first contact
-    // rather than by a timer, because a command-line process does not live long enough to
-    // run one.
-    if is_expired(app_name) {
-        let _ = delete_from_keyring(app_name);
-        return Err(AppError::NotFound(app_name.to_string()));
-    }
-
-    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
-    entry.get_password().map_err(for_entry(app_name))
-}
+/// Key of the default password length among the settings.
+pub const PASSWORD_LENGTH_SETTING: &str = "password_length";
 
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
@@ -68,158 +20,142 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The moment, in seconds since the Unix epoch, at which `app_name` expires. `None` for a
-/// permanent password.
-pub fn expiry_of(app_name: &str) -> Option<u64> {
-    let key = format!("{}{}", app_name, crate::app::OTP_EXPIRY_SUFFIX);
-    let entry = crate::app::store::entry(APP_SERVICE, &key).ok()?;
-    entry.get_password().ok()?.parse::<u64>().ok()
+fn secret(name: &str) -> AppResult<keyring::Entry> {
+    store::entry(SECRET_SERVICE, name).map_err(AppError::Store)
 }
 
-/// Makes `app_name` a temporary password that expires at `expires_at`.
-pub fn set_expiry(app_name: &str, expires_at: u64) -> AppResult<()> {
-    let key = format!("{}{}", app_name, crate::app::OTP_EXPIRY_SUFFIX);
-    let entry = crate::app::store::entry(APP_SERVICE, &key).map_err(AppError::Store)?;
-    entry.set_password(&expires_at.to_string()).map_err(AppError::Store)
-}
-
-/// Whether `app_name` is a temporary password whose time is up.
-pub fn is_expired(app_name: &str) -> bool {
-    expiry_of(app_name).is_some_and(|expires_at| now() >= expires_at)
-}
-
-/// Removes every expired temporary password from the credential store and returns how many
-/// were removed.
-pub fn purge_expired() -> usize {
-    let mut removed = 0;
-    for name in indexed_names().unwrap_or_default() {
-        if is_expired(&name) {
-            match delete_from_keyring(&name) {
-                Ok(()) => removed += 1,
-                Err(error) => eprintln!("Warning: could not remove the expired password '{name}': {error}"),
-            }
-        }
+/// The password stored under `name`, whether or not it is listed. `None` if there is none.
+fn read_secret(name: &str) -> AppResult<Option<String>> {
+    match secret(name)?.get_password() {
+        Ok(password) => Ok(Some(password)),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(AppError::Store(error)),
     }
-    removed
 }
 
-/// Deletes the password from the keyring for the specified application.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application.
+/// Whether, and how, the vault has a password for an application.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Nothing is stored under this name.
+    Absent,
+    /// The application is in the index.
+    Listed(Record),
+    /// A password is stored under this name but the index does not list it. This is what a
+    /// 1.x vault left behind for names it could not index (see [`adopt`]).
+    Unlisted,
+}
+
+/// Looks `name` up. A temporary password whose time is up is removed and reported as absent.
+pub fn presence(name: &str) -> AppResult<Presence> {
+    if let Some(record) = index::load()?.get(name).cloned() {
+        if record.is_expired(now()) {
+            return match delete_from_keyring(name) {
+                Ok(()) | Err(AppError::NotFound(_)) => Ok(Presence::Absent),
+                Err(other) => Err(other),
+            };
+        }
+        return Ok(Presence::Listed(record));
+    }
+    Ok(if read_secret(name)?.is_some() { Presence::Unlisted } else { Presence::Absent })
+}
+
+/// Stores `password` for `name` as a permanent password of the given kind, creating the entry
+/// or replacing the one that exists. If the name held a temporary password it becomes
+/// permanent.
 ///
 /// # Errors
 ///
-/// [`AppError::NotFound`] if nothing is stored under `app_name`.
-pub fn delete_from_keyring(app_name: &str) -> AppResult<()> {
-    let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
-    entry.delete_credential().map_err(for_entry(app_name))?;
-    update_index(app_name, false)?;
-
-    // Everything recorded about the password goes with it. Leaving the expiry behind would
-    // make the clean-up delete whatever is stored under this name later.
-    delete_bookkeeping_entry(app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    clear_expiry(app_name);
-    Ok(())
+/// [`AppError::InvalidInput`] if the name or the password is not acceptable.
+pub fn save_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
+    put(name, password, kind, None)
 }
 
-/// Updates the index of applications in the keyring.
-///
-/// This function retrieves the current index of applications from the keyring,
-/// modifies it by adding or removing the specified application name, and then
-/// saves the updated index back to the keyring.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application to add or remove from the index.
-/// * `add` - A boolean indicating whether to add (`true`) or remove (`false`) the application name.
-///
-fn update_index(app_name: &str, add: bool) -> AppResult<()> {
-    // Skip if app_name is a metadata key (shouldn't be in index anyway)
-    if app_name == crate::app::PASSWORD_LENGTH_KEY 
-        || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-        || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-        || app_name == APP_INDEX {
-        return Ok(());
+/// Stores `password` for `name` as a temporary password that is valid until `expires_at`.
+pub fn save_temporary(name: &str, password: &str, expires_at: u64) -> AppResult<()> {
+    put(name, password, Kind::Temporary, Some(expires_at))
+}
+
+/// Stores `password` for `name` as a permanent password, keeping the kind it already had
+/// (generated by apppass for a new entry). A shorthand for the tests.
+#[cfg(test)]
+pub fn save_to_keyring(name: &str, password: &str) -> AppResult<()> {
+    let kind = match index::load()?.get(name) {
+        Some(record) if record.kind != Kind::Temporary => record.kind,
+        _ => Kind::Auto,
+    };
+    save_password(name, password, kind)
+}
+
+fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
+    names::validate(name)?;
+    if password.is_empty() {
+        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
     }
 
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
+    index::update(|index| {
+        // The index is loaded, and a 1.x vault migrated, before the password is written.
+        // Written the other way round, a first password stored for an application called
+        // like the old index would be mistaken for old bookkeeping.
+        secret(name)?.set_password(password).map_err(AppError::Store)?;
+        index.upsert(Record { name: name.to_string(), kind, expires_at });
+        Ok(())
+    })
+}
 
-    // Read the current index
-    let mut index: HashSet<String> = match entry.get_password() {
-        Ok(data) => {
-            // Parse and filter in one pass for efficiency
-            data.split(',')
-                .filter_map(|s| {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() 
-                        || trimmed == crate::app::PASSWORD_LENGTH_KEY 
-                        || trimmed.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                        || trimmed.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                        || trimmed == APP_INDEX {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    }
-                })
-                .collect()
-        }
-        Err(KeyringError::NoEntry) => HashSet::new(),
-        Err(e) => return Err(AppError::Store(e)),
+/// Retrieves the password of an application.
+///
+/// Expiry is enforced here: a temporary password whose time is up is removed on first
+/// contact and reported as not found. A command-line process does not live long enough to
+/// run a timer, so reading is the only place where the deadline can be honoured.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if nothing is stored under `name`; [`AppError::Store`] if the
+/// credential store could not be read.
+pub fn get_from_keyring(name: &str) -> AppResult<String> {
+    if index::load()?.get(name).is_some_and(|record| record.is_expired(now())) {
+        let _ = delete_from_keyring(name);
+        return Err(AppError::NotFound(name.to_string()));
+    }
+    read_secret(name)?.ok_or_else(|| AppError::NotFound(name.to_string()))
+}
+
+/// Deletes the password of an application together with everything recorded about it.
+///
+/// The password goes first and the record second: an interruption between the two leaves a
+/// record without a password, which `--doctor` reports, rather than a password that nothing
+/// lists.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if the vault has neither a password nor a record for `name`.
+pub fn delete_from_keyring(name: &str) -> AppResult<()> {
+    let had_password = match secret(name)?.delete_credential() {
+        Ok(()) => true,
+        Err(KeyringError::NoEntry) => false,
+        Err(error) => return Err(AppError::Store(error)),
     };
+    let had_record = index::update(|index| Ok(index.remove(name).is_some()))?;
 
-    // Update index
-    if add {
-        index.insert(app_name.to_string());
+    if had_password || had_record {
+        Ok(())
     } else {
-        index.remove(app_name);
+        Err(AppError::NotFound(name.to_string()))
     }
-
-    // If no real entries remain, delete the index entirely
-    if index.is_empty() {
-        // Try to delete the index entry (ignore error if already deleted)
-        let _ = entry.delete_credential();
-        return Ok(());
-    }
-
-    // Convert to sorted vector for consistent output (helps with testing and debugging)
-    let mut real_entries: Vec<String> = index.into_iter().collect();
-    real_entries.sort(); // Sort for deterministic output
-    
-    let updated_index = real_entries.join(",");
-    entry.set_password(&updated_index).map_err(AppError::Store)
 }
 
-/// The application names recorded in the index, sorted.
-///
-/// # Errors
-///
-/// [`AppError::Store`] if the index could not be read. A missing index is an empty vault.
-pub fn indexed_names() -> AppResult<Vec<String>> {
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
-    let data = match entry.get_password() {
-        Ok(data) => data,
-        Err(KeyringError::NoEntry) => return Ok(Vec::new()),
-        Err(e) => return Err(AppError::Store(e)),
-    };
-
-    let mut names: Vec<String> = data
-        .split(',')
-        .filter(|name| {
-            !name.is_empty()
-                && *name != crate::app::PASSWORD_LENGTH_KEY
-                && !name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                && !name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                && *name != APP_INDEX
-        })
-        .map(str::to_string)
-        .collect();
-    names.sort();
-    Ok(names)
+/// What the vault records about `name`, if it is listed.
+#[cfg(test)]
+pub fn record_of(name: &str) -> AppResult<Option<Record>> {
+    Ok(index::load()?.get(name).cloned())
 }
 
-/// Every indexed application with its password, or `None` when the index names an
+/// Every listed application, sorted by name.
+pub fn records() -> AppResult<Vec<Record>> {
+    Ok(index::load()?.records().to_vec())
+}
+
+/// Every listed application with its password, or `None` when the index names an
 /// application whose password is no longer in the credential store.
 ///
 /// Listing never modifies the index. If a password cannot be read for any reason other than
@@ -229,18 +165,14 @@ pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
     purge_expired();
 
     let mut listed = Vec::new();
-    for name in indexed_names()? {
-        let password = match get_from_keyring(&name) {
-            Ok(password) => Some(password),
-            Err(AppError::NotFound(_)) => None,
-            Err(other) => return Err(other),
-        };
-        listed.push((name, password));
+    for record in records()? {
+        let password = read_secret(&record.name)?;
+        listed.push((record.name, password));
     }
     Ok(listed)
 }
 
-/// What the credential store holds for an indexed application.
+/// What the credential store holds for a listed application.
 #[derive(Debug)]
 pub enum Health {
     /// The password is stored and readable.
@@ -253,20 +185,22 @@ pub enum Health {
     Unreadable(AppError),
 }
 
-/// Checks every indexed application against the credential store.
+/// Checks every listed application against the credential store.
 pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
-    Ok(indexed_names()?
+    Ok(records()?
         .into_iter()
-        .map(|name| {
-            let health = match get_from_keyring(&name) {
-                Ok(password) if crate::app::passphrase::is_from_the_old_generator(&password) => Health::Weak(
-                    "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
-                ),
-                Ok(_) => Health::Ok,
-                Err(AppError::NotFound(_)) => Health::Missing,
-                Err(other) => Health::Unreadable(other),
+        .map(|record| {
+            let health = match read_secret(&record.name) {
+                Ok(Some(password)) if crate::app::passphrase::is_from_the_old_generator(&password) => {
+                    Health::Weak(
+                        "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
+                    )
+                }
+                Ok(Some(_)) => Health::Ok,
+                Ok(None) => Health::Missing,
+                Err(error) => Health::Unreadable(error),
             };
-            (name, health)
+            (record.name, health)
         })
         .collect())
 }
@@ -274,357 +208,348 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
 /// Removes from the index the applications whose password is confirmed to be absent, and
 /// returns their names. Entries that merely could not be read are left untouched.
 pub fn repair() -> AppResult<Vec<String>> {
-    let mut removed = Vec::new();
-    for (name, health) in diagnose()? {
-        if matches!(health, Health::Missing) {
-            update_index(&name, false)?;
-            removed.push(name);
+    let missing: Vec<String> = diagnose()?
+        .into_iter()
+        .filter(|(_, health)| matches!(health, Health::Missing))
+        .map(|(name, _)| name)
+        .collect();
+    if !missing.is_empty() {
+        index::update(|index| {
+            for name in &missing {
+                index.remove(name);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(missing)
+}
+
+/// Removes every expired temporary password from the credential store and returns how many
+/// were removed.
+pub fn purge_expired() -> usize {
+    let Ok(index) = index::load() else {
+        return 0;
+    };
+    let now = now();
+    let mut removed = 0;
+    for record in index.records().iter().filter(|record| record.is_expired(now)) {
+        match delete_from_keyring(&record.name) {
+            Ok(()) => removed += 1,
+            Err(error) => eprintln!("Warning: could not remove the expired password '{}': {error}", record.name),
         }
     }
-    Ok(removed)
+    removed
 }
 
-/// Sets the type of password (auto-generated or custom) for tracking purposes.
+/// Lists a password that is in the credential store but not in the index.
 ///
-/// # Arguments
+/// 1.x could store a password and fail to list it: names containing a comma or ending in
+/// `_type` or `_otp_expiry`, entries lost to concurrent writes, and entries beyond the size
+/// limit of its index. Those passwords are still in the store, and this brings them back.
 ///
-/// * `app_name` - The name of the application.
-/// * `password_type` - The type of password: "auto" or "custom".
+/// # Errors
 ///
-pub fn set_password_type(app_name: &str, password_type: &str) -> AppResult<()> {
-    let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    let entry = crate::app::store::entry(APP_SERVICE, &type_key).map_err(AppError::Store)?;
-    entry.set_password(password_type).map_err(AppError::Store)
-}
-
-/// Gets the type of password for a given application.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application.
-///
-/// # Returns
-///
-/// * `Option<String>` - Returns Some("auto") or Some("custom"), or None if not set.
-#[allow(dead_code)]
-pub fn get_password_type(app_name: &str) -> Option<String> {
-    let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &type_key) {
-        entry.get_password().ok()
-    } else {
-        None
+/// [`AppError::NotFound`] if nothing is stored under `name`; [`AppError::AlreadyExists`] if
+/// it is already listed.
+pub fn adopt(name: &str) -> AppResult<()> {
+    match presence(name)? {
+        Presence::Absent => Err(AppError::NotFound(name.to_string())),
+        Presence::Listed(_) => Err(AppError::AlreadyExists(name.to_string())),
+        Presence::Unlisted => index::update(|index| {
+            index.upsert(Record { name: name.to_string(), kind: Kind::Custom, expires_at: None });
+            Ok(())
+        }),
     }
 }
 
-/// Checks if there are any passwords stored in the keyring (either auto or custom).
-///
-/// # Returns
-///
-/// * `bool` - Returns true if there are any passwords stored.
-#[allow(dead_code)]
+fn any_record(wanted: impl Fn(&Record) -> bool) -> bool {
+    records().is_ok_and(|records| records.iter().any(wanted))
+}
+
+/// Whether the vault lists any application.
 pub fn has_any_passwords() -> bool {
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
-        if let Ok(data) = entry.get_password() {
-            let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-            
-            for app_name in app_names {
-                // Skip metadata entries and internal index
-                if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                    || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                    || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                    || app_name == APP_INDEX {
-                    continue;
-                }
-                
-                // Found at least one real password
-                return true;
-            }
-        }
-    }
-    false
+    any_record(|_| true)
 }
 
-/// Checks if there are any auto-generated passwords in the keyring.
-///
-/// # Returns
-///
-/// * `bool` - Returns true if there are auto-generated passwords.
-#[allow(dead_code)]
+/// Whether the vault lists any password generated by apppass.
 pub fn has_auto_passwords() -> bool {
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
-        if let Ok(data) = entry.get_password() {
-            let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-            let mut has_auto = false;
-            let mut real_password_count = 0;
-            
-            for app_name in app_names {
-                // Skip metadata entries and internal index
-                if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                    || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                    || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                    || app_name == APP_INDEX {
-                    continue;
-                }
-                
-                // Count real passwords
-                real_password_count += 1;
-                
-                // Check password type (default to "auto" for legacy passwords without type)
-                let pw_type = get_password_type(app_name).unwrap_or_else(|| "auto".to_string());
-                if pw_type == "auto" {
-                    has_auto = true;
-                }
-            }
-            
-            // Only return true if there are real passwords AND at least one is auto-generated
-            return real_password_count > 0 && has_auto;
-        }
-    }
-    false
+    any_record(|record| record.kind == Kind::Auto)
 }
 
-/// Checks if there are any custom passwords in the keyring.
-///
-/// # Returns
-///
-/// * `bool` - Returns true if there are custom passwords.
-#[allow(dead_code)]
+/// Whether the vault lists any password chosen by the user.
 pub fn has_custom_passwords() -> bool {
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
-        if let Ok(data) = entry.get_password() {
-            let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-            let mut has_custom = false;
-            let mut real_password_count = 0;
-            
-            for app_name in app_names {
-                // Skip metadata entries and internal index
-                if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                    || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                    || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                    || app_name == APP_INDEX {
-                    continue;
-                }
-                
-                // Count real passwords
-                real_password_count += 1;
-                
-                // Check password type (default to "auto" for legacy passwords without type)
-                let pw_type = get_password_type(app_name).unwrap_or_else(|| "auto".to_string());
-                if pw_type == "custom" {
-                    has_custom = true;
-                }
-            }
-            
-            // Only return true if there are real passwords AND at least one is custom
-            return real_password_count > 0 && has_custom;
-        }
-    }
-    false
+    any_record(|record| record.kind == Kind::Custom)
+}
+
+/// The stored value of a setting, if there is one.
+pub fn setting(key: &str) -> Option<String> {
+    store::entry(META_SERVICE, key).ok()?.get_password().ok()
+}
+
+/// Stores the value of a setting.
+pub fn set_setting(key: &str, value: &str) -> AppResult<()> {
+    let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
+    entry.set_password(value).map_err(AppError::Store)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::teststore::memory;
 
-    const TEST_APP_NAME: &str = "test_app_keyring";
-    const TEST_PASSWORD: &str = "test_password_123";
-
-    /// Every test starts from an empty in-memory store; the real keyring is never involved.
     fn fresh_store() {
-        crate::app::teststore::memory::fresh();
+        memory::fresh();
     }
 
-    fn cleanup_test_entry(app_name: &str) {
-        let _ = delete_from_keyring(app_name);
+    fn names() -> Vec<String> {
+        records().unwrap().into_iter().map(|record| record.name).collect()
     }
+
+    /// Removes a password behind the vault's back, as a tool outside apppass would.
+    fn delete_secret_directly(name: &str) {
+        store::entry(SECRET_SERVICE, name).unwrap().delete_credential().unwrap();
+    }
+
+    /// Stores a password behind the vault's back: it is in the store but nothing lists it.
+    fn store_secret_directly(name: &str, password: &str) {
+        store::entry(SECRET_SERVICE, name).unwrap().set_password(password).unwrap();
+    }
+
+    // --- Basic operations ------------------------------------------------------------------
 
     #[test]
-    fn test_save_to_keyring() {
+    fn a_saved_password_can_be_read_back_and_is_listed() {
         fresh_store();
-        cleanup_test_entry(TEST_APP_NAME);
-        let result = save_to_keyring(TEST_APP_NAME, TEST_PASSWORD);
-        assert!(result.is_ok());
-        cleanup_test_entry(TEST_APP_NAME);
+
+        save_password("gmail", "s3cret", Kind::Custom).unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret");
+        assert_eq!(records().unwrap(), [Record { name: "gmail".into(), kind: Kind::Custom, expires_at: None }]);
     }
 
     #[test]
-    fn test_get_from_keyring() {
+    fn reading_a_name_that_was_never_stored_is_not_found() {
         fresh_store();
-        let test_app = format!("{}_get_{}", TEST_APP_NAME, std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos());
-        cleanup_test_entry(&test_app);
-        
-        // Save password
-        let save_result = save_to_keyring(&test_app, TEST_PASSWORD);
-        assert!(save_result.is_ok(), "Failed to save password: {:?}", save_result);
-        
-        // Small delay to ensure keyring is updated (helps with race conditions)
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        
-        // Get password
-        let result = get_from_keyring(&test_app);
-        assert!(result.is_ok(), "Failed to get password: {:?}", result);
-        assert_eq!(result.unwrap(), TEST_PASSWORD);
-        
-        cleanup_test_entry(&test_app);
+
+        assert!(matches!(get_from_keyring("nope"), Err(AppError::NotFound(ref name)) if name == "nope"));
     }
 
     #[test]
-    fn test_get_from_keyring_not_found() {
-        let result = get_from_keyring("non_existent_app_xyz_123");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_delete_from_keyring() {
+    fn saving_again_replaces_the_password_and_keeps_the_kind() {
         fresh_store();
-        let test_app = "test_delete_keyring_entry";
-        cleanup_test_entry(test_app);
-        save_to_keyring(test_app, TEST_PASSWORD).unwrap();
-        let result = delete_from_keyring(test_app);
-        assert!(result.is_ok());
-        let result = get_from_keyring(test_app);
-        assert!(result.is_err());
+        save_password("gmail", "first", Kind::Custom).unwrap();
+
+        save_to_keyring("gmail", "second").unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "second");
+        assert_eq!(record_of("gmail").unwrap().unwrap().kind, Kind::Custom);
     }
 
     #[test]
-    fn test_update_index_add_and_remove() {
+    fn deleting_removes_the_password_and_its_record() {
         fresh_store();
-        // Use unique name with random component to avoid conflicts with other tests
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let test_app = format!("test_index_app_{}", nanos);
-        let test_password = "test_password_for_index";
-        
-        // Ensure clean state - remove if exists
-        cleanup_test_entry(&test_app);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        
-        // Add to index by saving a password (this internally calls update_index)
-        // This is the real-world way to add entries, so it's more reliable
-        let save_result = save_to_keyring(&test_app, test_password);
-        assert!(save_result.is_ok(), "Failed to save password: {:?}", save_result);
-        
-        // Verify password was saved correctly
-        let get_result = get_from_keyring(&test_app);
-        assert!(get_result.is_ok(), "Failed to get password after save");
-        assert_eq!(get_result.unwrap(), test_password);
-        
-        // Retry logic to handle race conditions with other parallel tests
-        // Check multiple times with increasing delays
-        let mut found = false;
-        for attempt in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(100 + (attempt * 10)));
-            let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).unwrap();
-            if let Ok(index) = entry.get_password() {
-                // Check if our app is in the index (may be among other apps from parallel tests)
-                let entries: Vec<&str> = index.split(',').map(|s| s.trim()).collect();
-                if entries.contains(&test_app.as_str()) {
-                    found = true;
-                    break;
-                }
-            }
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+
+        delete_from_keyring("gmail").unwrap();
+
+        assert!(matches!(get_from_keyring("gmail"), Err(AppError::NotFound(_))));
+        assert!(names().is_empty());
+        assert!(memory::users_of(SECRET_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_name_that_was_never_stored_is_not_found() {
+        fresh_store();
+
+        assert!(matches!(delete_from_keyring("nope"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn an_empty_password_is_never_stored() {
+        fresh_store();
+
+        assert!(matches!(save_password("gmail", "", Kind::Custom), Err(AppError::InvalidInput(_))));
+        assert!(names().is_empty());
+    }
+
+    #[test]
+    fn the_kinds_present_in_the_vault_are_reported() {
+        fresh_store();
+        assert!(!has_any_passwords() && !has_auto_passwords() && !has_custom_passwords());
+
+        save_password("generated", "x", Kind::Auto).unwrap();
+        assert!(has_any_passwords() && has_auto_passwords() && !has_custom_passwords());
+
+        save_password("chosen", "y", Kind::Custom).unwrap();
+        assert!(has_custom_passwords());
+    }
+
+    #[test]
+    fn listing_returns_every_application_with_its_password() {
+        fresh_store();
+        save_to_keyring("gmail", "pw-1").unwrap();
+        save_to_keyring("github", "pw-2").unwrap();
+
+        let listed = list_applications().unwrap();
+
+        assert_eq!(
+            listed,
+            [("github".to_string(), Some("pw-2".to_string())), ("gmail".to_string(), Some("pw-1".to_string()))]
+        );
+    }
+
+    #[test]
+    fn settings_are_stored_apart_from_the_passwords() {
+        fresh_store();
+
+        set_setting(PASSWORD_LENGTH_SETTING, "40").unwrap();
+
+        assert_eq!(setting(PASSWORD_LENGTH_SETTING).as_deref(), Some("40"));
+        assert!(memory::users_of(SECRET_SERVICE).is_empty());
+        assert!(names().is_empty(), "a setting is not an application");
+    }
+
+    // --- Passwords and bookkeeping live in different namespaces -----------------------------
+
+    #[test]
+    fn the_secret_namespace_holds_nothing_but_passwords() {
+        fresh_store();
+
+        save_password("gmail", "s3cret", Kind::Custom).unwrap();
+        save_temporary("vpn", "temporary", now() + 60).unwrap();
+        set_setting(PASSWORD_LENGTH_SETTING, "40").unwrap();
+
+        assert_eq!(memory::users_of(SECRET_SERVICE), ["gmail", "vpn"]);
+    }
+
+    #[test]
+    fn names_the_old_format_reserved_or_could_not_index_are_ordinary_applications() {
+        fresh_store();
+        let awkward = ["apppass_index", "password_length", "index", "content_type", "account_otp_expiry", "aws,prod"];
+
+        for name in awkward {
+            save_password(name, "s3cret", Kind::Auto).unwrap();
         }
-        assert!(found, "App '{}' should be in index after saving password (verified password exists)", test_app);
 
-        // Remove from index by deleting the password (this internally calls update_index)
-        let delete_result = delete_from_keyring(&test_app);
-        assert!(delete_result.is_ok(), "Failed to delete password: {:?}", delete_result);
-        
-        // Verify password was deleted
-        let get_after_delete = get_from_keyring(&test_app);
-        assert!(get_after_delete.is_err(), "Password should be deleted");
-        
-        // Retry logic to verify removal from index
-        let mut removed = false;
-        for attempt in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(100 + (attempt * 10)));
-            let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).unwrap();
-            match entry.get_password() {
-                Ok(index) => {
-                    let entries: Vec<&str> = index.split(',').map(|s| s.trim()).collect();
-                    if !entries.contains(&test_app.as_str()) {
-                        removed = true;
-                        break;
-                    }
-                }
-                Err(KeyringError::NoEntry) => {
-                    // Index was deleted because it became empty - this is expected
-                    removed = true;
-                    break;
-                }
-                Err(_) => {
-                    // Continue retrying
-                }
-            }
+        let mut expected: Vec<&str> = awkward.to_vec();
+        expected.sort();
+        assert_eq!(names(), expected);
+        for name in awkward {
+            assert_eq!(get_from_keyring(name).unwrap(), "s3cret", "{name}");
         }
-        assert!(removed, "App '{}' should be removed from index after deleting password (verified password deleted)", test_app);
-        
-        // Final cleanup (should be no-op but ensure clean state)
-        cleanup_test_entry(&test_app);
     }
 
     #[test]
-    fn test_set_and_get_password_type() {
+    fn an_application_named_like_the_old_index_cannot_hide_the_others() {
         fresh_store();
-        let test_app = "test_type_app";
-        cleanup_test_entry(test_app);
-        save_to_keyring(test_app, "password").unwrap();
-        
-        // Set type to custom
-        let result = set_password_type(test_app, "custom");
-        assert!(result.is_ok());
-        
-        // Get type
-        let pw_type = get_password_type(test_app);
-        assert!(pw_type.is_some());
-        assert_eq!(pw_type.unwrap(), "custom");
-        
-        cleanup_test_entry(test_app);
-        // Cleanup type metadata
-        let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
+        save_password("a", "pw-a", Kind::Auto).unwrap();
+        save_password("b", "pw-b", Kind::Auto).unwrap();
+
+        save_password("apppass_index", "zzz", Kind::Custom).unwrap();
+        delete_from_keyring("apppass_index").unwrap();
+
+        assert_eq!(names(), ["a", "b"]);
+        assert_eq!(get_from_keyring("a").unwrap(), "pw-a");
     }
 
     #[test]
-    fn test_get_password_type_default() {
-        // Non-existent app should return None
-        let result = get_password_type("non_existent_type_app");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_has_any_passwords_empty() {
-        // This test assumes the keyring might have entries
-        // The function should work without panicking
-        let _result = has_any_passwords();
-        // Just verify it doesn't panic
-        assert!(true);
-    }
-
-    #[test]
-    fn test_has_any_passwords_with_entry() {
+    fn the_index_cannot_be_read_or_changed_as_if_it_were_an_application() {
         fresh_store();
-        let test_app = "test_has_passwords_app";
-        cleanup_test_entry(test_app);
-        
-        save_to_keyring(test_app, "password").unwrap();
-        
-        let result = has_any_passwords();
-        assert!(result);
-        
-        cleanup_test_entry(test_app);
+        save_password("a", "pw-a", Kind::Auto).unwrap();
+
+        assert!(matches!(get_from_keyring("index"), Err(AppError::NotFound(_))));
+        assert!(matches!(delete_from_keyring("index"), Err(AppError::NotFound(_))));
+        assert_eq!(names(), ["a"]);
     }
 
-    /// Stores `names` and then makes their secrets unreadable while the index stays readable:
-    /// a locked collection, or a keychain prompt answered with "Deny".
+    #[test]
+    fn an_invalid_name_is_rejected_and_nothing_is_stored() {
+        fresh_store();
+
+        for name in ["", " padded ", "line\nbreak", "esc\x1b[2K"] {
+            let result = save_password(name, "s3cret", Kind::Auto);
+            assert!(matches!(result, Err(AppError::InvalidInput(_))), "{name:?}: {result:?}");
+        }
+        assert!(memory::users_of(SECRET_SERVICE).is_empty());
+        assert!(names().is_empty());
+    }
+
+    // --- Passwords that exist but are not listed --------------------------------------------
+
+    #[test]
+    fn a_password_that_is_not_listed_is_reported_as_such() {
+        fresh_store();
+        store_secret_directly("orphan", "left behind");
+
+        assert_eq!(presence("orphan").unwrap(), Presence::Unlisted);
+        assert_eq!(get_from_keyring("orphan").unwrap(), "left behind", "it can still be read by name");
+        assert!(names().is_empty());
+    }
+
+    #[test]
+    fn adopting_lists_a_password_that_was_not_listed() {
+        fresh_store();
+        store_secret_directly("aws,prod", "left behind by 1.x");
+
+        adopt("aws,prod").unwrap();
+
+        assert_eq!(names(), ["aws,prod"]);
+        assert_eq!(get_from_keyring("aws,prod").unwrap(), "left behind by 1.x");
+    }
+
+    #[test]
+    fn only_an_existing_unlisted_password_can_be_adopted() {
+        fresh_store();
+        save_password("listed", "x", Kind::Auto).unwrap();
+
+        assert!(matches!(adopt("nothing-here"), Err(AppError::NotFound(_))));
+        assert!(matches!(adopt("listed"), Err(AppError::AlreadyExists(_))));
+    }
+
+    // --- Temporary passwords ----------------------------------------------------------------
+
+    #[test]
+    fn an_expired_temporary_password_is_absent_and_gets_removed() {
+        fresh_store();
+        save_temporary("vpn", "temporary", 1).unwrap();
+
+        assert_eq!(presence("vpn").unwrap(), Presence::Absent);
+        assert!(memory::users_of(SECRET_SERVICE).is_empty());
+        assert!(names().is_empty());
+    }
+
+    #[test]
+    fn purging_removes_only_the_expired_temporary_passwords() {
+        fresh_store();
+        save_temporary("expired", "x", 1).unwrap();
+        save_temporary("alive", "y", now() + 600).unwrap();
+        save_password("permanent", "z", Kind::Auto).unwrap();
+
+        assert_eq!(purge_expired(), 1);
+
+        assert_eq!(names(), ["alive", "permanent"]);
+    }
+
+    #[test]
+    fn saving_a_permanent_password_over_a_temporary_one_makes_it_permanent() {
+        fresh_store();
+        save_temporary("bank", "temporary", now() + 600).unwrap();
+
+        save_to_keyring("bank", "chosen-by-the-user").unwrap();
+
+        let record = record_of("bank").unwrap().unwrap();
+        assert_eq!((record.kind, record.expires_at), (Kind::Auto, None));
+    }
+
+    // --- A store that cannot be read must never cost the user the index --------------------
+
+    /// Stores `names` and then makes their passwords unreadable: a locked collection, or a
+    /// keychain prompt answered with "Deny".
     fn store_whose_secrets_cannot_be_read(names: &[&str]) {
         for name in names {
             save_to_keyring(name, "secret").unwrap();
         }
-        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX]);
+        memory::deny_reads_of(SECRET_SERVICE, &[]);
     }
 
     #[test]
@@ -635,29 +560,29 @@ mod tests {
         let listed = list_applications();
 
         assert!(matches!(listed, Err(AppError::Store(_))), "got {listed:?}");
-        assert_eq!(indexed_names().unwrap(), ["a", "b", "c"]);
+        assert_eq!(names(), ["a", "b", "c"]);
     }
 
     #[test]
     fn listing_shows_an_entry_whose_secret_is_missing_instead_of_dropping_it() {
         fresh_store();
         save_to_keyring("ghost", "secret").unwrap();
-        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        delete_secret_directly("ghost");
 
         let listed = list_applications().unwrap();
 
         assert_eq!(listed, [("ghost".to_string(), None)]);
-        assert_eq!(indexed_names().unwrap(), ["ghost"]);
+        assert_eq!(names(), ["ghost"]);
     }
 
     #[test]
     fn doctor_tells_missing_secrets_apart_from_unreadable_ones() {
         fresh_store();
         save_to_keyring("ghost", "secret").unwrap();
-        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        delete_secret_directly("ghost");
         save_to_keyring("healthy", "secret").unwrap();
         save_to_keyring("locked", "secret").unwrap();
-        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX, "healthy", "ghost"]);
+        memory::deny_reads_of(SECRET_SERVICE, &["healthy", "ghost"]);
 
         let report = diagnose().unwrap();
 
@@ -671,15 +596,28 @@ mod tests {
     fn repair_removes_from_the_index_only_the_entries_confirmed_missing() {
         fresh_store();
         save_to_keyring("ghost", "secret").unwrap();
-        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        delete_secret_directly("ghost");
         save_to_keyring("healthy", "secret").unwrap();
         save_to_keyring("locked", "secret").unwrap();
-        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX, "healthy", "ghost"]);
+        memory::deny_reads_of(SECRET_SERVICE, &["healthy", "ghost"]);
 
         let removed = repair().unwrap();
 
         assert_eq!(removed, ["ghost"]);
-        assert_eq!(indexed_names().unwrap(), ["healthy", "locked"]);
+        assert_eq!(names(), ["healthy", "locked"]);
+    }
+
+    #[test]
+    fn repair_changes_nothing_when_no_secret_can_be_read() {
+        fresh_store();
+        store_whose_secrets_cannot_be_read(&["a", "b", "c"]);
+
+        let removed = repair().unwrap();
+
+        assert!(removed.is_empty());
+        memory::allow_reads();
+        assert_eq!(get_from_keyring("a").unwrap(), "secret");
+        assert_eq!(names(), ["a", "b", "c"]);
     }
 
     #[test]
@@ -701,115 +639,5 @@ mod tests {
 
         assert!(repair().unwrap().is_empty());
         assert_eq!(get_from_keyring("legacy").unwrap(), "Tiger-85-Cloud");
-    }
-
-    #[test]
-    fn repair_changes_nothing_when_no_secret_can_be_read() {
-        fresh_store();
-        store_whose_secrets_cannot_be_read(&["a", "b", "c"]);
-
-        let removed = repair().unwrap();
-
-        assert!(removed.is_empty());
-        crate::app::teststore::memory::allow_reads();
-        assert_eq!(get_from_keyring("a").unwrap(), "secret");
-        assert_eq!(indexed_names().unwrap(), ["a", "b", "c"]);
-    }
-
-    #[test]
-    fn listing_returns_every_application_with_its_password() {
-        fresh_store();
-        save_to_keyring("gmail", "pw-1").unwrap();
-        save_to_keyring("github", "pw-2").unwrap();
-
-        let listed = list_applications().unwrap();
-
-        assert_eq!(
-            listed,
-            [("github".to_string(), Some("pw-2".to_string())), ("gmail".to_string(), Some("pw-1".to_string()))]
-        );
-    }
-
-    #[test]
-    fn test_has_auto_passwords() {
-        fresh_store();
-        let test_app = "test_auto_pw_app";
-        cleanup_test_entry(test_app);
-        
-        save_to_keyring(test_app, "password").unwrap();
-        let _ = set_password_type(test_app, "auto");
-        
-        let result = has_auto_passwords();
-        assert!(result);
-        
-        cleanup_test_entry(test_app);
-        let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
-    }
-
-    #[test]
-    fn test_has_custom_passwords() {
-        fresh_store();
-        // Use unique name to avoid conflicts with other tests
-        let test_app = format!("test_custom_pw_{}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos());
-        cleanup_test_entry(&test_app);
-        
-        // Save password
-        let save_result = save_to_keyring(&test_app, "password");
-        assert!(save_result.is_ok(), "Failed to save password: {:?}", save_result);
-        
-        // Set type to custom
-        let type_result = set_password_type(&test_app, "custom");
-        assert!(type_result.is_ok(), "Failed to set password type: {:?}", type_result);
-        
-        // Small delay to ensure keyring is updated
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        
-        // Verify password type was set correctly
-        let pw_type = get_password_type(&test_app);
-        assert_eq!(pw_type, Some("custom".to_string()), "Password type should be 'custom'");
-        
-        // Check has_custom_passwords
-        let result = has_custom_passwords();
-        assert!(result, "has_custom_passwords should return true when custom password exists");
-        
-        cleanup_test_entry(&test_app);
-        let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
-    }
-
-    #[test]
-    fn test_save_overwrite_password() {
-        fresh_store();
-        let test_app = "test_overwrite_app";
-        cleanup_test_entry(test_app);
-        
-        save_to_keyring(test_app, "password1").unwrap();
-        save_to_keyring(test_app, "password2").unwrap();
-        
-        let result = get_from_keyring(test_app).unwrap();
-        assert_eq!(result, "password2");
-        
-        cleanup_test_entry(test_app);
-    }
-
-    #[test]
-    fn test_delete_also_removes_type_metadata() {
-        fresh_store();
-        let test_app = "test_delete_meta_app";
-        cleanup_test_entry(test_app);
-        
-        save_to_keyring(test_app, "password").unwrap();
-        let _ = set_password_type(test_app, "custom");
-        
-        // Delete should also remove metadata
-        delete_from_keyring(test_app).unwrap();
-        
-        // Type should be None after deletion
-        let pw_type = get_password_type(test_app);
-        assert!(pw_type.is_none());
     }
 }

@@ -1,6 +1,8 @@
 pub mod error;
+pub mod index;
 pub mod keyring;
 pub mod limits;
+pub mod names;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
@@ -9,8 +11,11 @@ pub mod otp;
 pub mod passphrase;
 pub mod lock;
 
-pub static APP_INDEX: &str = "apppass_index";
-pub static APP_SERVICE: &str = "apppass";
-pub static PASSWORD_LENGTH_KEY: &str = "password_length";
-pub static PASSWORD_TYPE_SUFFIX: &str = "_type";
-pub static OTP_EXPIRY_SUFFIX: &str = "_otp_expiry";
+/// Namespace of the credential store that holds the passwords. The user name of each entry
+/// is the application name chosen by the user.
+pub const SECRET_SERVICE: &str = "apppass";
+
+/// Namespace of the credential store that holds what apppass records for itself: the list of
+/// applications and the settings. No user-supplied name is ever used here, so an application
+/// can be called anything without colliding with it.
+pub const META_SERVICE: &str = "apppass-meta";

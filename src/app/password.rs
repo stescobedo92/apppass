@@ -1,8 +1,8 @@
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type};
+use crate::app::index::Kind;
+use crate::app::keyring::{self, delete_from_keyring, get_from_keyring, presence, save_password, Presence};
 use crate::app::limits::{check_length, configured_length};
 use crate::app::passphrase::{self, Passphrase};
-use keyring::Error as KeyringError;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 
@@ -26,12 +26,14 @@ pub fn random_alphanumeric(length: usize) -> String {
     thread_rng().sample_iter(&Alphanumeric).take(length).map(char::from).collect()
 }
 
-/// Fails with [`AppError::AlreadyExists`] if a password is already stored for `app_name`.
-fn ensure_absent(app_name: &str) -> AppResult<()> {
-    match get_from_keyring(app_name) {
-        Ok(_) => Err(AppError::AlreadyExists(app_name.to_string())),
-        Err(AppError::NotFound(_)) => Ok(()),
-        Err(other) => Err(other),
+/// Fails if a password is already stored for `app_name`: with [`AppError::AlreadyExists`]
+/// when the vault lists it, and with [`AppError::Unlisted`] when the credential store holds
+/// one that the vault does not list.
+pub fn ensure_absent(app_name: &str) -> AppResult<()> {
+    match presence(app_name)? {
+        Presence::Absent => Ok(()),
+        Presence::Listed(_) => Err(AppError::AlreadyExists(app_name.to_string())),
+        Presence::Unlisted => Err(AppError::Unlisted(app_name.to_string())),
     }
 }
 
@@ -46,8 +48,7 @@ pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
         return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
     }
     get_from_keyring(app_name)?;
-    save_to_keyring(app_name, new_password)?;
-    set_password_type(app_name, "custom")
+    save_password(app_name, new_password, Kind::Custom)
 }
 
 /// Replaces the password of an existing application with a newly generated one and returns it.
@@ -61,9 +62,7 @@ pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppR
     get_from_keyring(app_name)?;
 
     let new_password = random_alphanumeric(length);
-
-    save_to_keyring(app_name, &new_password)?;
-    set_password_type(app_name, "auto")?;
+    save_password(app_name, &new_password, Kind::Auto)?;
     Ok(new_password)
 }
 
@@ -79,10 +78,7 @@ pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> A
     let length = resolve_length(length)?;
     ensure_absent(app_name)?;
 
-    let rand_password = random_alphanumeric(length);
-
-    save_to_keyring(app_name, &rand_password)?;
-    set_password_type(app_name, "auto")
+    save_password(app_name, &random_alphanumeric(length), Kind::Auto)
 }
 
 /// Deletes the password for the specified application from the keyring.
@@ -96,29 +92,10 @@ pub fn delete_password(app_name: &str) -> AppResult<()> {
 /// The passwords are retrieved from the keyring and written to the file in the format
 /// `app_name,password`.
 pub fn export_passwords(file_path: &str) -> AppResult<()> {
-    use crate::app::{APP_INDEX, APP_SERVICE};
-
-    // Get the index of all applications from keyring
-    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
-    let app_names_str = match entry.get_password() {
-        Ok(data) => data,
-        Err(KeyringError::NoEntry) => return Ok(()),
-        Err(e) => return Err(AppError::Store(e)),
-    };
-
-    let app_names: Vec<&str> = app_names_str.split(',').filter(|s| !s.is_empty()).collect();
     let mut content = String::new();
-
-    for app_name in app_names {
-        // Skip metadata entries (password_length, _type suffixes, and internal index)
-        if app_name == crate::app::PASSWORD_LENGTH_KEY
-            || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-            || app_name == crate::app::APP_INDEX
-        {
-            continue;
-        }
-        if let Ok(password) = get_from_keyring(app_name) {
-            content.push_str(&format!("{},{}\n", app_name, password));
+    for record in keyring::records()? {
+        if let Ok(password) = get_from_keyring(&record.name) {
+            content.push_str(&format!("{},{}\n", record.name, password));
         }
     }
 
@@ -137,10 +114,8 @@ pub fn import_passwords(file_path: &str) -> AppResult<()> {
     for line in content.lines() {
         let key_value: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if key_value.len() == 2 {
-            let app_name = key_value[0];
-            let password = key_value[1];
-            save_to_keyring(app_name, password)?;
-            set_password_type(app_name, "custom")?; // Mark imported passwords as custom
+            // Imported passwords were chosen elsewhere: record them as custom
+            save_password(key_value[0], key_value[1], Kind::Custom)?;
         }
     }
     Ok(())
@@ -160,14 +135,14 @@ pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> Ap
     let password = Passphrase::generate(words)?.to_string();
     ensure_absent(app_name)?;
 
-    save_to_keyring(app_name, &password)?;
-    set_password_type(app_name, "auto")?;
+    save_password(app_name, &password, Kind::Auto)?;
     Ok(passphrase::entropy_bits(words))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::keyring::save_to_keyring;
 
     /// Every test starts from an empty in-memory store; the real keyring is never involved.
     fn fresh_store() {

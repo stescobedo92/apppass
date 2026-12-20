@@ -59,8 +59,7 @@ pub fn parse_ttl(text: &str) -> AppResult<u64> {
 /// The default password length chosen in the settings. A stored value that is missing,
 /// unreadable or outside the limits is ignored in favour of [`DEFAULT_PASSWORD_LENGTH`].
 pub fn configured_length() -> usize {
-    crate::app::keyring::get_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
-        .ok()
+    crate::app::keyring::setting(crate::app::keyring::PASSWORD_LENGTH_SETTING)
         .and_then(|stored| stored.parse::<usize>().ok())
         .and_then(|length| check_length(length).ok())
         .unwrap_or(DEFAULT_PASSWORD_LENGTH)
@@ -108,12 +107,13 @@ mod tests {
         crate::app::teststore::memory::fresh();
         assert_eq!(configured_length(), DEFAULT_PASSWORD_LENGTH);
 
+        use crate::app::keyring::{set_setting, PASSWORD_LENGTH_SETTING};
         for stored in ["1", "0", "99999999999", "abc"] {
-            crate::app::keyring::save_to_keyring(crate::app::PASSWORD_LENGTH_KEY, stored).unwrap();
+            set_setting(PASSWORD_LENGTH_SETTING, stored).unwrap();
             assert_eq!(configured_length(), DEFAULT_PASSWORD_LENGTH, "stored {stored:?}");
         }
 
-        crate::app::keyring::save_to_keyring(crate::app::PASSWORD_LENGTH_KEY, "64").unwrap();
+        set_setting(PASSWORD_LENGTH_SETTING, "64").unwrap();
         assert_eq!(configured_length(), 64);
     }
 }

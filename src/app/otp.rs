@@ -7,9 +7,8 @@
 //! timer: a command-line process exits long before any timer could fire.
 
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{
-    delete_from_keyring, expiry_of, get_from_keyring, now, save_to_keyring, set_expiry, set_password_type,
-};
+use crate::app::index::Kind;
+use crate::app::keyring::{now, presence, save_temporary, Presence};
 use crate::app::limits::{check_length, check_ttl};
 use crate::app::password::random_alphanumeric;
 
@@ -29,33 +28,32 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResul
 
     // A temporary password is deleted when it expires, so it must never take the place of a
     // permanent one. Replacing another temporary password is fine.
-    match get_from_keyring(app_name) {
-        Ok(_) if expiry_of(app_name).is_none() => {
+    match presence(app_name)? {
+        Presence::Listed(record) if record.kind != Kind::Temporary => {
             return Err(AppError::AlreadyExists(app_name.to_string()));
         }
-        Ok(_) | Err(AppError::NotFound(_)) => {}
-        Err(other) => return Err(other),
+        Presence::Unlisted => return Err(AppError::Unlisted(app_name.to_string())),
+        Presence::Listed(_) | Presence::Absent => {}
     }
 
     let otp = random_alphanumeric(length);
-
-    save_to_keyring(app_name, &otp)?;
-
-    // Without its expiry the entry would silently become permanent, so undo it on failure.
-    let recorded = set_password_type(app_name, "auto").and_then(|()| set_expiry(app_name, expires_at));
-    if let Err(error) = recorded {
-        let _ = delete_from_keyring(app_name);
-        return Err(error);
-    }
-
+    save_temporary(app_name, &otp, expires_at)?;
     Ok(otp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::keyring::{is_expired, purge_expired};
-    use crate::app::APP_SERVICE;
+    use crate::app::keyring::{delete_from_keyring, get_from_keyring, purge_expired, record_of, save_to_keyring};
+    use crate::app::SECRET_SERVICE;
+
+    fn expiry_of(name: &str) -> Option<u64> {
+        record_of(name).unwrap().and_then(|record| record.expires_at)
+    }
+
+    fn is_expired(name: &str) -> bool {
+        record_of(name).unwrap().is_some_and(|record| record.is_expired(now()))
+    }
 
     /// Every test starts from an empty in-memory store; the real keyring is never involved.
     fn fresh_store() {
@@ -95,8 +93,7 @@ mod tests {
 
     /// Stores a temporary password for `name` whose time is already up.
     fn expired_temporary_password(name: &str) {
-        generate_otp(name, 60, 10).unwrap();
-        set_expiry(name, 1).unwrap();
+        save_temporary(name, "expired-temporary", 1).unwrap();
     }
 
     #[test]
@@ -149,7 +146,7 @@ mod tests {
         let read = get_from_keyring("vpn");
 
         assert!(matches!(read, Err(AppError::NotFound(_))), "an expired secret must not be served: {read:?}");
-        let raw = crate::app::store::entry(APP_SERVICE, "vpn").unwrap().get_password();
+        let raw = crate::app::store::entry(SECRET_SERVICE, "vpn").unwrap().get_password();
         assert!(matches!(raw, Err(keyring::Error::NoEntry)), "and it must be gone from the store");
     }
 
@@ -237,16 +234,6 @@ mod tests {
         purge_expired();
 
         assert!(matches!(get_from_keyring("vpn"), Err(AppError::NotFound(_))));
-        assert_eq!(expiry_of("vpn"), None);
-    }
-
-    #[test]
-    fn clearing_the_expiry_removes_it() {
-        fresh_store();
-        set_expiry("vpn", 12345).unwrap();
-
-        crate::app::keyring::clear_expiry("vpn");
-
         assert_eq!(expiry_of("vpn"), None);
     }
 

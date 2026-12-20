@@ -12,6 +12,8 @@ pub enum AppError {
     NotFound(String),
     /// A password is already stored under this application name.
     AlreadyExists(String),
+    /// A password is in the credential store under this name, but the vault does not list it.
+    Unlisted(String),
     /// A value supplied by the user is not acceptable.
     InvalidInput(String),
     /// The credential store could not complete the operation.
@@ -32,7 +34,7 @@ impl AppError {
         match self {
             AppError::Store(_) | AppError::Inconsistent(_) => 1,
             AppError::NotFound(_) => 3,
-            AppError::AlreadyExists(_) => 4,
+            AppError::AlreadyExists(_) | AppError::Unlisted(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
         }
@@ -49,6 +51,11 @@ impl fmt::Display for AppError {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{name}'"),
             AppError::AlreadyExists(name) => write!(f, "a password already exists for '{name}'"),
+            AppError::Unlisted(name) => write!(
+                f,
+                "a password for '{name}' is in the credential store but is not listed; \
+                 run `apppass --adopt {name}` to list it"
+            ),
             AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{path}': {source}"),
@@ -66,33 +73,9 @@ impl std::error::Error for AppError {
     }
 }
 
-/// Converts a keyring error for the entry `name`: a missing entry becomes [`AppError::NotFound`]
-/// and anything else stays a store failure.
-pub fn for_entry(name: &str) -> impl FnOnce(keyring::Error) -> AppError + '_ {
-    move |error| match error {
-        keyring::Error::NoEntry => AppError::NotFound(name.to_string()),
-        other => AppError::Store(other),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_missing_keyring_entry_becomes_not_found_for_that_name() {
-        let error = for_entry("gmail")(keyring::Error::NoEntry);
-
-        assert!(matches!(error, AppError::NotFound(ref name) if name == "gmail"));
-    }
-
-    #[test]
-    fn any_other_keyring_error_stays_a_store_failure() {
-        let error = for_entry("gmail")(keyring::Error::NoStorageAccess("locked".into()));
-
-        assert!(matches!(error, AppError::Store(_)));
-        assert_eq!(error.exit_code(), 1);
-    }
 
     #[test]
     fn every_kind_of_error_has_its_own_exit_code() {

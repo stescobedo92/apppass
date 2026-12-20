@@ -221,6 +221,31 @@ Auto-lock set to 60 seconds.
 
 ---
 
+### 🏷️ **Application Names**
+
+An application can be called almost anything: spaces, commas and accents are fine. A name cannot be
+empty, start or end with white space, contain control characters or be longer than 128 characters.
+
+### ⬆️ **Upgrading from 1.x**
+
+The first time version 2 uses a vault created by 1.x it upgrades the list of applications to the
+current format and says so. Passwords are not moved or changed. Two things are worth knowing:
+
+- Temporary passwords pending in the old vault are kept as permanent ones, because the old format
+  could not tell a live expiry from a leftover one. Delete those you no longer need.
+- 1.x could store a password and fail to list it (names with a comma, names ending in `_type` or
+  `_otp_expiry`, and entries lost when the list grew too large). Those passwords are still in the
+  credential store. Bring one back into the list with:
+
+  ```bash
+  $ ./apppass --adopt "aws,prod"
+  'aws,prod' is now listed.
+  ```
+
+The upgrade is one-way: a 1.x binary will not see applications added by version 2.
+
+---
+
 ### 🩺 **Check the Vault**
 
 `apppass` never removes anything on its own. To check that every listed application still has its

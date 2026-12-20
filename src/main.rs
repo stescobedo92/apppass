@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, Command};
 #[cfg(feature = "console")]
 use crate::app::error::{AppError, AppResult};
 #[cfg(feature = "console")]
-use crate::app::keyring::{diagnose, list_applications, repair, Health};
+use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
 #[cfg(feature = "console")]
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 #[cfg(feature = "console")]
@@ -185,6 +185,12 @@ fn run_cli() -> i32 {
                 .help("With --doctor: remove from the list the applications whose password no longer exists"),
         )
         .arg(
+            Arg::new("adopt")
+                .long("adopt")
+                .action(ArgAction::Set)
+                .help("List a password that is in the credential store but that apppass does not list"),
+        )
+        .arg(
             Arg::new("interactive")
                 .short('i')
                 .long("interactive")
@@ -235,9 +241,9 @@ fn run_cli() -> i32 {
 
 /// Arguments that read or modify the vault.
 #[cfg(feature = "console")]
-const VAULT_ACTIONS: [&str; 11] = [
+const VAULT_ACTIONS: [&str; 12] = [
     "app", "list", "get", "delete", "update", "update-custom", "export", "import", "otp", "memorizable",
-    "doctor",
+    "doctor", "adopt",
 ];
 
 /// Housekeeping done once before a command works with the vault.
@@ -339,6 +345,11 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
         print_applications()?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("adopt") {
+        adopt(name)?;
+        println!("'{}' is now listed.", name);
     }
 
     if *apppass.get_one::<bool>("doctor").unwrap_or(&false) {
@@ -545,11 +556,8 @@ fn run_interactive_console() {
                     continue;
                 }
                 
-                match crate::app::keyring::save_to_keyring(&app_name, &password) {
-                    Ok(_) => {
-                        let _ = crate::app::keyring::set_password_type(&app_name, "custom");
-                        println!("✓ Custom password saved for '{}'", app_name);
-                    }
+                match crate::app::keyring::save_password(&app_name, &password, crate::app::index::Kind::Custom) {
+                    Ok(_) => println!("✓ Custom password saved for '{}'", app_name),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

@@ -56,6 +56,16 @@ impl Sandbox {
     fn stdout(&self, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.run(args).stdout).into_owned()
     }
+
+    /// Writes a credential straight into the store, the way another program (or apppass 1.x)
+    /// would have left it. The test store keeps one file per credential, named after the
+    /// service and the user in hexadecimal.
+    fn store_directly(&self, service: &str, user: &str, value: &str) {
+        let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let store = self.dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(format!("{}.{}", hex(service), hex(user))), value).unwrap();
+    }
 }
 
 impl Drop for Sandbox {
@@ -390,11 +400,9 @@ fn an_invalid_command_line_does_not_touch_the_credential_store() {
 
 // --- A store that cannot be read must never cost the user the index ----------------------
 
-/// Environment that makes every secret unreadable while the index stays readable.
-const SECRETS_UNREADABLE: [(&str, &str); 2] = [
-    ("APPPASS_TEST_DENY_READS_OF", "apppass"),
-    ("APPPASS_TEST_DENY_READS_EXCEPT", "apppass_index"),
-];
+/// Environment that makes every password unreadable. The list of applications lives in another
+/// namespace and stays readable.
+const SECRETS_UNREADABLE: [(&str, &str); 1] = [("APPPASS_TEST_DENY_READS_OF", "apppass")];
 
 #[test]
 fn a_run_with_unreadable_secrets_does_not_destroy_the_index() {
@@ -540,4 +548,80 @@ fn an_empty_custom_password_is_rejected() {
     let output = sandbox.run(&["--update-custom", "gmail", "--password", ""]);
 
     assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+}
+
+// --- Passwords and the vault's own bookkeeping cannot collide -------------------------------
+
+#[test]
+fn the_old_index_name_is_not_a_way_to_read_or_break_the_list() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "alpha"]).status.success());
+    assert!(sandbox.run(&["--app", "beta"]).status.success());
+
+    assert_eq!(sandbox.run(&["--get", "apppass_index"]).status.code(), Some(3));
+    assert_eq!(sandbox.run(&["--update-custom", "apppass_index", "--password", "zzz"]).status.code(), Some(3));
+    assert_eq!(sandbox.run(&["--delete", "apppass_index"]).status.code(), Some(3));
+
+    let listed = sandbox.stdout(&["--list"]);
+    assert!(listed.contains("alpha") && listed.contains("beta"), "listed={listed}");
+}
+
+#[test]
+fn names_with_commas_or_old_reserved_suffixes_are_listed_and_exported() {
+    let sandbox = Sandbox::new();
+    for name in ["aws,prod", "content_type", "account_otp_expiry"] {
+        assert!(sandbox.run(&["--app", name]).status.success(), "{name}");
+    }
+
+    let listed = sandbox.stdout(&["--list"]);
+    for name in ["aws,prod", "content_type", "account_otp_expiry"] {
+        assert!(listed.contains(name), "{name} must be listed: {listed}");
+    }
+}
+
+#[test]
+fn an_invalid_application_name_is_rejected() {
+    let sandbox = Sandbox::new();
+
+    for name in ["", " padded", "line\nbreak", "esc\u{1b}[2Kspoof"] {
+        let output = sandbox.run(&["--app", name]);
+        assert_eq!(output.status.code(), Some(5), "{name:?}: {}", stderr_of(&output));
+    }
+    assert!(sandbox.stdout(&["--list"]).contains("No applications stored"));
+}
+
+// --- Vaults created by apppass 1.x ------------------------------------------------------------
+
+#[test]
+fn a_vault_created_by_version_1_is_upgraded_on_first_use_and_keeps_every_password() {
+    let sandbox = Sandbox::new();
+    sandbox.store_directly("apppass", "apppass_index", "github,gmail");
+    sandbox.store_directly("apppass", "gmail", "gmail-password");
+    sandbox.store_directly("apppass", "gmail_type", "custom");
+    sandbox.store_directly("apppass", "github", "github-password");
+
+    let first = sandbox.run(&["--list"]);
+    assert!(first.status.success(), "stderr={}", stderr_of(&first));
+    assert!(stderr_of(&first).contains("upgraded"), "the upgrade is announced: {}", stderr_of(&first));
+    let listed = stdout_of(&first);
+    assert!(listed.contains("gmail-password") && listed.contains("github-password"), "listed={listed}");
+
+    let second = sandbox.run(&["--list"]);
+    assert_eq!(stderr_of(&second), "", "the upgrade happens once");
+    assert_eq!(sandbox.run(&["--get", "gmail_type"]).status.code(), Some(3), "old bookkeeping is gone");
+}
+
+#[test]
+fn a_password_that_version_1_stored_without_listing_can_be_adopted() {
+    let sandbox = Sandbox::new();
+    sandbox.store_directly("apppass", "aws,prod", "left-behind-by-1.x");
+
+    assert!(sandbox.stdout(&["--list"]).contains("No applications stored"));
+
+    let create = sandbox.run(&["--app", "aws,prod"]);
+    assert_eq!(create.status.code(), Some(4), "it must not be overwritten");
+    assert!(stderr_of(&create).contains("--adopt"), "stderr={}", stderr_of(&create));
+
+    assert!(sandbox.run(&["--adopt", "aws,prod"]).status.success());
+    assert!(sandbox.stdout(&["--list"]).contains("left-behind-by-1.x"));
 }

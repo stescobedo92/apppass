@@ -1,4 +1,8 @@
-use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type, has_auto_passwords, has_custom_passwords, get_password_type};
+use crate::app::index::Kind;
+use crate::app::keyring::{
+    delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords, has_custom_passwords, records,
+    save_password, set_setting, PASSWORD_LENGTH_SETTING,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
 use std::time::{Duration, Instant};
@@ -82,13 +86,22 @@ impl InputField {
     }
 }
 
+/// The name the interface uses for each kind of password
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Auto => "auto",
+        Kind::Custom => "custom",
+        Kind::Temporary => "temporary",
+    }
+}
+
 /// Password entry
 #[derive(Debug, Clone)]
 pub struct PasswordEntry {
     pub app_name: String,
     pub password: String,
     #[allow(dead_code)]
-    pub password_type: String, // "auto" or "custom"
+    pub password_type: String, // "auto", "custom" or "temporary"
 }
 
 /// Main application state
@@ -158,17 +171,9 @@ impl App {
         }
     }
 
-    /// Save password length setting to keyring
+    /// Save the default password length among the settings
     fn save_password_length_setting(length: usize) -> crate::app::error::AppResult<()> {
-        save_to_keyring(crate::app::PASSWORD_LENGTH_KEY, &length.to_string())
-    }
-
-    /// Delete password length setting from keyring (resets to default)
-    /// Note: Currently unused - user can change value instead of deleting.
-    /// Kept for potential future use (e.g., explicit "Reset to Default" option).
-    #[allow(dead_code)]
-    fn delete_password_length_setting() -> crate::app::error::AppResult<()> {
-        delete_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
+        set_setting(PASSWORD_LENGTH_SETTING, &length.to_string())
     }
 
     /// Handles keyboard input
@@ -245,7 +250,7 @@ impl App {
                         self.mode = Mode::UpdateAuto;
                         self.app_name_input.clear();
                         self.is_editing = false;
-                        self.load_passwords_by_type("auto");  // Load only auto passwords
+                        self.load_passwords_of(Kind::Auto);  // Load only auto passwords
                         self.selected_list_item = 0;
                     }
                     4 => {
@@ -258,7 +263,7 @@ impl App {
                         self.app_name_input.clear();
                         self.password_input.clear();
                         self.is_editing = false;
-                        self.load_passwords_by_type("custom");  // Load only custom passwords
+                        self.load_passwords_of(Kind::Custom);  // Load only custom passwords
                         self.selected_list_item = 0;
                         self.active_input = 0;
                     }
@@ -377,23 +382,19 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() && !self.password_input.value.is_empty() {
-                    match save_to_keyring(
+                    match save_password(
                         &self.app_name_input.value,
                         &self.password_input.value,
+                        Kind::Custom,
                     ) {
                         Ok(_) => {
-                            // Mark as custom password
-                            if let Err(e) = set_password_type(&self.app_name_input.value, "custom") {
-                                self.status_message = format!("✗ Error setting type: {}", e);
-                            } else {
-                                self.status_message = format!(
-                                    "✓ Custom password saved for '{}'",
-                                    self.app_name_input.value
-                                );
-                                self.app_name_input.clear();
-                                self.password_input.clear();
-                                self.active_input = 0;
-                            }
+                            self.status_message = format!(
+                                "✓ Custom password saved for '{}'",
+                                self.app_name_input.value
+                            );
+                            self.app_name_input.clear();
+                            self.password_input.clear();
+                            self.active_input = 0;
                         }
                         Err(e) => {
                             self.status_message = format!("✗ Error: {}", e);
@@ -434,87 +435,41 @@ impl App {
         Ok(())
     }
 
-    /// Loads all passwords from keyring
+    /// Loads every listed password
     fn load_passwords(&mut self) {
+        self.load_passwords_where(|_| true);
+    }
+
+    /// Loads the listed passwords of one kind
+    fn load_passwords_of(&mut self, kind: Kind) {
+        self.load_passwords_where(|listed| listed == kind);
+    }
+
+    fn load_passwords_where(&mut self, wanted: impl Fn(Kind) -> bool) {
         self.password_list.clear();
         self.selected_list_item = 0;
 
-        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
-            if let Ok(data) = entry.get_password() {
-                let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-                for app_name in app_names {
-                    // Skip password_length, _type metadata, and internal index - they're settings/metadata, not real passwords
-                    if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                        || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                        || app_name == crate::app::APP_INDEX {
-                        continue;
-                    }
-                    if let Ok(password) = get_from_keyring(app_name) {
-                        let pw_type = get_password_type(app_name).unwrap_or_else(|| "auto".to_string());
-                        self.password_list.push(PasswordEntry {
-                            app_name: app_name.to_string(),
-                            password,
-                            password_type: pw_type,
-                        });
-                    }
-                }
-            } else {
-                self.status_message = "No passwords found in keyring".to_string();
+        let listed = match records() {
+            Ok(listed) => listed,
+            Err(e) => {
+                self.status_message = format!("✗ Error: {}", e);
+                return;
             }
-        } else {
-            self.status_message = "Failed to access keyring".to_string();
+        };
+        for record in listed.into_iter().filter(|record| wanted(record.kind)) {
+            if let Ok(password) = get_from_keyring(&record.name) {
+                self.password_list.push(PasswordEntry {
+                    app_name: record.name,
+                    password,
+                    password_type: kind_label(record.kind).to_string(),
+                });
+            }
         }
     }
 
-    /// Loads passwords filtered by type ("auto" or "custom")
-    fn load_passwords_by_type(&mut self, filter_type: &str) {
-        self.password_list.clear();
-        self.selected_list_item = 0;
-
-        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
-            if let Ok(data) = entry.get_password() {
-                let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-                for app_name in app_names {
-                    // Skip password_length, _type metadata, and internal index
-                    if app_name == crate::app::PASSWORD_LENGTH_KEY 
-                        || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                        || app_name == crate::app::APP_INDEX {
-                        continue;
-                    }
-                    if let Ok(password) = get_from_keyring(app_name) {
-                        let pw_type = get_password_type(app_name).unwrap_or_else(|| "auto".to_string());
-                        // Filter by type
-                        if pw_type == filter_type {
-                            self.password_list.push(PasswordEntry {
-                                app_name: app_name.to_string(),
-                                password,
-                                password_type: pw_type,
-                            });
-                        }
-                    }
-                }
-            } else {
-                self.status_message = format!("No {} passwords found", filter_type);
-            }
-        } else {
-            self.status_message = "Failed to access keyring".to_string();
-        }
-    }
-
-    /// Check if there are any real passwords (excluding password_length setting, _type metadata, and internal index)
+    /// Whether the vault lists any application
     pub fn has_passwords(&self) -> bool {
-        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
-            if let Ok(data) = entry.get_password() {
-                let app_names: Vec<&str> = data.split(',')
-                    .filter(|s| !s.is_empty() 
-                        && *s != crate::app::PASSWORD_LENGTH_KEY
-                        && !s.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                        && *s != crate::app::APP_INDEX)
-                    .collect();
-                return !app_names.is_empty();
-            }
-        }
-        false
+        has_any_passwords()
     }
 
     /// Handles keys in list mode
@@ -614,10 +569,8 @@ impl App {
                         }
                         
                         // Save with new name and new password
-                        match save_to_keyring(&new_app_name, &new_password) {
+                        match save_password(&new_app_name, &new_password, Kind::Auto) {
                             Ok(_) => {
-                                // Mark as auto-generated
-                                let _ = set_password_type(&new_app_name, "auto");
                                 self.status_message = format!(
                                     "✓ Password updated for '{}' (regenerated with {} chars)",
                                     new_app_name,
@@ -625,7 +578,7 @@ impl App {
                                 );
                                 self.is_editing = false;
                                 self.app_name_input.clear();
-                                self.load_passwords_by_type("auto");  // Reload only auto passwords
+                                self.load_passwords_of(Kind::Auto);  // Reload only auto passwords
                                 self.selected_list_item = 0;
                             }
                             Err(e) => {
@@ -637,7 +590,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if !self.is_editing {
-                    self.load_passwords_by_type("auto");
+                    self.load_passwords_of(Kind::Auto);
                     self.status_message = "✓ Auto passwords list refreshed".to_string();
                 } else {
                     self.app_name_input.insert_char('r');
@@ -733,16 +686,14 @@ impl App {
                     }
                     
                     // Save with new values
-                    match save_to_keyring(&new_app_name, &new_password) {
+                    match save_password(&new_app_name, &new_password, Kind::Custom) {
                         Ok(_) => {
-                            // Mark as custom password
-                            let _ = set_password_type(&new_app_name, "custom");
                             self.status_message = format!("✓ Custom password updated for '{}'", new_app_name);
                             self.is_editing = false;
                             self.app_name_input.clear();
                             self.password_input.clear();
                             self.active_input = 0;
-                            self.load_passwords_by_type("custom");  // Reload only custom passwords
+                            self.load_passwords_of(Kind::Custom);  // Reload only custom passwords
                             self.selected_list_item = 0;
                         }
                         Err(e) => {
@@ -753,7 +704,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if !self.is_editing {
-                    self.load_passwords_by_type("custom");
+                    self.load_passwords_of(Kind::Custom);
                     self.status_message = "✓ Custom passwords list refreshed".to_string();
                 } else {
                     if self.active_input == 0 {
@@ -1084,6 +1035,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::keyring::{save_temporary, save_to_keyring};
     use crossterm::event::KeyModifiers;
 
     fn fresh_app() -> App {
@@ -1138,12 +1090,11 @@ mod tests {
     #[test]
     fn expired_temporary_passwords_are_removed_while_the_tui_is_running() {
         let mut app = fresh_app();
-        crate::app::otp::generate_otp("vpn", 60, 10).unwrap();
-        crate::app::keyring::set_expiry("vpn", 1).unwrap();
+        save_temporary("vpn", "expired-temporary", 1).unwrap();
 
         app.tick();
 
-        let raw = crate::app::store::entry(crate::app::APP_SERVICE, "vpn").unwrap().get_password();
+        let raw = crate::app::store::entry(crate::app::SECRET_SERVICE, "vpn").unwrap().get_password();
         assert!(matches!(raw, Err(keyring::Error::NoEntry)), "got {raw:?}");
     }
 
