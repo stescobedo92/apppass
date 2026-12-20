@@ -22,8 +22,6 @@ use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
 #[cfg(feature = "console")]
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 #[cfg(feature = "console")]
-use crate::app::lock::start_auto_lock;
-#[cfg(feature = "console")]
 use crate::app::otp::generate_otp;
 #[cfg(feature = "console")]
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
@@ -222,10 +220,8 @@ fn run_cli() -> i32 {
                 .help("Number of words of a memorizable password, from 5 to 12 (default: 6)"),
         )
         .arg(
-            Arg::new("lock")
-                .long("lock")
-                .action(ArgAction::Set)
-                .help("Set auto-lock timeout in seconds"),
+            // Removed: see `refuse_lock_argument`. Still parsed so that the refusal can explain.
+            Arg::new("lock").long("lock").action(ArgAction::Set).hide(true),
         )
         .arg(
             Arg::new("doctor")
@@ -432,6 +428,21 @@ fn refuse_password_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
     ))
 }
 
+/// `--lock SECONDS` printed "Auto-lock set" and did nothing: a command ends as soon as it has
+/// answered, so there is nothing left to lock. It is refused rather than silently accepted.
+#[cfg(feature = "console")]
+fn refuse_lock_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if arguments.get_one::<String>("lock").is_none() {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "--lock was removed because it never locked anything: a command ends as soon as it has answered. \
+         Auto-lock belongs to the interactive interface (`apppass --ui`), which closes itself after a \
+         time without input; set that time from its \"Auto-Lock\" menu entry"
+            .to_string(),
+    ))
+}
+
 /// The words used for each kind of password when listing.
 #[cfg(feature = "console")]
 fn describe_kind(record: &Record) -> String {
@@ -544,6 +555,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     refuse_password_argument(apppass)?;
+    refuse_lock_argument(apppass)?;
     let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
     let delivery = Delivery::from(apppass)?;
 
@@ -643,11 +655,6 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
                 bits
             ),
         );
-    }
-
-    if let Some(lock_time) = apppass.get_one::<String>("lock") {
-        let timeout = lock_time.parse::<u64>().unwrap_or(60);
-        start_auto_lock(timeout);
     }
 
     Ok(())

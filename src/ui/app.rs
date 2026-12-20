@@ -39,6 +39,8 @@ pub enum Mode {
     Import,
     /// Settings (password length configuration)
     Settings,
+    /// Auto-lock (idle time after which the interface closes)
+    AutoLock,
 }
 
 /// Input field for forms
@@ -132,6 +134,12 @@ pub struct App {
     pub is_editing: bool,
     /// When expired temporary passwords are removed next
     next_sweep: Instant,
+    /// Idle time after which the interface closes; `None` when auto-lock is off
+    pub auto_lock: Option<Duration>,
+    /// When the last key was pressed
+    pub last_activity: Instant,
+    /// Set when the interface closed because nobody was using it
+    pub closed_for_inactivity: bool,
 }
 
 impl App {
@@ -154,21 +162,49 @@ impl App {
             active_input: 0,
             is_editing: false,
             next_sweep: Instant::now(),
+            auto_lock: crate::app::limits::configured_auto_lock(),
+            last_activity: Instant::now(),
+            closed_for_inactivity: false,
         }
     }
 
     /// Called on every pass of the event loop. Temporary passwords expire while the TUI is
     /// open, so they are removed here instead of only at start-up.
     pub fn tick(&mut self) {
-        if Instant::now() < self.next_sweep {
+        self.tick_at(Instant::now());
+    }
+
+    /// [`App::tick`] at a given moment.
+    pub fn tick_at(&mut self, now: Instant) {
+        // Auto-lock. There is no master password to ask for again, so an unattended
+        // interface is closed: nothing stays on the screen and nothing stays in memory.
+        if let Some(limit) = self.auto_lock {
+            if now.saturating_duration_since(self.last_activity) >= limit {
+                self.forget_secrets();
+                self.closed_for_inactivity = true;
+                self.should_quit = true;
+                return;
+            }
+        }
+
+        if now < self.next_sweep {
             return;
         }
-        self.next_sweep = Instant::now() + SWEEP_INTERVAL;
+        self.next_sweep = now + SWEEP_INTERVAL;
 
         let removed = crate::app::keyring::purge_expired();
         if removed > 0 && matches!(self.mode, Mode::List | Mode::Delete) {
             self.load_passwords();
         }
+    }
+
+    /// Drops everything secret, or possibly secret, that the interface is holding.
+    fn forget_secrets(&mut self) {
+        self.password_list.clear();
+        self.app_name_input.clear();
+        self.password_input.clear();
+        self.length_input.clear();
+        self.status_message.clear();
     }
 
     /// Save the default password length among the settings
@@ -178,6 +214,7 @@ impl App {
 
     /// Handles keyboard input
     pub fn handle_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        self.last_activity = Instant::now();
         match self.mode {
             Mode::Menu => self.handle_menu_key(key),
             Mode::Create => self.handle_create_key(key),
@@ -192,6 +229,7 @@ impl App {
             Mode::Export => self.handle_export_key(key),
             Mode::Import => self.handle_import_key(key),
             Mode::Settings => self.handle_settings_key(key),
+            Mode::AutoLock => self.handle_auto_lock_key(key),
         }
     }
 
@@ -312,8 +350,11 @@ impl App {
                         self.length_input.cursor_position = self.length_input.value.len();
                     }
                     11 => {
-                        // Set Auto-Lock
-                        self.status_message = "Auto-lock not implemented in UI yet".to_string();
+                        // Auto-Lock: idle time after which the interface closes
+                        self.mode = Mode::AutoLock;
+                        self.length_input.clear();
+                        self.length_input.value = self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string();
+                        self.length_input.cursor_position = self.length_input.value.len();
                     }
                     12 => {
                         // Exit
@@ -1000,6 +1041,44 @@ impl App {
         Ok(())
     }
 
+    /// Handles keys in the auto-lock screen
+    fn handle_auto_lock_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Menu;
+            }
+            KeyCode::Enter => match crate::app::limits::parse_auto_lock(&self.length_input.value) {
+                Ok(seconds) => {
+                    let saved = set_setting(crate::app::keyring::AUTO_LOCK_SETTING, &seconds.to_string());
+                    self.auto_lock = (seconds > 0).then(|| Duration::from_secs(seconds));
+                    self.status_message = match (saved, seconds) {
+                        (Err(e), _) => format!("✗ Failed to save setting: {}", e),
+                        (Ok(()), 0) => "✓ Auto-lock is off".to_string(),
+                        (Ok(()), seconds) => format!("✓ The interface will close after {} seconds without input", seconds),
+                    };
+                    self.mode = Mode::Menu;
+                }
+                Err(e) => {
+                    self.status_message = format!("✗ Error: {}", e);
+                }
+            },
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                self.length_input.insert_char(c);
+            }
+            KeyCode::Backspace => {
+                self.length_input.delete_char();
+            }
+            KeyCode::Left => {
+                self.length_input.move_cursor_left();
+            }
+            KeyCode::Right => {
+                self.length_input.move_cursor_right();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Handles keys in settings mode
     fn handle_settings_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
@@ -1137,6 +1216,112 @@ mod tests {
 
         assert!(app.status_message.contains("between 8 and 128"), "status: {}", app.status_message);
         assert_eq!(app.default_password_length, 30);
+    }
+
+    // --- Auto-lock: the interface closes itself when nobody is using it --------------------
+
+    fn idle_for(app: &mut App, seconds: u64) {
+        let now = app.last_activity + Duration::from_secs(seconds);
+        app.tick_at(now);
+    }
+
+    /// An application in use: a list with passwords loaded and a password half typed.
+    fn app_holding_secrets() -> App {
+        let mut app = fresh_app();
+        save_to_keyring("bank", "Sup3rS3cretBank").unwrap();
+        app.selected_menu = 2; // List All Passwords
+        press(&mut app, KeyCode::Enter);
+        app.password_input.value = "half-typed-secret".to_string();
+        app.status_message = "something shown earlier".to_string();
+        assert!(!app.password_list.is_empty());
+        app
+    }
+
+    #[test]
+    fn by_default_the_interface_closes_after_five_minutes_without_input() {
+        let mut app = fresh_app();
+
+        idle_for(&mut app, 299);
+        assert!(!app.should_quit);
+
+        idle_for(&mut app, 300);
+        assert!(app.should_quit && app.closed_for_inactivity);
+    }
+
+    #[test]
+    fn closing_for_inactivity_forgets_every_secret_held_in_memory() {
+        let mut app = app_holding_secrets();
+
+        idle_for(&mut app, 300);
+
+        assert!(app.password_list.is_empty());
+        assert_eq!(app.password_input.value, "");
+        assert_eq!(app.app_name_input.value, "");
+        assert_eq!(app.status_message, "");
+    }
+
+    #[test]
+    fn a_key_press_starts_the_idle_time_again() {
+        let mut app = fresh_app();
+        app.last_activity -= Duration::from_secs(290); // almost idle for too long
+
+        press(&mut app, KeyCode::Down);
+
+        idle_for(&mut app, 299);
+        assert!(!app.should_quit, "the key press must have restarted the count");
+    }
+
+    #[test]
+    fn the_idle_time_comes_from_the_settings_and_zero_turns_auto_lock_off() {
+        crate::app::teststore::memory::fresh();
+        set_setting(crate::app::keyring::AUTO_LOCK_SETTING, "60").unwrap();
+        let mut app = App::new();
+        idle_for(&mut app, 59);
+        assert!(!app.should_quit);
+        idle_for(&mut app, 60);
+        assert!(app.should_quit);
+
+        set_setting(crate::app::keyring::AUTO_LOCK_SETTING, "0").unwrap();
+        let mut app = App::new();
+        idle_for(&mut app, 100_000);
+        assert!(!app.should_quit, "auto-lock is off");
+    }
+
+    #[test]
+    fn the_idle_time_is_set_from_the_menu_and_remembered() {
+        let mut app = fresh_app();
+        app.selected_menu = 11; // Auto-Lock
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::AutoLock);
+        while !app.length_input.value.is_empty() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "120");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(crate::app::keyring::setting(crate::app::keyring::AUTO_LOCK_SETTING).as_deref(), Some("120"));
+        idle_for(&mut app, 119);
+        assert!(!app.should_quit);
+        idle_for(&mut app, 120);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn an_idle_time_outside_the_limits_is_rejected() {
+        let mut app = fresh_app();
+        app.selected_menu = 11;
+        press(&mut app, KeyCode::Enter);
+        while !app.length_input.value.is_empty() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "5");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::AutoLock, "the screen stays open: {}", app.status_message);
+        assert!(app.status_message.contains("between 10 and"), "status: {}", app.status_message);
+        assert_eq!(crate::app::keyring::setting(crate::app::keyring::AUTO_LOCK_SETTING), None);
     }
 
     #[test]

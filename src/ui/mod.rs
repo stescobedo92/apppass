@@ -43,6 +43,12 @@ pub fn run_tui() -> io::Result<()> {
     if let Err(err) = res {
         eprintln!("Error: {:?}", err);
     }
+    if app.closed_for_inactivity {
+        eprintln!(
+            "apppass closed after {} seconds without input (auto-lock).",
+            app.auto_lock.map_or(0, |limit| limit.as_secs())
+        );
+    }
 
     Ok(())
 }

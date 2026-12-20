@@ -34,6 +34,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Mode::Export => render_export(f, chunks[1], app),
         Mode::Import => render_import(f, chunks[1], app),
         Mode::Settings => render_settings(f, chunks[1], app),
+        Mode::AutoLock => render_auto_lock(f, chunks[1], app),
     }
 
     render_footer(f, chunks[2], app);
@@ -68,6 +69,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Export => "Enter: Export | Esc: Back",
         Mode::Import => "Enter: Import | Esc: Back",
         Mode::Settings => "Enter: Save | Esc: Cancel",
+        Mode::AutoLock => "Enter: Save | Esc: Cancel",
     };
 
     let footer = Paragraph::new(help_text)
@@ -75,6 +77,66 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(footer, area);
+}
+
+/// Renders the auto-lock form (idle time after which the interface closes)
+fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(9),
+            Constraint::Length(3),
+            Constraint::Min(0),
+        ])
+        .margin(2)
+        .split(area);
+
+    let input = Paragraph::new(app.length_input.value.as_str())
+        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .block(
+            Block::default()
+                .title("Seconds without input before closing (0 = never)")
+                .borders(Borders::ALL),
+        );
+    f.render_widget(input, chunks[0]);
+
+    let current = match app.auto_lock {
+        Some(limit) => format!("{} seconds", limit.as_secs()),
+        None => "off".to_string(),
+    };
+    let info_text = format!(
+        "ℹ️  Auto-Lock\n\
+         \n\
+         When no key is pressed for this long, the interface forgets every\n\
+         password it is holding and closes, so that nothing stays on screen.\n\
+         Current: {}\n\
+         Range: 10-86400 seconds, or 0 to turn it off.\n\
+         \n\
+         It closes rather than asking for a password: apppass has no master password.",
+        current
+    );
+    let info = Paragraph::new(info_text)
+        .style(Style::default().fg(Color::Cyan))
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[1]);
+
+    if !app.status_message.is_empty() {
+        let status_color = if app.status_message.starts_with('✓') {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        let status = Paragraph::new(app.status_message.as_str())
+            .style(Style::default().fg(status_color))
+            .block(Block::default().borders(Borders::ALL).title("Status"));
+        f.render_widget(status, chunks[2]);
+    }
+
+    let cursor_x = chunks[0].x + (app.length_input.cursor_position as u16).min(chunks[0].width.saturating_sub(2)) + 1;
+    let cursor_y = chunks[0].y + 1;
+    f.set_cursor_position((cursor_x, cursor_y));
 }
 
 /// Renders the settings form (password length configuration)
@@ -157,7 +219,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         ("Export Passwords to CSV", has_passwords),
         ("Import Passwords from CSV", true),
         ("Settings (Password Length)", true),
-        ("Set Auto-Lock", true),
+        ("Auto-Lock (close when idle)", true),
         ("Exit", true),
     ];
 

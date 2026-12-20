@@ -12,6 +12,9 @@ use keyring::Error as KeyringError;
 /// Key of the default password length among the settings.
 pub const PASSWORD_LENGTH_SETTING: &str = "password_length";
 
+/// Key of the idle time, in seconds, after which the interactive interface closes.
+pub const AUTO_LOCK_SETTING: &str = "auto_lock_seconds";
+
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
     std::time::SystemTime::now()

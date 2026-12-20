@@ -1091,3 +1091,16 @@ fn a_password_on_the_command_line_is_refused_with_an_explanation() {
     }
     assert_eq!(sandbox.password_of("gmail"), original);
 }
+
+// --- Auto-lock is a property of the interactive interface, not a command -------------------
+
+#[test]
+fn the_lock_option_that_did_nothing_is_refused_with_an_explanation() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--lock", "60"]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("--ui"), "it points to where auto-lock lives: {}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "", "it must not claim that anything was locked");
+}

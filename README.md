@@ -65,7 +65,7 @@ $ cargo install apppass --no-default-features --features tui
 - 🤓 **Memorable Passwords**: Diceware passphrases of six random words (about 84 bits of entropy).
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
-- 🕗 **Auto-Lock**: Locks the application after a period of inactivity.
+- 🕗 **Auto-Lock**: The interactive interface forgets every password and closes after a period of inactivity.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
 
 ---
@@ -284,80 +284,25 @@ from 5 to 12 words.
 
 ---
 
-### 🕗 **Set Auto-Lock**
+### 🕗 **Auto-Lock**
 
-Configure an inactivity period after which the application locks:
+Auto-lock belongs to the interactive interface (`--ui`), the only part of `apppass` that stays
+running. When no key is pressed for five minutes it forgets every password it is holding and
+closes, so that nothing is left on an unattended screen:
 
-```bash
-$ ./apppass --lock 60
-Auto-lock set to 60 seconds.
+```
+apppass closed after 300 seconds without input (auto-lock).
 ```
 
----
+Change the idle time, or turn it off with `0`, from the **Auto-Lock** entry of the menu. The value
+is remembered.
 
-### 🏷️ **Application Names**
+Two things it is not:
 
-An application can be called almost anything: spaces, commas and accents are fine. A name cannot be
-empty, start or end with white space, be longer than 128 characters, or contain control characters
-or the invisible characters that change the direction of text.
-
-Whatever `apppass` prints (names, file paths, error messages) has such characters made visible
-first, for example as `\u{1b}`, so that nothing stored in the vault can drive your terminal. A
-password is printed exactly when another program reads the output, and made safe when a terminal
-displays it.
-
-### ⬆️ **Upgrading from 1.x**
-
-The first time version 2 uses a vault created by 1.x it upgrades the list of applications to the
-current format and says so. Passwords are not moved or changed. Two things are worth knowing:
-
-- Temporary passwords pending in the old vault are kept as permanent ones, because the old format
-  could not tell a live expiry from a leftover one. Delete those you no longer need.
-- 1.x could store a password and fail to list it (names with a comma, names ending in `_type` or
-  `_otp_expiry`, and entries lost when the list grew too large). Those passwords are still in the
-  credential store. Bring one back into the list with:
-
-  ```bash
-  $ ./apppass --adopt "aws,prod"
-  'aws,prod' is now listed.
-  ```
-
-The upgrade is one-way: a 1.x binary will not see applications added by version 2.
-
----
-
-### 🩺 **Check the Vault**
-
-`apppass` never removes anything on its own. To check that every listed application still has its
-password in the credential store:
-
-```bash
-$ ./apppass --doctor
-  ok          github
-  missing     old-site  (listed, but no password is stored)
-2 applications: 1 ok, 1 missing, 0 unreadable.
-Run `apppass --doctor --repair` to remove the missing ones from the list.
-```
-
-`--doctor --repair` only removes entries whose password is confirmed to be absent. Entries that
-could not be read (for example because the keyring is locked) are reported and left untouched.
-
----
-
-### 🚦 **Exit Codes**
-
-Results are written to standard output and errors to standard error, so `apppass` can be used
-safely in scripts:
-
-| Code | Meaning |
-|------|---------|
-| `0` | Success |
-| `1` | The credential store failed |
-| `2` | Invalid command line |
-| `3` | No password is stored for that application |
-| `4` | A password already exists for that application |
-| `5` | Invalid value |
-| `6` | A file could not be read or written |
+- It is not a lock with a password. `apppass` has no master password, so there is nothing to
+  unlock: the interface closes, and you start it again.
+- It does not apply to single commands such as `apppass --get gmail`, which end as soon as they
+  have answered. The old `--lock` option printed a message and did nothing; it has been removed.
 
 ---
 
@@ -385,6 +330,7 @@ Features available in TUI:
 - Generate OTP and memorizable passwords
 - Export/Import passwords
 - Configure default password length
+- Configure the auto-lock idle time
 
 ---
 
