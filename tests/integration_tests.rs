@@ -446,3 +446,28 @@ fn a_temporary_password_can_be_the_first_entry_of_a_vault() {
 
     assert!(output.status.success(), "stderr={}", stderr_of(&output));
 }
+
+#[test]
+fn creating_a_temporary_password_does_not_promise_deletion_in_the_background() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--temporary", "vpn", "--ttl", "60"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("expires in 60 seconds"), "stdout={stdout}");
+    assert!(
+        !stdout.contains("automatically deleted"),
+        "the process exits at once, so it cannot delete anything later: {stdout}"
+    );
+}
+
+#[test]
+fn an_expired_temporary_password_cannot_be_read() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--otp", "vpn", "--ttl", "1"]).status.success());
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    assert_eq!(sandbox.run(&["--get", "vpn"]).status.code(), Some(3));
+}

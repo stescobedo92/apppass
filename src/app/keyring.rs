@@ -44,8 +44,59 @@ fn delete_bookkeeping_entry(app_name: &str, suffix: &str) {
 /// [`AppError::NotFound`] if nothing is stored under `app_name`; [`AppError::Store`] if the
 /// credential store could not be read.
 pub fn get_from_keyring(app_name: &str) -> AppResult<String> {
+    // An expired temporary password is gone for every purpose. It is removed on first contact
+    // rather than by a timer, because a command-line process does not live long enough to
+    // run one.
+    if is_expired(app_name) {
+        let _ = delete_from_keyring(app_name);
+        return Err(AppError::NotFound(app_name.to_string()));
+    }
+
     let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
     entry.get_password().map_err(for_entry(app_name))
+}
+
+/// Seconds since the Unix epoch.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// The moment, in seconds since the Unix epoch, at which `app_name` expires. `None` for a
+/// permanent password.
+pub fn expiry_of(app_name: &str) -> Option<u64> {
+    let key = format!("{}{}", app_name, crate::app::OTP_EXPIRY_SUFFIX);
+    let entry = crate::app::store::entry(APP_SERVICE, &key).ok()?;
+    entry.get_password().ok()?.parse::<u64>().ok()
+}
+
+/// Makes `app_name` a temporary password that expires at `expires_at`.
+pub fn set_expiry(app_name: &str, expires_at: u64) -> AppResult<()> {
+    let key = format!("{}{}", app_name, crate::app::OTP_EXPIRY_SUFFIX);
+    let entry = crate::app::store::entry(APP_SERVICE, &key).map_err(AppError::Store)?;
+    entry.set_password(&expires_at.to_string()).map_err(AppError::Store)
+}
+
+/// Whether `app_name` is a temporary password whose time is up.
+pub fn is_expired(app_name: &str) -> bool {
+    expiry_of(app_name).is_some_and(|expires_at| now() >= expires_at)
+}
+
+/// Removes every expired temporary password from the credential store and returns how many
+/// were removed.
+pub fn purge_expired() -> usize {
+    let mut removed = 0;
+    for name in indexed_names().unwrap_or_default() {
+        if is_expired(&name) {
+            match delete_from_keyring(&name) {
+                Ok(()) => removed += 1,
+                Err(error) => eprintln!("Warning: could not remove the expired password '{name}': {error}"),
+            }
+        }
+    }
+    removed
 }
 
 /// Deletes the password from the keyring for the specified application.
@@ -171,6 +222,8 @@ pub fn indexed_names() -> AppResult<Vec<String>> {
 /// being absent, the whole listing fails and nothing is changed: an unreadable store must
 /// not be mistaken for an empty one.
 pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
+    purge_expired();
+
     let mut listed = Vec::new();
     for name in indexed_names()? {
         let password = match get_from_keyring(&name) {

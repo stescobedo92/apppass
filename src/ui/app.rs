@@ -1,6 +1,10 @@
 use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type, has_auto_passwords, has_custom_passwords, get_password_type};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
+use std::time::{Duration, Instant};
+
+/// How often the running TUI removes temporary passwords that have expired.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Application modes
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,14 +117,13 @@ pub struct App {
     pub default_password_length: usize,
     /// Whether we are in editing mode (for Update screens)
     pub is_editing: bool,
+    /// When expired temporary passwords are removed next
+    next_sweep: Instant,
 }
 
 impl App {
     /// Creates a new App instance
     pub fn new() -> Self {
-        // Clean up expired OTPs at startup
-        crate::app::otp::cleanup_expired_otps();
-        
         // Load default password length from keyring (persistent setting)
         let default_password_length = Self::load_password_length_setting().unwrap_or(30);
 
@@ -137,6 +140,21 @@ impl App {
             status_message: String::new(),
             active_input: 0,
             is_editing: false,
+            next_sweep: Instant::now(),
+        }
+    }
+
+    /// Called on every pass of the event loop. Temporary passwords expire while the TUI is
+    /// open, so they are removed here instead of only at start-up.
+    pub fn tick(&mut self) {
+        if Instant::now() < self.next_sweep {
+            return;
+        }
+        self.next_sweep = Instant::now() + SWEEP_INTERVAL;
+
+        let removed = crate::app::keyring::purge_expired();
+        if removed > 0 && matches!(self.mode, Mode::List | Mode::Delete) {
+            self.load_passwords();
         }
     }
 
@@ -869,7 +887,7 @@ impl App {
                     match crate::app::otp::generate_otp(&self.app_name_input.value, ttl, self.default_password_length) {
                         Ok(otp) => {
                             self.status_message = format!(
-                                "✓ OTP saved for '{}' (expires in {} seconds): {}",
+                                "✓ Temporary password saved for '{}' (expires in {} seconds): {}",
                                 self.app_name_input.value, ttl, otp
                             );
                         }
@@ -1127,6 +1145,17 @@ mod tests {
 
         assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
         assert_eq!(get_from_keyring("gmail").unwrap(), "permanent-in-use");
+    }
+
+    #[test]
+    fn expired_temporary_passwords_are_removed_while_the_tui_is_running() {
+        let mut app = fresh_app();
+        crate::app::otp::generate_otp("vpn", 0, 10).unwrap();
+
+        app.tick();
+
+        let raw = crate::app::store::entry(crate::app::APP_SERVICE, "vpn").unwrap().get_password();
+        assert!(matches!(raw, Err(keyring::Error::NoEntry)), "got {raw:?}");
     }
 
     #[test]

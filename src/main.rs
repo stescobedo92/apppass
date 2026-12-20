@@ -1,3 +1,6 @@
+// `app` is shared by the command line and the TUI. A build with only one of them uses only
+// part of it, which is not a defect worth a warning.
+#[cfg_attr(not(all(feature = "console", feature = "tui")), allow(dead_code))]
 mod app;
 
 #[cfg(feature = "tui")]
@@ -14,8 +17,6 @@ use crate::app::keyring::{diagnose, list_applications, repair, Health};
 use crate::app::lock::start_auto_lock;
 #[cfg(feature = "console")]
 use crate::app::otp::generate_otp;
-#[cfg(feature = "console")]
-use crate::app::otp::cleanup_expired_otps;
 #[cfg(feature = "console")]
 use crate::app::password::{delete_password, export_passwords, generate_memorizable_password,
                            generate_save_safety_password, get_password_for_specify_app,
@@ -137,15 +138,16 @@ fn run_cli() -> i32 {
         )
         .arg(
             Arg::new("otp")
-                .long("otp")
+                .long("temporary")
+                .visible_alias("otp")
                 .action(ArgAction::Set)
-                .help("Generate a one-time password (OTP)"),
+                .help("Generate a temporary password that expires after --ttl seconds (a random password, not a TOTP/2FA code)"),
         )
         .arg(
             Arg::new("ttl")
                 .long("ttl")
                 .action(ArgAction::Set)
-                .help("Time-to-live for OTP in seconds (default: 300)"),
+                .help("Time-to-live of a temporary password in seconds (default: 300)"),
         )
         .arg(
             Arg::new("memorizable")
@@ -231,7 +233,7 @@ const VAULT_ACTIONS: [&str; 11] = [
 /// Housekeeping done once before a command works with the vault.
 #[cfg(feature = "console")]
 fn prepare_vault() {
-    cleanup_expired_otps();
+    crate::app::keyring::purge_expired();
 }
 
 /// Prints every stored application with its password.
@@ -379,10 +381,13 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             .unwrap_or(30);
 
         let otp = generate_otp(name, ttl, password_length)?;
-        println!("OTP generated and saved for '{}'", name);
+        println!("Temporary password saved for '{}'", name);
         println!("Temporary Password: {}", otp);
-        println!("Expires in: {} seconds", ttl);
-        println!("\nThis password will be automatically deleted from the keyring after {} seconds.", ttl);
+        println!("It expires in {} seconds.", ttl);
+        println!(
+            "\nAfter that apppass no longer returns it, and removes it from the credential store the \
+             next time it runs."
+        );
     }
 
     if let Some(name) = apppass.get_one::<String>("memorizable") {
@@ -466,7 +471,7 @@ fn run_interactive_console() {
         } else {
             println!("│  7. Delete Password (No passwords)       │");
         }
-        println!("│  8. Generate OTP                         │");
+        println!("│  8. Generate Temporary Password          │");
         println!("│  9. Generate Memorizable Password        │");
         if has_passwords {
             println!("│ 10. Export to CSV                        │");
@@ -600,7 +605,7 @@ fn run_interactive_console() {
                 }
             }
             "8" => {
-                let app_name = prompt("OTP application name: ");
+                let app_name = prompt("Application name for the temporary password: ");
                 let ttl_str = prompt("TTL in seconds [300]: ");
                 let ttl: u64 = if ttl_str.is_empty() {
                     300
@@ -615,9 +620,9 @@ fn run_interactive_console() {
                 
                 match generate_otp(&app_name, ttl, password_length) {
                     Ok(otp) => {
-                        println!("✓ OTP generated for '{}'", app_name);
+                        println!("✓ Temporary password saved for '{}'", app_name);
                         println!("Password: {}", otp);
-                        println!("Expires in: {} seconds", ttl);
+                        println!("It expires in {} seconds.", ttl);
                     }
                     Err(e) => println!("✗ Error: {}", e),
                 }

@@ -59,6 +59,7 @@ fn run_app<B: ratatui::backend::Backend>(
         if let Some(Event::Key(key)) = event_handler.next()? {
             app.handle_key(key)?;
         }
+        app.tick();
 
         if app.should_quit {
             return Ok(());

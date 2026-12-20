@@ -59,7 +59,7 @@ $ cargo install apppass --no-default-features --features tui
 ## ✨ **Key Features**
 
 - 🔒 **Secure Password Generation**: Create highly secure random passwords.
-- ⏰ **Temporary Passwords (OTP)**: Generate passwords valid for a limited time.
+- ⏰ **Temporary Passwords**: Generate random passwords that expire after a time-to-live.
 - 🤓 **Memorable Passwords**: Easy-to-remember yet secure passwords.
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
 - 🕗 **Auto-Lock**: Locks the application after a period of inactivity.
@@ -166,15 +166,23 @@ Passwords imported from 'passwords.csv'.
 
 ---
 
-### ⏰ **Generate a Temporary Password (OTP)**
+### ⏰ **Generate a Temporary Password**
 
-Create a password that expires after a defined time:
+Create a random password that expires after a defined time:
 
 ```bash
-$ ./apppass --otp MyApp --ttl 300
-Temporary Password: 7aB8cD9EfG
-Expires at: 2025-01-10 12:00:00
+$ ./apppass --temporary MyApp --ttl 300
+Temporary password saved for 'MyApp'
+Temporary Password: 7aB8cD9EfGhJkLmNpQrStUvWxYz012
+It expires in 300 seconds.
 ```
+
+Once the time is up `apppass` no longer returns the password, and removes it from the credential
+store the next time it runs (the interactive UI removes it while it is open). `apppass` does not
+stay running in the background, so nothing is deleted at the exact second of expiry.
+
+A temporary password never replaces an existing permanent one. `--otp` is kept as an alias of
+`--temporary`; note that this is a random password with a deadline, **not** a TOTP/2FA code.
 
 ---
 

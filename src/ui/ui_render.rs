@@ -152,7 +152,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         ("Update Auto-generated Password", has_auto),
         ("Update Custom Password", has_custom),
         ("Delete Password", has_passwords),
-        ("Generate OTP (One-Time Password)", true),
+        ("Generate Temporary Password", true),
         ("Generate Memorizable Password", true),
         ("Export Passwords to CSV", has_passwords),
         ("Import Passwords from CSV", true),
@@ -817,10 +817,10 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
 
     // Info section
     let info_text = format!(
-        "ℹ️  Generate OTP (One-Time Password)\n\
-         Creates a temporary {}-character password saved to keyring with automatic expiration.\n\
-         The OTP will be automatically deleted from keyring after TTL expires.\n\
-         Example: 'Gmail' with TTL '12' → password saved for 12 seconds, then auto-deleted.",
+        "ℹ️  Generate Temporary Password\n\
+         Creates a random {}-character password that expires after the TTL.\n\
+         Once expired it can no longer be read and it is removed from the keyring.\n\
+         It is a random password with a deadline, not a TOTP/2FA code.",
         app.default_password_length
     );
     let info = Paragraph::new(info_text)
