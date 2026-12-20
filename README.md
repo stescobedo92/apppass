@@ -78,7 +78,8 @@ $ ./apppass --app gmail
 Password generated and saved for the application: gmail
 ```
 
-Specify the password length:
+Specify the password length (from 8 to 128 characters; an invalid value is an error, never a
+silent fallback to the default):
 
 ```bash
 $ ./apppass --app github --length 40

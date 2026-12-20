@@ -1,5 +1,6 @@
 pub mod error;
 pub mod keyring;
+pub mod limits;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;

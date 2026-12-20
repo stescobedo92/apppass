@@ -14,6 +14,10 @@ use std::collections::HashSet;
 /// A password saved this way is permanent: if the name held a temporary password before, its
 /// expiry is cleared so that the new password is not deleted when the old one would have expired.
 pub fn save_to_keyring(app_name: &str, password: &str) -> AppResult<()> {
+    if password.is_empty() {
+        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
+    }
+
     let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
     entry.set_password(password).map_err(AppError::Store)?;
     clear_expiry(app_name);

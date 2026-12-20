@@ -125,7 +125,7 @@ impl App {
     /// Creates a new App instance
     pub fn new() -> Self {
         // Load default password length from keyring (persistent setting)
-        let default_password_length = Self::load_password_length_setting().unwrap_or(30);
+        let default_password_length = crate::app::limits::configured_length();
 
         Self {
             mode: Mode::Menu,
@@ -155,19 +155,6 @@ impl App {
         let removed = crate::app::keyring::purge_expired();
         if removed > 0 && matches!(self.mode, Mode::List | Mode::Delete) {
             self.load_passwords();
-        }
-    }
-
-    /// Load password length setting from keyring
-    fn load_password_length_setting() -> Option<usize> {
-        match get_from_keyring(crate::app::PASSWORD_LENGTH_KEY) {
-            Ok(value) => {
-                value.parse::<usize>().ok().filter(|&len| len >= 8 && len <= 128)
-            }
-            Err(_) => {
-                // No saved setting or keyring access failed - use default
-                None
-            }
         }
     }
 
@@ -619,13 +606,7 @@ impl App {
                         }
                         
                         // Generate new password with current default length
-                        use rand::distributions::Alphanumeric;
-                        use rand::{thread_rng, Rng};
-                        let new_password: String = thread_rng()
-                            .sample_iter(&Alphanumeric)
-                            .take(self.default_password_length)
-                            .map(char::from)
-                            .collect();
+                        let new_password = crate::app::password::random_alphanumeric(self.default_password_length);
                         
                         // If name changed, delete old entry
                         if new_app_name != old_app_name {
@@ -876,13 +857,19 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
-                    // Parse TTL in seconds, default to 300 seconds (5 minutes) if not provided
-                    let ttl = if !self.length_input.value.is_empty() {
-                        self.length_input.value.parse::<u64>().unwrap_or(300)
+                    // An empty TTL means the default; anything else must be a valid number.
+                    let ttl = if self.length_input.value.is_empty() {
+                        crate::app::limits::DEFAULT_TTL_SECONDS
                     } else {
-                        300
+                        match crate::app::limits::parse_ttl(&self.length_input.value) {
+                            Ok(ttl) => ttl,
+                            Err(e) => {
+                                self.status_message = format!("✗ Error: {}", e);
+                                return Ok(());
+                            }
+                        }
                     };
-                    
+
                     // Use the configured default password length for OTP
                     match crate::app::otp::generate_otp(&self.app_name_input.value, ttl, self.default_password_length) {
                         Ok(otp) => {
@@ -1058,8 +1045,8 @@ impl App {
             }
             KeyCode::Enter => {
                 // Parse and save the new default password length
-                if let Ok(length) = self.length_input.value.parse::<usize>() {
-                    if length >= 8 && length <= 128 {
+                match crate::app::limits::parse_length(&self.length_input.value) {
+                    Ok(length) => {
                         self.default_password_length = length;
                         // Save to keyring for persistence
                         if let Err(e) = Self::save_password_length_setting(length) {
@@ -1068,11 +1055,10 @@ impl App {
                             self.status_message = format!("✓ Default password length set to {} characters (saved)", length);
                         }
                         self.mode = Mode::Menu;
-                    } else {
-                        self.status_message = "✗ Length must be between 8 and 128 characters".to_string();
                     }
-                } else {
-                    self.status_message = "✗ Please enter a valid number".to_string();
+                    Err(e) => {
+                        self.status_message = format!("✗ Error: {}", e);
+                    }
                 }
             }
             KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -1150,12 +1136,44 @@ mod tests {
     #[test]
     fn expired_temporary_passwords_are_removed_while_the_tui_is_running() {
         let mut app = fresh_app();
-        crate::app::otp::generate_otp("vpn", 0, 10).unwrap();
+        crate::app::otp::generate_otp("vpn", 60, 10).unwrap();
+        crate::app::keyring::set_expiry("vpn", 1).unwrap();
 
         app.tick();
 
         let raw = crate::app::store::entry(crate::app::APP_SERVICE, "vpn").unwrap().get_password();
         assert!(matches!(raw, Err(keyring::Error::NoEntry)), "got {raw:?}");
+    }
+
+    #[test]
+    fn an_invalid_ttl_is_reported_and_nothing_is_stored() {
+        let mut app = fresh_app();
+        app.selected_menu = 6; // Generate Temporary Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "vpn");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "soon");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("not a valid time-to-live"), "status: {}", app.status_message);
+        assert!(get_from_keyring("vpn").is_err());
+    }
+
+    #[test]
+    fn the_default_length_setting_rejects_values_outside_the_limits() {
+        let mut app = fresh_app();
+        app.selected_menu = 10; // Settings
+        press(&mut app, KeyCode::Enter);
+        while !app.length_input.value.is_empty() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "4");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("between 8 and 128"), "status: {}", app.status_message);
+        assert_eq!(app.default_password_length, 30);
     }
 
     #[test]

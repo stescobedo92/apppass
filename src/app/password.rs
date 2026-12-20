@@ -1,5 +1,6 @@
 use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type};
+use crate::app::limits::{check_length, configured_length};
 use keyring::Error as KeyringError;
 use rand::distributions::Alphanumeric;
 use rand::prelude::SliceRandom;
@@ -9,6 +10,20 @@ use rand::{thread_rng, Rng};
 #[allow(dead_code)]
 pub fn get_password_for_specify_app(app_name: &str) -> AppResult<String> {
     get_from_keyring(app_name)
+}
+
+/// The length to generate: the one requested, checked against the limits, or the configured
+/// default when none was requested.
+fn resolve_length(requested: Option<usize>) -> AppResult<usize> {
+    match requested {
+        Some(length) => check_length(length),
+        None => Ok(configured_length()),
+    }
+}
+
+/// A random password of `length` characters drawn uniformly from `[A-Za-z0-9]`.
+pub fn random_alphanumeric(length: usize) -> String {
+    thread_rng().sample_iter(&Alphanumeric).take(length).map(char::from).collect()
 }
 
 /// Fails with [`AppError::AlreadyExists`] if a password is already stored for `app_name`.
@@ -27,6 +42,9 @@ fn ensure_absent(app_name: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
 pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
+    if new_password.is_empty() {
+        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
+    }
     get_from_keyring(app_name)?;
     save_to_keyring(app_name, new_password)?;
     set_password_type(app_name, "custom")
@@ -39,13 +57,10 @@ pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
 pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppResult<String> {
+    let length = resolve_length(length)?;
     get_from_keyring(app_name)?;
 
-    let new_password: String = thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(length.unwrap_or(30))
-        .map(char::from)
-        .collect();
+    let new_password = random_alphanumeric(length);
 
     save_to_keyring(app_name, &new_password)?;
     set_password_type(app_name, "auto")?;
@@ -54,20 +69,17 @@ pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppR
 
 /// Generates a random password for the specified application and saves it to the keyring.
 ///
-/// The password is composed of alphanumeric characters and has a default length of 30
-/// characters if not specified.
+/// The password is alphanumeric. Without an explicit `length` it uses the length configured in
+/// the settings (30 characters unless changed).
 ///
 /// # Errors
 ///
 /// [`AppError::AlreadyExists`] if the application already has a password.
 pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<()> {
+    let length = resolve_length(length)?;
     ensure_absent(app_name)?;
 
-    let rand_password: String = thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(length.unwrap_or(30))
-        .map(char::from)
-        .collect();
+    let rand_password = random_alphanumeric(length);
 
     save_to_keyring(app_name, &rand_password)?;
     set_password_type(app_name, "auto")
@@ -379,6 +391,38 @@ mod tests {
         assert!(matches!(update_password("nope", "x"), Err(AppError::NotFound(_))));
         assert!(matches!(update_password_regenerate("nope", None), Err(AppError::NotFound(_))));
         assert!(matches!(delete_password("nope"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_generated_password_cannot_be_shorter_or_longer_than_the_limits() {
+        fresh_store();
+
+        for length in [0, 1, 7, 129] {
+            let result = generate_save_safety_password("gmail", Some(length));
+            assert!(matches!(result, Err(AppError::InvalidInput(_))), "length {length}: {result:?}");
+        }
+        assert!(matches!(get_from_keyring("gmail"), Err(AppError::NotFound(_))), "nothing may be stored");
+    }
+
+    #[test]
+    fn regenerating_with_an_invalid_length_keeps_the_current_password() {
+        fresh_store();
+        save_to_keyring("gmail", "current-password").unwrap();
+
+        let result = update_password_regenerate("gmail", Some(1));
+
+        assert!(matches!(result, Err(AppError::InvalidInput(_))), "got {result:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current-password");
+    }
+
+    #[test]
+    fn an_empty_password_is_never_stored() {
+        fresh_store();
+        save_to_keyring("gmail", "current-password").unwrap();
+
+        assert!(matches!(save_to_keyring("new", ""), Err(AppError::InvalidInput(_))));
+        assert!(matches!(update_password("gmail", ""), Err(AppError::InvalidInput(_))));
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current-password");
     }
 
     #[test]

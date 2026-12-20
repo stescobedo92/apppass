@@ -10,16 +10,23 @@ use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{
     delete_from_keyring, expiry_of, get_from_keyring, now, save_to_keyring, set_expiry, set_password_type,
 };
-use rand::distributions::Alphanumeric;
-use rand::{thread_rng, Rng};
+use crate::app::limits::{check_length, check_ttl};
+use crate::app::password::random_alphanumeric;
 
 /// Generates a temporary password for `app_name` that expires `ttl_seconds` from now, saves
 /// it and returns it.
 ///
 /// # Errors
 ///
-/// [`AppError::AlreadyExists`] if `app_name` holds a permanent password.
+/// [`AppError::AlreadyExists`] if `app_name` holds a permanent password;
+/// [`AppError::InvalidInput`] if the time-to-live or the length is outside the limits.
 pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
+    let length = check_length(length)?;
+    let ttl_seconds = check_ttl(ttl_seconds)?;
+    let expires_at = now().checked_add(ttl_seconds).ok_or_else(|| {
+        AppError::InvalidInput("the time-to-live is too far in the future".to_string())
+    })?;
+
     // A temporary password is deleted when it expires, so it must never take the place of a
     // permanent one. Replacing another temporary password is fine.
     match get_from_keyring(app_name) {
@@ -30,12 +37,7 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResul
         Err(other) => return Err(other),
     }
 
-    let otp: String = thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(length)
-        .map(char::from)
-        .collect();
-    let expires_at = now() + ttl_seconds;
+    let otp = random_alphanumeric(length);
 
     save_to_keyring(app_name, &otp)?;
 
@@ -91,6 +93,31 @@ mod tests {
         assert!(!is_expired("gmail"));
     }
 
+    /// Stores a temporary password for `name` whose time is already up.
+    fn expired_temporary_password(name: &str) {
+        generate_otp(name, 60, 10).unwrap();
+        set_expiry(name, 1).unwrap();
+    }
+
+    #[test]
+    fn a_ttl_outside_the_limits_is_rejected_and_nothing_is_stored() {
+        fresh_store();
+
+        for ttl in [0, crate::app::limits::MAX_TTL_SECONDS + 1, u64::MAX] {
+            let result = generate_otp("vpn", ttl, 10);
+            assert!(matches!(result, Err(AppError::InvalidInput(_))), "ttl {ttl}: {result:?}");
+        }
+        assert!(matches!(get_from_keyring("vpn"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_temporary_password_respects_the_length_limits() {
+        fresh_store();
+
+        assert!(matches!(generate_otp("vpn", 60, 1), Err(AppError::InvalidInput(_))));
+        assert!(matches!(generate_otp("vpn", 60, 100_000), Err(AppError::InvalidInput(_))));
+    }
+
     #[test]
     fn a_temporary_password_cannot_replace_a_permanent_one() {
         fresh_store();
@@ -117,7 +144,7 @@ mod tests {
     #[test]
     fn reading_an_expired_temporary_password_fails_and_removes_it_from_the_store() {
         fresh_store();
-        generate_otp("vpn", 0, 10).unwrap();
+        expired_temporary_password("vpn");
 
         let read = get_from_keyring("vpn");
 
@@ -129,7 +156,7 @@ mod tests {
     #[test]
     fn an_expired_temporary_password_is_not_listed() {
         fresh_store();
-        generate_otp("vpn", 0, 10).unwrap();
+        expired_temporary_password("vpn");
         save_to_keyring("gmail", "permanent").unwrap();
 
         let listed = crate::app::keyring::list_applications().unwrap();
@@ -161,7 +188,7 @@ mod tests {
     #[test]
     fn a_password_created_after_deleting_a_temporary_one_survives_the_cleanup() {
         fresh_store();
-        generate_otp("bank", 0, 10).unwrap();
+        expired_temporary_password("bank");
         delete_from_keyring("bank").unwrap();
         crate::app::password::generate_save_safety_password("bank", None).unwrap();
 
@@ -184,7 +211,7 @@ mod tests {
     #[test]
     fn an_expired_temporary_password_cannot_be_regenerated() {
         fresh_store();
-        generate_otp("bank", 0, 10).unwrap();
+        expired_temporary_password("bank");
 
         let result = crate::app::password::update_password_regenerate("bank", None);
 
@@ -194,7 +221,7 @@ mod tests {
     #[test]
     fn saving_a_permanent_password_over_a_temporary_one_clears_its_expiry() {
         fresh_store();
-        generate_otp("bank", 0, 10).unwrap();
+        expired_temporary_password("bank");
         save_to_keyring("bank", "chosen-by-the-user").unwrap();
 
         purge_expired();
@@ -205,7 +232,7 @@ mod tests {
     #[test]
     fn an_expired_temporary_password_is_still_removed_by_the_cleanup() {
         fresh_store();
-        generate_otp("vpn", 0, 10).unwrap();
+        expired_temporary_password("vpn");
 
         purge_expired();
 
@@ -225,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_temporary_password_is_alphanumeric_at_any_length() {
-        for length in [5, 10, 20, 50, 100] {
+        for length in [8, 10, 20, 50, 128] {
             fresh_store();
 
             let otp = generate_otp("vpn", 60, length).unwrap();

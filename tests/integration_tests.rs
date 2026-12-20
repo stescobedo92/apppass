@@ -471,3 +471,47 @@ fn an_expired_temporary_password_cannot_be_read() {
 
     assert_eq!(sandbox.run(&["--get", "vpn"]).status.code(), Some(3));
 }
+
+// --- Lengths and time-to-live are validated, never silently replaced ------------------------
+
+#[test]
+fn a_length_outside_the_limits_is_rejected_and_nothing_is_created() {
+    let sandbox = Sandbox::new();
+
+    for length in ["0", "1", "7", "129"] {
+        let output = sandbox.run(&["--app", "gmail", "--length", length]);
+        assert_eq!(output.status.code(), Some(5), "length {length}: {}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.run(&["--get", "gmail"]).status.code(), Some(3));
+}
+
+#[test]
+fn a_length_that_is_not_a_number_is_an_error_instead_of_the_default() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--app", "gmail", "--length", "abc"]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.run(&["--get", "gmail"]).status.code(), Some(3));
+}
+
+#[test]
+fn a_ttl_that_is_not_valid_is_rejected() {
+    let sandbox = Sandbox::new();
+
+    for ttl in ["0", "abc", "18446744073709551615"] {
+        let output = sandbox.run(&["--otp", "vpn", "--ttl", ttl]);
+        assert_eq!(output.status.code(), Some(5), "ttl {ttl}: {}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.run(&["--get", "vpn"]).status.code(), Some(3));
+}
+
+#[test]
+fn an_empty_custom_password_is_rejected() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run(&["--update-custom", "gmail", "--password", ""]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+}

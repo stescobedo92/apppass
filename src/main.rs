@@ -14,6 +14,8 @@ use crate::app::error::{AppError, AppResult};
 #[cfg(feature = "console")]
 use crate::app::keyring::{diagnose, list_applications, repair, Health};
 #[cfg(feature = "console")]
+use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
+#[cfg(feature = "console")]
 use crate::app::lock::start_auto_lock;
 #[cfg(feature = "console")]
 use crate::app::otp::generate_otp;
@@ -81,7 +83,7 @@ fn run_cli() -> i32 {
                 .short('n')
                 .long("length")
                 .action(ArgAction::Set)
-                .help("Password length"),
+                .help("Password length, from 8 to 128 characters (default: 30, or the length saved in the settings)"),
         )
         .arg(
             Arg::new("list")
@@ -147,7 +149,7 @@ fn run_cli() -> i32 {
             Arg::new("ttl")
                 .long("ttl")
                 .action(ArgAction::Set)
-                .help("Time-to-live of a temporary password in seconds (default: 300)"),
+                .help("Time-to-live of a temporary password in seconds, from 1 to 31536000 (default: 300)"),
         )
         .arg(
             Arg::new("memorizable")
@@ -312,9 +314,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         prepare_vault();
     }
 
-    let length = apppass
-        .get_one::<String>("length")
-        .and_then(|l| l.parse::<usize>().ok());
+    let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
 
     if let Some(name) = apppass.get_one::<String>("app") {
         generate_save_safety_password(name, length)?;
@@ -369,18 +369,12 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("otp") {
-        let ttl = apppass
-            .get_one::<String>("ttl")
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(300);
+        let ttl = match apppass.get_one::<String>("ttl") {
+            Some(ttl) => parse_ttl(ttl)?,
+            None => DEFAULT_TTL_SECONDS,
+        };
 
-        // Load password length from keyring, default to 30
-        let password_length = crate::app::keyring::get_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(30);
-
-        let otp = generate_otp(name, ttl, password_length)?;
+        let otp = generate_otp(name, ttl, length.unwrap_or_else(configured_length))?;
         println!("Temporary password saved for '{}'", name);
         println!("Temporary Password: {}", otp);
         println!("It expires in {} seconds.", ttl);
@@ -425,6 +419,16 @@ fn prompt(message: &str) -> String {
     print!("{}", message);
     io::stdout().flush().ok();
     read_line()
+}
+
+/// Parses an answer that may be left empty to accept the default.
+#[cfg(feature = "console")]
+fn read_optional<T>(answer: &str, parse: fn(&str) -> AppResult<T>) -> AppResult<Option<T>> {
+    if answer.is_empty() {
+        Ok(None)
+    } else {
+        parse(answer).map(Some)
+    }
 }
 
 /// Interactive console menu mode
@@ -492,13 +496,15 @@ fn run_interactive_console() {
                     continue;
                 }
                 
-                let length_str = prompt("Password length [30]: ");
-                let length: Option<usize> = if length_str.is_empty() {
-                    None
-                } else {
-                    length_str.parse().ok()
+                let length_str = prompt(&format!("Password length [{}]: ", configured_length()));
+                let length = match read_optional(&length_str, parse_length) {
+                    Ok(length) => length,
+                    Err(e) => {
+                        println!("✗ Error: {}", e);
+                        continue;
+                    }
                 };
-                
+
                 match generate_save_safety_password(&app_name, length) {
                     Ok(_) => println!("✓ Password saved for '{}'", app_name),
                     Err(e) => println!("✗ Error: {}", e),
@@ -555,13 +561,15 @@ fn run_interactive_console() {
                     continue;
                 }
                 let app_name = prompt("Application name: ");
-                let length_str = prompt("New password length [30]: ");
-                let length: Option<usize> = if length_str.is_empty() {
-                    None
-                } else {
-                    length_str.parse().ok()
+                let length_str = prompt(&format!("New password length [{}]: ", configured_length()));
+                let length = match read_optional(&length_str, parse_length) {
+                    Ok(length) => length,
+                    Err(e) => {
+                        println!("✗ Error: {}", e);
+                        continue;
+                    }
                 };
-                
+
                 match update_password_regenerate(&app_name, length) {
                     Ok(new_password) => {
                         println!("✓ Password updated for '{}'", app_name);
@@ -606,19 +614,16 @@ fn run_interactive_console() {
             }
             "8" => {
                 let app_name = prompt("Application name for the temporary password: ");
-                let ttl_str = prompt("TTL in seconds [300]: ");
-                let ttl: u64 = if ttl_str.is_empty() {
-                    300
-                } else {
-                    ttl_str.parse().unwrap_or(300)
+                let ttl_str = prompt(&format!("TTL in seconds [{}]: ", DEFAULT_TTL_SECONDS));
+                let ttl = match read_optional(&ttl_str, parse_ttl) {
+                    Ok(ttl) => ttl.unwrap_or(DEFAULT_TTL_SECONDS),
+                    Err(e) => {
+                        println!("✗ Error: {}", e);
+                        continue;
+                    }
                 };
-                
-                let password_length = crate::app::keyring::get_from_keyring(crate::app::PASSWORD_LENGTH_KEY)
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(30);
-                
-                match generate_otp(&app_name, ttl, password_length) {
+
+                match generate_otp(&app_name, ttl, configured_length()) {
                     Ok(otp) => {
                         println!("✓ Temporary password saved for '{}'", app_name);
                         println!("Password: {}", otp);
