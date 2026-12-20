@@ -39,29 +39,13 @@ fn get_otp_expiry(app_name: &str) -> Option<u64> {
     None
 }
 
-/// Deletes the expiry timestamp for an OTP.
-///
-/// # Arguments
-///
-/// * `app_name` - The name of the application.
-fn delete_otp_expiry(app_name: &str) {
-    let expiry_key = format!("{}{}", app_name, OTP_EXPIRY_SUFFIX);
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &expiry_key) {
-        let _ = entry.delete_credential();
-    }
-}
-
-/// Deletes an OTP and its associated metadata.
+/// Deletes an OTP together with everything recorded about it.
 ///
 /// # Arguments
 ///
 /// * `app_name` - The name of the application.
 pub fn delete_otp(app_name: &str) -> AppResult<()> {
-    // Delete the OTP itself
-    delete_from_keyring(app_name)?;
-    // Delete the expiry metadata
-    delete_otp_expiry(app_name);
-    Ok(())
+    delete_from_keyring(app_name)
 }
 
 /// Checks if an OTP has expired.
@@ -307,36 +291,81 @@ mod tests {
         assert!(expiry.is_none(), "Expiry should be deleted");
     }
 
+    // An OTP created with a TTL of zero is expired from the first moment, which lets these
+    // tests exercise the clean-up without waiting.
+
     #[test]
-    fn test_save_and_get_otp_expiry() {
+    fn deleting_a_temporary_password_also_deletes_its_expiry() {
         fresh_store();
-        let app_name = "test_otp_expiry_roundtrip";
-        let timestamp = 1234567890u64;
-        
-        // Save expiry
-        let result = save_otp_expiry(app_name, timestamp);
-        assert!(result.is_ok());
-        
-        // Get expiry
-        let retrieved = get_otp_expiry(app_name);
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap(), timestamp);
-        
-        // Cleanup
-        let _ = delete_otp_expiry(app_name);
+        generate_otp("bank", 300, 10).unwrap();
+
+        delete_from_keyring("bank").unwrap();
+
+        assert_eq!(get_otp_expiry("bank"), None);
     }
 
     #[test]
-    fn test_delete_otp_expiry() {
-        let app_name = "test_otp_expiry_delete";
-        
-        let _ = save_otp_expiry(app_name, 12345);
-        
-        // delete_otp_expiry returns ()
-        delete_otp_expiry(app_name);
-        
-        let expiry = get_otp_expiry(app_name);
-        assert!(expiry.is_none());
+    fn a_password_created_after_deleting_a_temporary_one_survives_the_cleanup() {
+        fresh_store();
+        generate_otp("bank", 0, 10).unwrap();
+        delete_from_keyring("bank").unwrap();
+        crate::app::password::generate_save_safety_password("bank", None).unwrap();
+
+        cleanup_expired_otps();
+
+        assert!(get_from_keyring("bank").is_ok(), "the permanent password must not be deleted");
+    }
+
+    #[test]
+    fn regenerating_a_temporary_password_makes_it_permanent() {
+        fresh_store();
+        generate_otp("bank", 0, 10).unwrap();
+        let regenerated = crate::app::password::update_password_regenerate("bank", None).unwrap();
+
+        cleanup_expired_otps();
+
+        assert_eq!(get_from_keyring("bank").unwrap(), regenerated);
+    }
+
+    #[test]
+    fn saving_a_permanent_password_over_a_temporary_one_clears_its_expiry() {
+        fresh_store();
+        generate_otp("bank", 0, 10).unwrap();
+        save_to_keyring("bank", "chosen-by-the-user").unwrap();
+
+        cleanup_expired_otps();
+
+        assert_eq!(get_from_keyring("bank").unwrap(), "chosen-by-the-user");
+    }
+
+    #[test]
+    fn an_expired_temporary_password_is_still_removed_by_the_cleanup() {
+        fresh_store();
+        generate_otp("vpn", 0, 10).unwrap();
+
+        cleanup_expired_otps();
+
+        assert!(matches!(get_from_keyring("vpn"), Err(AppError::NotFound(_))));
+        assert_eq!(get_otp_expiry("vpn"), None);
+    }
+
+    #[test]
+    fn test_save_and_get_otp_expiry() {
+        fresh_store();
+
+        save_otp_expiry("vpn", 1234567890).unwrap();
+
+        assert_eq!(get_otp_expiry("vpn"), Some(1234567890));
+    }
+
+    #[test]
+    fn clearing_the_expiry_removes_it() {
+        fresh_store();
+        save_otp_expiry("vpn", 12345).unwrap();
+
+        crate::app::keyring::clear_expiry("vpn");
+
+        assert_eq!(get_otp_expiry("vpn"), None);
     }
 
     #[test]

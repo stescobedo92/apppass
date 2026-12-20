@@ -408,3 +408,19 @@ fn doctor_reports_unreadable_entries_and_repair_leaves_them_alone() {
     assert!(stdout_of(&output).contains("unreadable"), "stdout={}", stdout_of(&output));
     assert!(sandbox.stdout(&["--list"]).contains("gmail"), "the entry must survive the repair");
 }
+
+// --- Temporary passwords ------------------------------------------------------------------
+
+#[test]
+fn a_password_created_after_deleting_a_temporary_one_is_not_deleted_later() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--otp", "bank", "--ttl", "1"]).status.success());
+    sandbox.run(&["--delete", "bank"]);
+    assert!(sandbox.run(&["--app", "bank"]).status.success());
+    let permanent = extract_password(&sandbox.stdout(&["--get", "bank"])).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let later = extract_password(&sandbox.stdout(&["--get", "bank"]));
+    assert_eq!(later, Some(permanent), "the permanent password outlives the old expiry");
+}

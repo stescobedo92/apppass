@@ -10,10 +10,27 @@ use std::collections::HashSet;
 /// * `app_name` - The name of the application.
 /// * `password` - The password to save.
 ///
+///
+/// A password saved this way is permanent: if the name held a temporary password before, its
+/// expiry is cleared so that the new password is not deleted when the old one would have expired.
 pub fn save_to_keyring(app_name: &str, password: &str) -> AppResult<()> {
     let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
     entry.set_password(password).map_err(AppError::Store)?;
+    clear_expiry(app_name);
     update_index(app_name, true)
+}
+
+/// Forgets the expiry of `app_name`, if it has one.
+pub fn clear_expiry(app_name: &str) {
+    delete_bookkeeping_entry(app_name, crate::app::OTP_EXPIRY_SUFFIX);
+}
+
+/// Deletes one of the bookkeeping entries kept next to a password. Not having one is fine.
+fn delete_bookkeeping_entry(app_name: &str, suffix: &str) {
+    let key = format!("{app_name}{suffix}");
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &key) {
+        let _ = entry.delete_credential();
+    }
 }
 
 /// Retrieves the password from the keyring for the specified application.
@@ -44,13 +61,11 @@ pub fn delete_from_keyring(app_name: &str) -> AppResult<()> {
     let entry = crate::app::store::entry(APP_SERVICE, app_name).map_err(AppError::Store)?;
     entry.delete_credential().map_err(for_entry(app_name))?;
     update_index(app_name, false)?;
-    
-    // Also delete type metadata if it exists
-    let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    let type_entry = crate::app::store::entry(APP_SERVICE, &type_key);
-    if let Ok(entry) = type_entry {
-        let _ = entry.delete_credential(); // Ignore error if metadata doesn't exist
-    }
+
+    // Everything recorded about the password goes with it. Leaving the expiry behind would
+    // make the clean-up delete whatever is stored under this name later.
+    delete_bookkeeping_entry(app_name, crate::app::PASSWORD_TYPE_SUFFIX);
+    clear_expiry(app_name);
     Ok(())
 }
 
