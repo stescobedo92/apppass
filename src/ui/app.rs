@@ -928,11 +928,13 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
-                    match crate::app::password::generate_memorizable_password(&self.app_name_input.value) {
-                        Ok(_) => {
+                    match crate::app::password::generate_memorizable_password(&self.app_name_input.value, None) {
+                        Ok(bits) => {
                             self.status_message = format!(
-                                "✓ Memorizable password generated for '{}'",
-                                self.app_name_input.value
+                                "✓ Memorizable password generated for '{}' ({} words, about {:.0} bits)",
+                                self.app_name_input.value,
+                                crate::app::passphrase::DEFAULT_WORDS,
+                                bits
                             );
                             self.app_name_input.clear();
                         }

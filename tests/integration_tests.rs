@@ -153,10 +153,36 @@ fn test_integration_list_passwords() {
 fn test_integration_memorizable_password() {
     let sandbox = Sandbox::new();
 
-    assert!(sandbox.run(&["--memorizable", "blog"]).status.success());
+    let output = sandbox.run(&["--memorizable", "blog"]);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("bits"), "the strength is shown: {}", stdout_of(&output));
 
     let password = extract_password(&sandbox.stdout(&["--get", "blog"])).unwrap();
-    assert_eq!(password.split('-').count(), 3, "memorizable password should have 3 parts");
+    assert!(password.split('-').count() >= 7, "six words and a number: {password}");
+}
+
+#[test]
+fn a_memorizable_password_accepts_a_number_of_words_within_limits() {
+    let sandbox = Sandbox::new();
+
+    assert!(sandbox.run(&["--memorizable", "long", "--words", "8"]).status.success());
+    assert!(extract_password(&sandbox.stdout(&["--get", "long"])).unwrap().split('-').count() >= 9);
+
+    assert_eq!(sandbox.run(&["--memorizable", "short", "--words", "2"]).status.code(), Some(5));
+    assert_eq!(sandbox.run(&["--memorizable", "bad", "--words", "many"]).status.code(), Some(5));
+    assert_eq!(sandbox.run(&["--get", "short"]).status.code(), Some(3));
+}
+
+#[test]
+fn doctor_reports_passwords_made_by_the_old_memorizable_generator() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "legacy"]).status.success());
+    assert!(sandbox.run(&["--update-custom", "legacy", "--password", "Tiger-85-Cloud"]).status.success());
+
+    let output = sandbox.run(&["--doctor"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout_of(&output).contains("weak"), "stdout={}", stdout_of(&output));
 }
 
 #[test]

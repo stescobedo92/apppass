@@ -60,7 +60,7 @@ $ cargo install apppass --no-default-features --features tui
 
 - 🔒 **Secure Password Generation**: Create highly secure random passwords.
 - ⏰ **Temporary Passwords**: Generate random passwords that expire after a time-to-live.
-- 🤓 **Memorable Passwords**: Easy-to-remember yet secure passwords.
+- 🤓 **Memorable Passwords**: Diceware passphrases of six random words (about 84 bits of entropy).
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
 - 🕗 **Auto-Lock**: Locks the application after a period of inactivity.
 - 📂 **Export/Import**: Exchange passwords via CSV files.
@@ -189,12 +189,24 @@ A temporary password never replaces an existing permanent one. `--otp` is kept a
 
 ### 🤓 **Generate a Memorable Password**
 
-Create a secure and easy-to-remember password:
+Create a passphrase that is easy to remember and hard to guess:
 
 ```bash
 $ ./apppass --memorizable BlogApp
-Memorizable Password for 'BlogApp': Tiger-85-Cloud
+Memorizable password saved for 'BlogApp' (6 words, about 84 bits of entropy).
+
+$ ./apppass --memorizable Bank --words 8
+Memorizable password saved for 'Bank' (8 words, about 110 bits of entropy).
 ```
+
+The passphrase is made of words drawn uniformly at random from the
+[EFF long word list](https://www.eff.org/dice) (7,776 words), capitalized and followed by a
+two-digit number, for example `Abacus-Velvet-Mosaic-Thimble-Granola-Uptown-42`. `--words` accepts
+from 5 to 12 words.
+
+> **Upgrading from 1.x:** memorizable passwords created by earlier versions (`Word-NN-Word`, such
+> as `Tiger-85-Cloud`) had only 5,696 possible values. `apppass --doctor` lists them as *weak*;
+> replace each one with `apppass --update <name>` and change it on the site.
 
 ---
 
@@ -289,6 +301,14 @@ so do not enable that feature for a binary you intend to use.
 ## 🙌 **Contribute**
 
 Have an idea to improve `apppass`? We welcome contributions! You can send a pull request or open an issue on the [GitHub repository](https://github.com/your-username/apppass).
+
+---
+
+## 🙏 **Acknowledgements**
+
+Memorizable passwords use [EFF's Long Wordlist](https://www.eff.org/dice) by the Electronic
+Frontier Foundation, licensed under
+[CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/).
 
 ---
 

@@ -1,9 +1,9 @@
 use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type};
 use crate::app::limits::{check_length, configured_length};
+use crate::app::passphrase::{self, Passphrase};
 use keyring::Error as KeyringError;
 use rand::distributions::Alphanumeric;
-use rand::prelude::SliceRandom;
 use rand::{thread_rng, Rng};
 
 /// Retrieves the password for the specified application from the keyring.
@@ -146,29 +146,23 @@ pub fn import_passwords(file_path: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Generates a memorizable password for the specified application and saves it to the keyring.
+/// Generates a memorizable password (a diceware passphrase) for the specified application,
+/// saves it and returns its entropy in bits.
 ///
-/// The password is composed of two random words from a predefined list and a random number
-/// between 10 and 99.
+/// `words` is the number of words; `None` uses [`passphrase::DEFAULT_WORDS`].
 ///
 /// # Errors
 ///
-/// [`AppError::AlreadyExists`] if the application already has a password.
-pub fn generate_memorizable_password(app_name: &str) -> AppResult<()> {
+/// [`AppError::AlreadyExists`] if the application already has a password;
+/// [`AppError::InvalidInput`] if `words` is outside the limits.
+pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> AppResult<f64> {
+    let words = words.unwrap_or(passphrase::DEFAULT_WORDS);
+    let password = Passphrase::generate(words)?.to_string();
     ensure_absent(app_name)?;
 
-    let words = vec!["Tiger", "Orange", "Mountain", "River", "Cloud", "Sky", "Sun", "Moon"];
-    let mut rng = thread_rng();
-
-    let password = format!(
-        "{}-{}-{}",
-        words.choose(&mut rng).unwrap(),
-        thread_rng().gen_range(10..99),
-        words.choose(&mut rng).unwrap()
-    );
-
     save_to_keyring(app_name, &password)?;
-    set_password_type(app_name, "auto")
+    set_password_type(app_name, "auto")?;
+    Ok(passphrase::entropy_bits(words))
 }
 
 #[cfg(test)]
@@ -320,26 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_memorizable_password() {
+    fn a_memorizable_password_is_a_six_word_passphrase_by_default() {
         fresh_store();
-        let app_name = "test_memo_pw_app";
-        cleanup_test_password(app_name);
-        
-        let result = generate_memorizable_password(app_name);
-        assert!(result.is_ok());
-        
-        let password = get_from_keyring(app_name).unwrap();
-        
-        // Should have 3 words separated by dashes
-        let parts: Vec<&str> = password.split('-').collect();
-        assert_eq!(parts.len(), 3);
-        
-        // Each part should not be empty
-        for part in parts {
-            assert!(!part.is_empty());
-        }
-        
-        cleanup_test_password(app_name);
+
+        let bits = generate_memorizable_password("blog", None).unwrap();
+
+        let password = get_from_keyring("blog").unwrap();
+        assert!(password.split('-').count() >= 7, "six words and a number: {password}");
+        assert!(bits >= 77.0, "{bits} bits");
+        assert!(!crate::app::passphrase::is_from_the_old_generator(&password));
+    }
+
+    #[test]
+    fn a_memorizable_password_can_have_more_words() {
+        fresh_store();
+
+        let bits = generate_memorizable_password("blog", Some(8)).unwrap();
+
+        assert!(bits > 100.0, "{bits} bits");
+        assert!(get_from_keyring("blog").unwrap().split('-').count() >= 9);
     }
 
     #[test]
@@ -348,9 +341,9 @@ mod tests {
         let app_name = "test_memo_pw_exists";
         cleanup_test_password(app_name);
         
-        generate_memorizable_password(app_name).unwrap();
-        
-        let result = generate_memorizable_password(app_name);
+        generate_memorizable_password(app_name, None).unwrap();
+
+        let result = generate_memorizable_password(app_name, None);
         assert!(result.is_err());
         
         cleanup_test_password(app_name);

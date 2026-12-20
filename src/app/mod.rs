@@ -6,6 +6,7 @@ pub mod store;
 pub mod teststore;
 pub mod password;
 pub mod otp;
+pub mod passphrase;
 pub mod lock;
 
 pub static APP_INDEX: &str = "apppass_index";

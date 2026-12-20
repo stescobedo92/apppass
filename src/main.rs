@@ -20,6 +20,8 @@ use crate::app::lock::start_auto_lock;
 #[cfg(feature = "console")]
 use crate::app::otp::generate_otp;
 #[cfg(feature = "console")]
+use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
+#[cfg(feature = "console")]
 use crate::app::password::{delete_password, export_passwords, generate_memorizable_password,
                            generate_save_safety_password, get_password_for_specify_app,
                            import_passwords, update_password, update_password_regenerate};
@@ -155,7 +157,13 @@ fn run_cli() -> i32 {
             Arg::new("memorizable")
                 .long("memorizable")
                 .action(ArgAction::Set)
-                .help("Generate a memorizable password for an application"),
+                .help("Generate a memorizable password (a diceware passphrase) for an application"),
+        )
+        .arg(
+            Arg::new("words")
+                .long("words")
+                .action(ArgAction::Set)
+                .help("Number of words of a memorizable password, from 5 to 12 (default: 6)"),
         )
         .arg(
             Arg::new("lock")
@@ -273,10 +281,14 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
         return Ok(());
     }
 
-    let (mut missing, mut unreadable) = (0, 0);
+    let (mut missing, mut unreadable, mut weak) = (0, 0, 0);
     for (name, health) in &report {
         match health {
             Health::Ok => println!("  ok          {}", name),
+            Health::Weak(reason) => {
+                weak += 1;
+                println!("  weak        {}  ({})", name, reason);
+            }
             Health::Missing => {
                 missing += 1;
                 println!("  missing     {}  (listed, but no password is stored)", name);
@@ -288,18 +300,22 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
         }
     }
     println!(
-        "{} applications: {} ok, {} missing, {} unreadable.",
+        "{} applications: {} ok, {} weak, {} missing, {} unreadable.",
         report.len(),
-        report.len() - missing - unreadable,
+        report.len() - weak - missing - unreadable,
+        weak,
         missing,
         unreadable
     );
+    if weak > 0 {
+        println!("Replace each weak password with `apppass --update <name>` and change it on the site.");
+    }
     if missing > 0 {
         println!("Run `apppass --doctor --repair` to remove the missing ones from the list.");
     }
-    if missing + unreadable > 0 {
+    if weak + missing + unreadable > 0 {
         return Err(AppError::Inconsistent(format!(
-            "the vault needs attention: {missing} missing, {unreadable} unreadable"
+            "the vault needs attention: {weak} weak, {missing} missing, {unreadable} unreadable"
         )));
     }
     Ok(())
@@ -385,8 +401,14 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("memorizable") {
-        generate_memorizable_password(name)?;
-        println!("Memorizable password saved for '{}'.", name);
+        let words = apppass.get_one::<String>("words").map(|w| parse_words(w)).transpose()?;
+        let bits = generate_memorizable_password(name, words)?;
+        println!(
+            "Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy).",
+            name,
+            words.unwrap_or(DEFAULT_WORDS),
+            bits
+        );
     }
 
     if let Some(lock_time) = apppass.get_one::<String>("lock") {
@@ -634,8 +656,11 @@ fn run_interactive_console() {
             }
             "9" => {
                 let app_name = prompt("Application name: ");
-                match generate_memorizable_password(&app_name) {
-                    Ok(_) => println!("✓ Memorizable password saved for '{}'", app_name),
+                match generate_memorizable_password(&app_name, None) {
+                    Ok(bits) => println!(
+                        "✓ Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy)",
+                        app_name, DEFAULT_WORDS, bits
+                    ),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

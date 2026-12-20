@@ -245,6 +245,8 @@ pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
 pub enum Health {
     /// The password is stored and readable.
     Ok,
+    /// The password is stored but is too easy to guess; the text says why.
+    Weak(String),
     /// The store answered that there is no password under this name.
     Missing,
     /// The store could not be read, so nothing is known about this entry.
@@ -257,6 +259,9 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
         .into_iter()
         .map(|name| {
             let health = match get_from_keyring(&name) {
+                Ok(password) if crate::app::passphrase::is_from_the_old_generator(&password) => Health::Weak(
+                    "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
+                ),
                 Ok(_) => Health::Ok,
                 Err(AppError::NotFound(_)) => Health::Missing,
                 Err(other) => Health::Unreadable(other),
@@ -675,6 +680,27 @@ mod tests {
 
         assert_eq!(removed, ["ghost"]);
         assert_eq!(indexed_names().unwrap(), ["healthy", "locked"]);
+    }
+
+    #[test]
+    fn doctor_flags_passwords_made_by_the_old_memorizable_generator_as_weak() {
+        fresh_store();
+        save_to_keyring("legacy", "Tiger-85-Cloud").unwrap();
+        save_to_keyring("strong", "aB1nwWQyyu2rts7xc3vh90hGk0amlt").unwrap();
+
+        let report = diagnose().unwrap();
+
+        assert!(matches!(report[0], (ref name, Health::Weak(_)) if name == "legacy"), "{report:?}");
+        assert!(matches!(report[1], (ref name, Health::Ok) if name == "strong"), "{report:?}");
+    }
+
+    #[test]
+    fn repair_never_removes_a_weak_password() {
+        fresh_store();
+        save_to_keyring("legacy", "Tiger-85-Cloud").unwrap();
+
+        assert!(repair().unwrap().is_empty());
+        assert_eq!(get_from_keyring("legacy").unwrap(), "Tiger-85-Cloud");
     }
 
     #[test]

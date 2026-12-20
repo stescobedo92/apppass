@@ -111,7 +111,7 @@ fn render_settings(f: &mut Frame, area: Rect, app: &App) {
          This setting is persistent and saved to keyring.\n\
          It will be remembered across app restarts.\n\
          \n\
-         Affects: Create New Password, Generate OTP, Generate Memorizable Password",
+         Affects: Create New Password, Update Auto-generated Password, Generate Temporary Password",
         app.default_password_length
     );
     let info = Paragraph::new(info_text)
@@ -878,8 +878,8 @@ fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
 
     // Info section
     let info_text = "ℹ️  Generate Memorizable Password\n\
-                     Creates easy-to-remember passwords (e.g., Tiger-42-Cloud).\n\
-                     Example: Enter 'blog' to generate a memorable password.";
+                     Creates a passphrase of six random words and a number (about 84 bits),\n\
+                     for example Abacus-Velvet-Mosaic-Thimble-Granola-Uptown-42.";
     let info = Paragraph::new(info_text)
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))
