@@ -1201,3 +1201,55 @@ fn no_template_placeholders_are_left_in_the_project() {
         assert!(!name.ends_with("_TODO.txt"), "{name} is a template file that should not be shipped");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Build hardening that nothing else would notice being removed.
+// ---------------------------------------------------------------------------------------
+
+/// The lines of the `[profile.release]` table of the manifest.
+fn release_profile() -> Vec<String> {
+    project_file("Cargo.toml")
+        .lines()
+        .skip_while(|line| line.trim() != "[profile.release]")
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .map(|line| line.split('#').next().unwrap().split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn release_builds_stop_on_arithmetic_overflow_like_the_tested_builds_do() {
+    // Tests run with overflow checks. Without this setting a release build would instead wrap
+    // around silently, for example when adding a time-to-live to the current time.
+    assert!(release_profile().contains(&"overflow-checks = true".to_string()));
+}
+
+#[test]
+fn release_builds_unwind_so_that_secrets_are_wiped_and_the_terminal_restored() {
+    // Both happen in destructors, which `panic = "abort"` would skip.
+    assert!(!release_profile().iter().any(|line| line.starts_with("panic") && line.contains("abort")));
+}
+
+#[test]
+fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
+    assert!(
+        project_file("src/main.rs").lines().any(|line| line.trim() == "#![deny(unsafe_code)]"),
+        "the crate must deny unsafe code"
+    );
+
+    // The compiler enforces the denial but not how many exemptions are granted.
+    let exemptions: Vec<String> = project_files_under("src")
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".rs"))
+        .flat_map(|(name, text)| {
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("#[allow(unsafe_code)]"))
+                .map(|_| name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(exemptions, ["src/app/clipboard.rs"], "every new exemption needs a review");
+
+    let mutable_statics = project_files_under("src").into_iter().filter(|(_, text)| text.contains("static mut ")).count();
+    assert_eq!(mutable_statics, 0, "mutable statics are shared state without synchronisation");
+}

@@ -42,3 +42,10 @@ zeroize = "1"
 # One call (SetHandleInformation) that the standard library does not expose; see
 # app::clipboard. The crate is already in the tree through arboard and rpassword.
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
+[profile.release]
+# Stop on integer overflow instead of wrapping around silently. Debug and test builds already
+# do, so this makes the released program behave like the one the tests exercise.
+overflow-checks = true
+# `panic` is left at its default, "unwind", on purpose: wiping secrets from memory and restoring
+# the terminal happen in destructors, which "abort" would skip.

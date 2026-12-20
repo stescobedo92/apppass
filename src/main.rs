@@ -1,3 +1,8 @@
+// A password manager has no business doing pointer arithmetic. Unsafe code is refused by the
+// compiler everywhere except in the one reviewed function that carries its own exemption
+// (`app::clipboard::keep_standard_streams_out_of_children`). A test counts the exemptions.
+#![deny(unsafe_code)]
+
 // `app` is shared by the command line and the TUI. A build with only one of them uses only
 // part of it, which is not a defect worth a warning.
 #[cfg_attr(not(all(feature = "console", feature = "tui")), allow(dead_code))]
