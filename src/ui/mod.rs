@@ -79,8 +79,8 @@ pub fn run_tui() -> io::Result<()> {
 }
 
 /// Main application loop
-fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     mut event_handler: EventHandler,
 ) -> io::Result<()> {

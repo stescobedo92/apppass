@@ -285,6 +285,11 @@ mod backend {
     }
 }
 
+// Test builds replace the system clipboard, so they do not otherwise mention the crate that
+// talks to it. Naming it here keeps "unused dependency" reports about real problems.
+#[cfg(any(test, feature = "test-store"))]
+use arboard as _;
+
 /// Unit tests never copy anything: the helper is a separate process.
 #[cfg(test)]
 mod backend {

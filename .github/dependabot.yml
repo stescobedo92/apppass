@@ -1,0 +1,12 @@
+# Keeps the pinned GitHub Actions and the Cargo dependencies up to date through pull requests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly

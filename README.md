@@ -341,6 +341,25 @@ Features available in TUI:
 
 ---
 
+## 🔏 **Verifying a Release**
+
+Every archive attached to a release is built by the project's GitHub Actions workflow from the
+tagged commit, with the exact dependency versions recorded in `Cargo.lock`, and comes with a signed
+build provenance attestation. With the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify apppass-x86_64-unknown-linux-gnu.tar.gz --repo stescobedo92/apppass
+```
+
+The SHA-256 checksums are listed in the release notes and in `sha256sums.txt`. The binaries are not
+code-signed with an operating-system certificate, so Windows SmartScreen and macOS Gatekeeper may
+still warn the first time you run them.
+
+When installing with Cargo, use `cargo install apppass --locked` to build with the same audited
+dependency versions.
+
+---
+
 ## 🧪 **Development**
 
 Run the whole test-suite with:

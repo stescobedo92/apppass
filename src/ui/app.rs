@@ -797,10 +797,8 @@ impl App {
                     self.app_name_input.move_cursor_left();
                 }
             }
-            KeyCode::Right => {
-                if self.is_editing {
-                    self.app_name_input.move_cursor_right();
-                }
+            KeyCode::Right if self.is_editing => {
+                self.app_name_input.move_cursor_right();
             }
             _ => {}
         }
@@ -934,13 +932,11 @@ impl App {
                     }
                 }
             }
-            KeyCode::Right => {
-                if self.is_editing {
-                    if self.active_input == 0 {
-                        self.app_name_input.move_cursor_right();
-                    } else {
-                        self.password_input.move_cursor_right();
-                    }
+            KeyCode::Right if self.is_editing => {
+                if self.active_input == 0 {
+                    self.app_name_input.move_cursor_right();
+                } else {
+                    self.password_input.move_cursor_right();
                 }
             }
             _ => {}
@@ -1379,6 +1375,31 @@ mod tests {
 
     fn row_of<'a>(rows: &'a [String], text: &str) -> &'a str {
         rows.iter().find(|row| row.contains(text)).unwrap_or_else(|| panic!("no row shows {text:?}"))
+    }
+
+    #[test]
+    fn every_screen_can_be_drawn_on_large_and_tiny_terminals() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let modes = [
+            Mode::Menu, Mode::Create, Mode::CreateCustom, Mode::List, Mode::UpdateAuto, Mode::UpdateCustom,
+            Mode::Delete, Mode::View, Mode::GenerateOTP, Mode::Memorizable, Mode::Export, Mode::Import,
+            Mode::Settings, Mode::AutoLock,
+        ];
+        for editing in [false, true] {
+            for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
+                for mode in modes {
+                    let mut app = app_with_three_entries(2); // a list is loaded
+                    app.mode = mode;
+                    app.is_editing = editing;
+                    app.viewed = Some(Zeroizing::new("viewed-password".to_string()));
+                    app.password_input.set("contraseña 日本 🔒".to_string());
+                    app.status_message = "✓ a status message long enough to need wrapping on a narrow screen".to_string();
+
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|frame| crate::ui::ui_render::render(frame, &app)).unwrap();
+                }
+            }
+        }
     }
 
     #[test]
