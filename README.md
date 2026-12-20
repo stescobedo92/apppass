@@ -160,12 +160,33 @@ Passwords exported to 'passwords.csv'.
 
 ### 📂 **Import Passwords from a CSV File**
 
-Import passwords from an existing file:
+Import passwords from a CSV file with two columns, application and password:
 
 ```bash
 $ ./apppass --import passwords.csv
-Passwords imported from 'passwords.csv'.
+Passwords imported from 'passwords.csv': 12 created, 0 replaced, 0 skipped.
 ```
+
+The whole file is checked before anything is written. If any row is malformed, has an invalid name
+or an empty password, or repeats a name, nothing is imported and every offending line is reported.
+
+An import never replaces a password you already have unless you say so:
+
+```bash
+# See what would happen, without changing anything
+$ ./apppass --import passwords.csv --dry-run
+'passwords.csv' is valid. Nothing was changed.
+  11 new: ...
+  1 already in the vault: gmail
+
+# Keep the passwords already in the vault and import the rest
+$ ./apppass --import passwords.csv --on-conflict skip
+
+# Replace the passwords in the vault with the ones in the file
+$ ./apppass --import passwords.csv --on-conflict overwrite
+```
+
+Only import files you trust: a file is the same as handing over a list of passwords to store.
 
 ---
 

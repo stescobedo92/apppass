@@ -1,8 +1,6 @@
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::Kind;
-use crate::app::keyring::{
-    self, create_password, delete_from_keyring, get_from_keyring, replace_password, save_password,
-};
+use crate::app::keyring::{self, create_password, delete_from_keyring, get_from_keyring, replace_password};
 use crate::app::limits::{check_length, configured_length};
 use crate::app::passphrase::{self, Passphrase};
 use rand::distributions::Alphanumeric;
@@ -84,22 +82,6 @@ pub fn export_passwords(file_path: &str) -> AppResult<()> {
         return Ok(());
     }
     std::fs::write(file_path, content).map_err(|e| AppError::file(file_path, e))
-}
-
-/// Imports passwords from a specified file and saves them to the keyring.
-///
-/// The file should contain lines in the format `app_name,password`.
-pub fn import_passwords(file_path: &str) -> AppResult<()> {
-    let content = std::fs::read_to_string(file_path).map_err(|e| AppError::file(file_path, e))?;
-
-    for line in content.lines() {
-        let key_value: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if key_value.len() == 2 {
-            // Imported passwords were chosen elsewhere: record them as custom
-            save_password(key_value[0], key_value[1], Kind::Custom)?;
-        }
-    }
-    Ok(())
 }
 
 /// Generates a memorizable password (a diceware passphrase) for the specified application,
@@ -381,7 +363,7 @@ mod tests {
         export_passwords(file.as_str()).unwrap();
         delete_password("gmail").unwrap();
         assert!(get_from_keyring("gmail").is_err(), "password should be deleted before import");
-        import_passwords(file.as_str()).unwrap();
+        crate::app::transfer::import_passwords(file.as_str(), crate::app::transfer::OnConflict::Fail).unwrap();
 
         assert_eq!(get_from_keyring("gmail").unwrap(), "export_test_pwd");
     }

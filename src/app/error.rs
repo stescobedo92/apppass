@@ -14,6 +14,8 @@ pub enum AppError {
     AlreadyExists(String),
     /// A password is in the credential store under this name, but the vault does not list it.
     Unlisted(String),
+    /// A file to import names these applications, which already have a password.
+    ImportConflicts(Vec<String>),
     /// A value supplied by the user is not acceptable.
     InvalidInput(String),
     /// The credential store could not complete the operation.
@@ -37,7 +39,7 @@ impl AppError {
         match self {
             AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy => 1,
             AppError::NotFound(_) => 3,
-            AppError::AlreadyExists(_) | AppError::Unlisted(_) => 4,
+            AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
         }
@@ -58,6 +60,14 @@ impl fmt::Display for AppError {
                 f,
                 "a password for '{name}' is in the credential store but is not listed; \
                  run `apppass --adopt {name}` to list it"
+            ),
+            AppError::ImportConflicts(names) => write!(
+                f,
+                "{} of the applications in the file already have a password, so nothing was imported: {}\n\
+                 Use `--on-conflict skip` to keep the passwords in the vault or \
+                 `--on-conflict overwrite` to replace them",
+                names.len(),
+                names.join(", ")
             ),
             AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
             AppError::Busy => write!(f, "another apppass process is using the vault; try again in a moment"),

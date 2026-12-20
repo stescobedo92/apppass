@@ -959,11 +959,17 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
-                    match crate::app::password::import_passwords(&self.app_name_input.value) {
-                        Ok(_) => {
+                    // Existing applications are never overwritten from here: resolving
+                    // conflicts is an explicit choice made on the command line.
+                    let imported = crate::app::transfer::import_passwords(
+                        &self.app_name_input.value,
+                        crate::app::transfer::OnConflict::Fail,
+                    );
+                    match imported {
+                        Ok(summary) => {
                             self.status_message = format!(
-                                "✓ Passwords imported from '{}'",
-                                self.app_name_input.value
+                                "✓ {} passwords imported from '{}'",
+                                summary.created, self.app_name_input.value
                             );
                             self.app_name_input.clear();
                         }

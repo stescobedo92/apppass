@@ -196,6 +196,15 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     }
 }
 
+/// Whether the vault has a password under `name`, listed or not. A temporary password whose
+/// time is up does not count.
+pub fn has_password(name: &str) -> AppResult<bool> {
+    match index::load()?.get(name) {
+        Some(record) => Ok(!record.is_expired(now())),
+        None => Ok(read_secret(name)?.is_some()),
+    }
+}
+
 /// What the vault records about `name`, if it is listed.
 #[cfg(test)]
 pub fn record_of(name: &str) -> AppResult<Option<Record>> {

@@ -24,7 +24,9 @@ use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
 #[cfg(feature = "console")]
 use crate::app::password::{delete_password, export_passwords, generate_memorizable_password,
                            generate_save_safety_password, get_password_for_specify_app,
-                           import_passwords, update_password, update_password_regenerate};
+                           update_password, update_password_regenerate};
+#[cfg(feature = "console")]
+use crate::app::transfer::{import_passwords, plan_import, ImportSummary, OnConflict};
 
 /// Shown at the end of `--help`.
 #[cfg(feature = "console")]
@@ -139,6 +141,21 @@ fn run_cli() -> i32 {
                 .long("import")
                 .action(ArgAction::Set)
                 .help("Import passwords from CSV"),
+        )
+        .arg(
+            Arg::new("on-conflict")
+                .long("on-conflict")
+                .action(ArgAction::Set)
+                .requires("import")
+                .value_name("fail|skip|overwrite")
+                .help("With --import: what to do with applications that already have a password (default: fail, which imports nothing)"),
+        )
+        .arg(
+            Arg::new("dry-run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .requires("import")
+                .help("With --import: check the file and show what would be imported, without changing anything"),
         )
         .arg(
             Arg::new("otp")
@@ -391,8 +408,20 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(path) = apppass.get_one::<String>("import") {
-        import_passwords(path)?;
-        println!("Passwords imported from '{}'.", path);
+        let on_conflict = match apppass.get_one::<String>("on-conflict") {
+            Some(policy) => OnConflict::parse(policy)?,
+            None => OnConflict::Fail,
+        };
+        if *apppass.get_one::<bool>("dry-run").unwrap_or(&false) {
+            let plan = plan_import(path)?;
+            let (new, conflicting) = (plan.new_names(), plan.conflicting_names());
+            println!("'{}' is valid. Nothing was changed.", path);
+            println!("  {} new: {}", new.len(), new.join(", "));
+            println!("  {} already in the vault: {}", conflicting.len(), conflicting.join(", "));
+        } else {
+            let summary = import_passwords(path, on_conflict)?;
+            println!("Passwords imported from '{}': {}.", path, describe_import(&summary));
+        }
     }
 
     if let Some(name) = apppass.get_one::<String>("otp") {
@@ -452,6 +481,12 @@ fn prompt(message: &str) -> String {
     print!("{}", message);
     io::stdout().flush().ok();
     read_line()
+}
+
+/// "2 created, 1 replaced, 0 skipped"
+#[cfg(feature = "console")]
+fn describe_import(summary: &ImportSummary) -> String {
+    format!("{} created, {} replaced, {} skipped", summary.created, summary.replaced, summary.skipped)
 }
 
 /// Parses an answer that may be left empty to accept the default.
@@ -685,8 +720,8 @@ fn run_interactive_console() {
             }
             "11" => {
                 let path = prompt("Import file path: ");
-                match import_passwords(&path) {
-                    Ok(_) => println!("✓ Imported from '{}'", path),
+                match import_passwords(&path, OnConflict::Fail) {
+                    Ok(summary) => println!("✓ Imported from '{}': {}", path, describe_import(&summary)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

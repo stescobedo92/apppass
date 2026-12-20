@@ -739,3 +739,69 @@ fn listing_while_other_processes_write_never_fails_or_reports_damage() {
 
     assert_eq!(sandbox.stdout(&["--list"]).matches("late-").count(), 8);
 }
+
+// --- Importing ----------------------------------------------------------------------------------
+
+#[test]
+fn a_malicious_file_cannot_replace_or_delete_existing_passwords() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    assert!(sandbox.run(&["--app", "github"]).status.success());
+    let gmail = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let github = extract_password(&sandbox.stdout(&["--get", "github"])).unwrap();
+    let evil = sandbox.file("evil.csv");
+    std::fs::write(&evil, "gmail,attacker-chosen-password\ngithub_otp_expiry,1\n").unwrap();
+
+    let output = sandbox.run(&["--import", &evil]);
+
+    assert_eq!(output.status.code(), Some(4), "stderr={}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("gmail"), "the conflict is named: {}", stderr_of(&output));
+    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(gmail));
+    assert_eq!(extract_password(&sandbox.stdout(&["--get", "github"])), Some(github));
+}
+
+#[test]
+fn a_file_with_a_bad_row_imports_nothing_and_names_the_line() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("bad.csv");
+    std::fs::write(&file, "good,value\nbroken,pa,ss\n").unwrap();
+
+    let output = sandbox.run(&["--import", &file]);
+
+    assert_eq!(output.status.code(), Some(5));
+    assert!(stderr_of(&output).contains("line 2"), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.run(&["--get", "good"]).status.code(), Some(3));
+}
+
+#[test]
+fn a_dry_run_reports_the_plan_without_importing() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let file = sandbox.file("plan.csv");
+    std::fs::write(&file, "gmail,x\nnew-site,y\n").unwrap();
+
+    let output = sandbox.run(&["--import", &file, "--dry-run"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("1 new: new-site") && stdout.contains("1 already in the vault: gmail"), "{stdout}");
+    assert_eq!(sandbox.run(&["--get", "new-site"]).status.code(), Some(3));
+}
+
+#[test]
+fn conflicts_are_resolved_only_when_a_policy_is_given() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let original = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let file = sandbox.file("conflict.csv");
+    std::fs::write(&file, "gmail,from-the-file\nnew-site,y\n").unwrap();
+
+    assert!(sandbox.run(&["--import", &file, "--on-conflict", "skip"]).status.success());
+    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(original));
+    assert!(sandbox.run(&["--get", "new-site"]).status.success());
+
+    assert!(sandbox.run(&["--import", &file, "--on-conflict", "overwrite"]).status.success());
+    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])).as_deref(), Some("from-the-file"));
+
+    assert_eq!(sandbox.run(&["--import", &file, "--on-conflict", "whatever"]).status.code(), Some(5));
+}
