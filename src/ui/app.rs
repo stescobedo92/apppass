@@ -880,7 +880,7 @@ impl App {
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
                     match crate::app::password::generate_memorizable_password(&self.app_name_input.value, None) {
-                        Ok(bits) => {
+                        Ok((_, bits)) => {
                             self.status_message = format!(
                                 "✓ Memorizable password generated for '{}' ({} words, about {:.0} bits)",
                                 self.app_name_input.value,

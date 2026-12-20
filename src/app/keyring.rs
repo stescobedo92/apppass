@@ -216,21 +216,16 @@ pub fn records() -> AppResult<Vec<Record>> {
     Ok(index::load()?.records().to_vec())
 }
 
-/// Every listed application with its password, or `None` when the index names an
-/// application whose password is no longer in the credential store.
+/// Every listed application with its record and its password, after removing the temporary
+/// passwords that have expired. The password is `None` when the index names an application
+/// whose password is no longer in the credential store.
 ///
-/// Listing never modifies the index. If a password cannot be read for any reason other than
-/// being absent, the whole listing fails and nothing is changed: an unreadable store must
-/// not be mistaken for an empty one.
-pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
+/// Listing never modifies the index beyond that. If a password cannot be read for any reason
+/// other than being absent, the whole listing fails and nothing is changed: an unreadable
+/// store must not be mistaken for an empty one.
+pub fn list_applications() -> AppResult<Vec<(Record, Option<String>)>> {
     purge_expired();
-
-    let mut listed = Vec::new();
-    for record in records()? {
-        let password = read_secret(&record.name)?;
-        listed.push((record.name, password));
-    }
-    Ok(listed)
+    records_with_passwords()
 }
 
 /// Every listed application with its record and its password, `None` when the password is
@@ -469,6 +464,7 @@ mod tests {
 
         let listed = list_applications().unwrap();
 
+        let listed: Vec<(String, Option<String>)> = listed.into_iter().map(|(record, password)| (record.name, password)).collect();
         assert_eq!(
             listed,
             [("github".to_string(), Some("pw-2".to_string())), ("gmail".to_string(), Some("pw-1".to_string()))]
@@ -743,7 +739,8 @@ mod tests {
 
         let listed = list_applications().unwrap();
 
-        assert_eq!(listed, [("ghost".to_string(), None)]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].0.name.as_str(), &listed[0].1), ("ghost", &None));
         assert_eq!(names(), ["ghost"]);
     }
 

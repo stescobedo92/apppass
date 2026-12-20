@@ -64,6 +64,7 @@ $ cargo install apppass --no-default-features --features tui
 - ⏰ **Temporary Passwords**: Generate random passwords that expire after a time-to-live.
 - 🤓 **Memorable Passwords**: Diceware passphrases of six random words (about 84 bits of entropy).
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
+- 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🕗 **Auto-Lock**: Locks the application after a period of inactivity.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
 
@@ -71,13 +72,34 @@ $ cargo install apppass --no-default-features --features tui
 
 ## 🚀 **Core Commands**
 
+### 🙈 **Where Your Passwords Appear**
+
+`apppass` does not put a password on your screen unless you ask for it, because what a terminal
+shows stays in its scroll-back, in recordings and in shared screens.
+
+| You run it... | A password you ask for (`--get`) | A password just created or regenerated |
+|---|---|---|
+| at a terminal | copied to the clipboard, cleared after 45 seconds | copied to the clipboard as well |
+| at a terminal with `--show` | printed | printed |
+| from a script (output captured) | printed exactly, and nothing else | not printed; add `--show` to get it |
+
+- The clipboard is only cleared if it still holds the password: something you copied afterwards is
+  left alone. On Windows the password is kept out of the clipboard history and the cloud
+  clipboard. Change the delay with `--clipboard-timeout SECONDS` (1 to 600).
+- Clearing is done by a short-lived helper process that `apppass` leaves running for that time.
+- Where there is no clipboard (a remote session without a display, for example), `--get` says so
+  and asks you to use `--show`.
+- A password you choose is never given on the command line, where other programs could see it and
+  the shell history would keep it. It is typed at a hidden prompt, or sent through standard input.
+
 ### 🔒 **Generate a Password**
 
 Create a password for an application:
 
 ```bash
 $ ./apppass --app gmail
-Password generated and saved for the application: gmail
+Password saved securely for 'gmail'.
+It is on the clipboard, which will be cleared in 45 seconds.
 ```
 
 Specify the password length (from 8 to 128 characters; an invalid value is an error, never a
@@ -85,35 +107,40 @@ silent fallback to the default):
 
 ```bash
 $ ./apppass --app github --length 40
-Password generated and saved for the application: github
 ```
 
 ---
 
 ### 🔍 **Retrieve a Password**
 
-Retrieve the password for an application:
-
 ```bash
 $ ./apppass --get gmail
-Application_Name: gmail
+Password for 'gmail' copied to the clipboard. It will be cleared in 45 seconds.
+
+$ ./apppass --get gmail --show
+Application Name: gmail
 Password: aB1nwWQyyu2rts7xc3vh90hGk0amlt
+```
+
+In a script the password is the whole output, so it can be used directly:
+
+```bash
+$ export GMAIL_PASSWORD="$(./apppass --get gmail)"
 ```
 
 ---
 
-### 🔄 **List All Passwords**
-
-Show all registered applications and their passwords:
+### 🔄 **List All Applications**
 
 ```bash
 $ ./apppass --list
-Application_Name: github_credential
-Password: JsHx7YX4jAaH4L54uBKoNbuHd59ABO
-
-Application_Name: gmail
-Password: aB1nwWQyyu2rts7xc3vh90hGk0amlt
+  github  (generated)
+  gmail  (custom)
+  vpn  (temporary, expires in 240 seconds)
 ```
+
+`--list --show` includes the passwords. When the output is captured, `--list` prints just the
+names, one per line.
 
 ---
 
@@ -123,26 +150,34 @@ Delete the password for an application:
 
 ```bash
 $ ./apppass --delete gmail
-Application 'gmail' deleted successfully.
+Password for 'gmail' deleted successfully.
 ```
 
 ---
 
 ### ♻️ **Update a Password**
 
-Update the password for an application (regenerates a new secure password):
+Regenerate the password of an application:
 
 ```bash
 $ ./apppass --update gmail
 Password updated successfully for 'gmail'.
-New Password: xY9zK8mN7pQ6rS5t
+It is on the clipboard, which will be cleared in 45 seconds.
 ```
 
-Update with a custom password:
+Replace it with a password of your choice, typed at a hidden prompt:
 
 ```bash
-$ ./apppass --update-custom gmail --password "MySecurePassword123!"
+$ ./apppass --update-custom gmail
+New password for 'gmail':
+Type it again:
 Password updated successfully for 'gmail'.
+```
+
+or sent through standard input, for scripts:
+
+```bash
+$ printf '%s\n' "$NEW_PASSWORD" | ./apppass --update-custom gmail
 ```
 
 ---

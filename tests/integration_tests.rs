@@ -68,6 +68,40 @@ impl Sandbox {
         String::from_utf8_lossy(&self.run(args).stdout).into_owned()
     }
 
+    /// The password of `name` as a script gets it: `apppass --get name` with its output
+    /// captured prints exactly the password. `None` if the command fails.
+    fn password_of(&self, name: &str) -> Option<String> {
+        let output = self.run(&["--get", name]);
+        output.status.success().then(|| stdout_of(&output).trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    /// Runs `apppass` as if its output were a terminal, with a file standing in for the
+    /// system clipboard (see [`Sandbox::clipboard`]).
+    fn at_a_terminal(&self, args: &[&str]) -> Output {
+        let clipboard = self.file("clipboard");
+        self.run_with_env(&[("APPPASS_TEST_TTY", "1"), ("APPPASS_TEST_CLIPBOARD", &clipboard)], args)
+    }
+
+    /// What is on the stand-in clipboard, `None` when it is empty.
+    fn clipboard(&self) -> Option<String> {
+        std::fs::read_to_string(self.file("clipboard")).ok().filter(|content| !content.is_empty())
+    }
+
+    /// Runs `apppass` feeding `input` to its standard input.
+    fn run_with_input(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_apppass"))
+            .args(args)
+            .env("APPPASS_TEST_STORE", self.dir.join("store"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to start apppass");
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     /// Writes a credential straight into the store, the way another program (or apppass 1.x)
     /// would have left it. The test store keeps one file per credential, named after the
     /// service and the user in hexadecimal.
@@ -93,25 +127,14 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// Extracts the password from output shaped like "Application Name: xxx\nPassword: yyy".
-fn extract_password(output: &str) -> Option<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("Password:"))
-        .map(|line| line.replacen("Password:", "", 1).trim().to_string())
-}
-
 #[test]
 fn test_integration_create_and_get_password() {
     let sandbox = Sandbox::new();
 
     assert!(sandbox.run(&["--app", "gmail"]).status.success(), "failed to create password");
 
-    let output = sandbox.run(&["--get", "gmail"]);
-    assert!(output.status.success(), "failed to get password");
-    let password = extract_password(&String::from_utf8_lossy(&output.stdout));
-    assert!(password.is_some_and(|p| !p.is_empty()), "password should be printed");
+    let password = sandbox.password_of("gmail");
+    assert!(password.is_some_and(|p| p.len() == 30), "a 30 character password is returned");
 }
 
 #[test]
@@ -120,7 +143,7 @@ fn test_integration_create_with_custom_length() {
 
     assert!(sandbox.run(&["--app", "github", "--length", "15"]).status.success());
 
-    let password = extract_password(&sandbox.stdout(&["--get", "github"])).unwrap();
+    let password = sandbox.password_of("github").unwrap();
     assert_eq!(password.len(), 15, "password should be 15 characters");
 }
 
@@ -133,18 +156,18 @@ fn test_integration_delete_password() {
     assert!(output.status.success(), "failed to delete password");
     assert!(String::from_utf8_lossy(&output.stdout).contains("deleted"));
 
-    assert!(extract_password(&sandbox.stdout(&["--get", "gmail"])).is_none());
+    assert!(sandbox.password_of("gmail").is_none());
 }
 
 #[test]
 fn test_integration_update_password_regenerate() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
-    let original = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let original = sandbox.password_of("gmail").unwrap();
 
     assert!(sandbox.run(&["--update", "gmail"]).status.success(), "failed to update password");
 
-    let updated = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let updated = sandbox.password_of("gmail").unwrap();
     assert_ne!(original, updated, "password should have changed after update");
 }
 
@@ -153,10 +176,10 @@ fn test_integration_update_password_custom() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
 
-    let output = sandbox.run(&["--update-custom", "gmail", "--password", "my_custom_password_123"]);
+    let output = sandbox.run_with_input(&["--update-custom", "gmail"], "my_custom_password_123\n");
     assert!(output.status.success(), "failed to update with custom password");
 
-    let retrieved = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let retrieved = sandbox.password_of("gmail").unwrap();
     assert_eq!(retrieved, "my_custom_password_123");
 }
 
@@ -178,7 +201,7 @@ fn test_integration_memorizable_password() {
     assert!(output.status.success(), "stderr={}", stderr_of(&output));
     assert!(stdout_of(&output).contains("bits"), "the strength is shown: {}", stdout_of(&output));
 
-    let password = extract_password(&sandbox.stdout(&["--get", "blog"])).unwrap();
+    let password = sandbox.password_of("blog").unwrap();
     assert!(password.split('-').count() >= 7, "six words and a number: {password}");
 }
 
@@ -187,7 +210,7 @@ fn a_memorizable_password_accepts_a_number_of_words_within_limits() {
     let sandbox = Sandbox::new();
 
     assert!(sandbox.run(&["--memorizable", "long", "--words", "8"]).status.success());
-    assert!(extract_password(&sandbox.stdout(&["--get", "long"])).unwrap().split('-').count() >= 9);
+    assert!(sandbox.password_of("long").unwrap().split('-').count() >= 9);
 
     assert_eq!(sandbox.run(&["--memorizable", "short", "--words", "2"]).status.code(), Some(5));
     assert_eq!(sandbox.run(&["--memorizable", "bad", "--words", "many"]).status.code(), Some(5));
@@ -198,7 +221,7 @@ fn a_memorizable_password_accepts_a_number_of_words_within_limits() {
 fn doctor_reports_passwords_made_by_the_old_memorizable_generator() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "legacy"]).status.success());
-    assert!(sandbox.run(&["--update-custom", "legacy", "--password", "Tiger-85-Cloud"]).status.success());
+    assert!(sandbox.run_with_input(&["--update-custom", "legacy"], "Tiger-85-Cloud\n").status.success());
 
     let output = sandbox.run(&["--doctor"]);
 
@@ -212,7 +235,7 @@ fn test_integration_otp_generation() {
 
     assert!(sandbox.run(&["--otp", "vpn", "--ttl", "60"]).status.success(), "failed to generate OTP");
 
-    let otp = extract_password(&sandbox.stdout(&["--get", "vpn"]));
+    let otp = sandbox.password_of("vpn");
     assert!(otp.is_some_and(|p| !p.is_empty()), "OTP should be retrievable before it expires");
 }
 
@@ -232,13 +255,13 @@ fn test_integration_export_import_workflow() {
     let sandbox = Sandbox::new();
     let export_file = sandbox.file("export.csv");
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
-    let original = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let original = sandbox.password_of("gmail").unwrap();
 
     assert!(sandbox.run(&["--export", &export_file]).status.success(), "failed to export");
     assert!(sandbox.run(&["--delete", "gmail"]).status.success());
     assert!(sandbox.run(&["--import", &export_file]).status.success(), "failed to import");
 
-    let imported = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let imported = sandbox.password_of("gmail").unwrap();
     assert_eq!(imported, original, "imported password should match the exported one");
 }
 
@@ -287,7 +310,7 @@ fn test_integration_password_is_alphanumeric() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail", "--length", "50"]).status.success());
 
-    let password = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let password = sandbox.password_of("gmail").unwrap();
 
     assert!(password.chars().all(|c| c.is_alphanumeric()));
 }
@@ -462,11 +485,11 @@ fn a_password_created_after_deleting_a_temporary_one_is_not_deleted_later() {
     assert!(sandbox.run(&["--otp", "bank", "--ttl", "1"]).status.success());
     sandbox.run(&["--delete", "bank"]);
     assert!(sandbox.run(&["--app", "bank"]).status.success());
-    let permanent = extract_password(&sandbox.stdout(&["--get", "bank"])).unwrap();
+    let permanent = sandbox.password_of("bank").unwrap();
 
     std::thread::sleep(std::time::Duration::from_millis(1200));
 
-    let later = extract_password(&sandbox.stdout(&["--get", "bank"]));
+    let later = sandbox.password_of("bank");
     assert_eq!(later, Some(permanent), "the permanent password outlives the old expiry");
 }
 
@@ -474,13 +497,13 @@ fn a_password_created_after_deleting_a_temporary_one_is_not_deleted_later() {
 fn a_temporary_password_does_not_overwrite_an_existing_password() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
-    let permanent = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let permanent = sandbox.password_of("gmail").unwrap();
 
     let output = sandbox.run(&["--otp", "gmail", "--ttl", "1"]);
 
     assert_eq!(output.status.code(), Some(4), "stderr={}", stderr_of(&output));
     std::thread::sleep(std::time::Duration::from_millis(1200));
-    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(permanent));
+    assert_eq!(sandbox.password_of("gmail"), Some(permanent));
 }
 
 #[test]
@@ -505,6 +528,7 @@ fn creating_a_temporary_password_does_not_promise_deletion_in_the_background() {
         !stdout.contains("automatically deleted"),
         "the process exits at once, so it cannot delete anything later: {stdout}"
     );
+    assert!(!stdout.contains(&sandbox.password_of("vpn").unwrap()), "the secret is not printed unasked");
 }
 
 #[test]
@@ -556,7 +580,7 @@ fn an_empty_custom_password_is_rejected() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
 
-    let output = sandbox.run(&["--update-custom", "gmail", "--password", ""]);
+    let output = sandbox.run_with_input(&["--update-custom", "gmail"], "\n");
 
     assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
 }
@@ -570,7 +594,7 @@ fn the_old_index_name_is_not_a_way_to_read_or_break_the_list() {
     assert!(sandbox.run(&["--app", "beta"]).status.success());
 
     assert_eq!(sandbox.run(&["--get", "apppass_index"]).status.code(), Some(3));
-    assert_eq!(sandbox.run(&["--update-custom", "apppass_index", "--password", "zzz"]).status.code(), Some(3));
+    assert_eq!(sandbox.run_with_input(&["--update-custom", "apppass_index"], "zzz\n").status.code(), Some(3));
     assert_eq!(sandbox.run(&["--delete", "apppass_index"]).status.code(), Some(3));
 
     let listed = sandbox.stdout(&["--list"]);
@@ -598,7 +622,7 @@ fn an_invalid_application_name_is_rejected() {
         let output = sandbox.run(&["--app", name]);
         assert_eq!(output.status.code(), Some(5), "{name:?}: {}", stderr_of(&output));
     }
-    assert!(sandbox.stdout(&["--list"]).contains("No applications stored"));
+    assert_eq!(sandbox.stdout(&["--list"]), "", "an empty vault lists nothing");
 }
 
 // --- Vaults created by apppass 1.x ------------------------------------------------------------
@@ -615,7 +639,9 @@ fn a_vault_created_by_version_1_is_upgraded_on_first_use_and_keeps_every_passwor
     assert!(first.status.success(), "stderr={}", stderr_of(&first));
     assert!(stderr_of(&first).contains("upgraded"), "the upgrade is announced: {}", stderr_of(&first));
     let listed = stdout_of(&first);
-    assert!(listed.contains("gmail-password") && listed.contains("github-password"), "listed={listed}");
+    assert!(listed.contains("gmail") && listed.contains("github"), "listed={listed}");
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some("gmail-password"));
+    assert_eq!(sandbox.password_of("github").as_deref(), Some("github-password"));
 
     let second = sandbox.run(&["--list"]);
     assert_eq!(stderr_of(&second), "", "the upgrade happens once");
@@ -627,14 +653,15 @@ fn a_password_that_version_1_stored_without_listing_can_be_adopted() {
     let sandbox = Sandbox::new();
     sandbox.store_directly("apppass", "aws,prod", "left-behind-by-1.x");
 
-    assert!(sandbox.stdout(&["--list"]).contains("No applications stored"));
+    assert_eq!(sandbox.stdout(&["--list"]), "", "an empty vault lists nothing");
 
     let create = sandbox.run(&["--app", "aws,prod"]);
     assert_eq!(create.status.code(), Some(4), "it must not be overwritten");
     assert!(stderr_of(&create).contains("--adopt"), "stderr={}", stderr_of(&create));
 
     assert!(sandbox.run(&["--adopt", "aws,prod"]).status.success());
-    assert!(sandbox.stdout(&["--list"]).contains("left-behind-by-1.x"));
+    assert!(sandbox.stdout(&["--list"]).contains("aws,prod"));
+    assert_eq!(sandbox.password_of("aws,prod").as_deref(), Some("left-behind-by-1.x"));
 }
 
 // --- Several apppass processes working on the same vault ------------------------------------
@@ -747,8 +774,8 @@ fn a_malicious_file_cannot_replace_or_delete_existing_passwords() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
     assert!(sandbox.run(&["--app", "github"]).status.success());
-    let gmail = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
-    let github = extract_password(&sandbox.stdout(&["--get", "github"])).unwrap();
+    let gmail = sandbox.password_of("gmail").unwrap();
+    let github = sandbox.password_of("github").unwrap();
     let evil = sandbox.file("evil.csv");
     std::fs::write(&evil, "gmail,attacker-chosen-password\ngithub_otp_expiry,1\n").unwrap();
 
@@ -756,8 +783,8 @@ fn a_malicious_file_cannot_replace_or_delete_existing_passwords() {
 
     assert_eq!(output.status.code(), Some(4), "stderr={}", stderr_of(&output));
     assert!(stderr_of(&output).contains("gmail"), "the conflict is named: {}", stderr_of(&output));
-    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(gmail));
-    assert_eq!(extract_password(&sandbox.stdout(&["--get", "github"])), Some(github));
+    assert_eq!(sandbox.password_of("gmail"), Some(gmail));
+    assert_eq!(sandbox.password_of("github"), Some(github));
 }
 
 #[test]
@@ -792,16 +819,16 @@ fn a_dry_run_reports_the_plan_without_importing() {
 fn conflicts_are_resolved_only_when_a_policy_is_given() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
-    let original = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+    let original = sandbox.password_of("gmail").unwrap();
     let file = sandbox.file("conflict.csv");
     std::fs::write(&file, "gmail,from-the-file\nnew-site,y\n").unwrap();
 
     assert!(sandbox.run(&["--import", &file, "--on-conflict", "skip"]).status.success());
-    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(original));
+    assert_eq!(sandbox.password_of("gmail"), Some(original));
     assert!(sandbox.run(&["--get", "new-site"]).status.success());
 
     assert!(sandbox.run(&["--import", &file, "--on-conflict", "overwrite"]).status.success());
-    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])).as_deref(), Some("from-the-file"));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some("from-the-file"));
 
     assert_eq!(sandbox.run(&["--import", &file, "--on-conflict", "whatever"]).status.code(), Some(5));
 }
@@ -859,7 +886,7 @@ fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
     let file = sandbox.file("awkward.csv");
     for (name, password) in [("site1", "pa,ss\"word"), ("site2", "  spaced pass  "), ("site3", "=cmd|calc")] {
         assert!(sandbox.run(&["--app", name]).status.success());
-        assert!(sandbox.run(&["--update-custom", name, "--password", password]).status.success());
+        assert!(sandbox.run_with_input(&["--update-custom", name], &format!("{password}\n")).status.success());
     }
 
     assert!(sandbox.run(&["--export", &file]).status.success());
@@ -868,11 +895,9 @@ fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
     }
     assert!(sandbox.run(&["--import", &file]).status.success());
 
-    // `--get` prints "Password: <value>"; compare the raw line to keep the surrounding spaces.
-    let get = |name: &str| sandbox.stdout(&["--get", name]);
-    assert!(get("site1").contains("Password: pa,ss\"word"));
-    assert!(get("site2").contains("Password:   spaced pass  "));
-    assert!(get("site3").contains("Password: =cmd|calc"));
+    assert_eq!(sandbox.password_of("site1").as_deref(), Some("pa,ss\"word"));
+    assert_eq!(sandbox.password_of("site2").as_deref(), Some("  spaced pass  "));
+    assert_eq!(sandbox.password_of("site3").as_deref(), Some("=cmd|calc"));
 }
 
 // --- Nothing printed can drive the terminal -----------------------------------------------------
@@ -910,4 +935,159 @@ fn hostile_text_in_an_error_message_is_printed_harmlessly() {
         let stderr = stderr_of(&output);
         assert!(!has_control_characters(&stderr), "{args:?} printed control characters: {stderr:?}");
     }
+}
+
+// --- Secrets are not shown unless asked for ---------------------------------------------------
+
+#[test]
+fn listing_shows_the_applications_but_not_their_passwords() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    let plain = sandbox.stdout(&["--list"]);
+    let at_terminal = stdout_of(&sandbox.at_a_terminal(&["--list"]));
+    let shown = sandbox.stdout(&["--list", "--show"]);
+
+    assert!(plain.contains("gmail") && !plain.contains(&password), "plain={plain}");
+    assert!(at_terminal.contains("gmail") && !at_terminal.contains(&password), "at_terminal={at_terminal}");
+    assert!(shown.contains("gmail") && shown.contains(&password), "shown={shown}");
+}
+
+#[test]
+fn a_script_gets_exactly_the_password_and_nothing_else() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run_with_input(&["--app", "gmail"], "").status.success());
+    assert!(sandbox.run_with_input(&["--update-custom", "gmail"], "exact value \n").status.success());
+
+    let output = sandbox.run(&["--get", "gmail"]);
+
+    assert_eq!(stdout_of(&output), "exact value \n", "the password, a line break, and nothing more");
+}
+
+#[test]
+fn at_a_terminal_a_password_is_copied_instead_of_printed() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    let output = sandbox.at_a_terminal(&["--get", "gmail"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    assert!(!stdout.contains(&password), "the password must not reach the screen: {stdout}");
+    assert!(stdout.contains("copied to the clipboard"), "{stdout}");
+    assert_eq!(sandbox.clipboard(), Some(password));
+}
+
+#[test]
+fn at_a_terminal_show_prints_the_password_and_leaves_the_clipboard_alone() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    let output = sandbox.at_a_terminal(&["--get", "gmail", "--show"]);
+
+    assert!(stdout_of(&output).contains(&format!("Password: {password}")), "{}", stdout_of(&output));
+    assert_eq!(sandbox.clipboard(), None);
+}
+
+#[test]
+fn the_clipboard_is_cleared_after_the_timeout() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    assert!(sandbox.at_a_terminal(&["--get", "gmail", "--clipboard-timeout", "1"]).status.success());
+    assert!(sandbox.clipboard().is_some(), "the password is on the clipboard at first");
+
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(sandbox.clipboard(), None, "and gone once the timeout has passed");
+}
+
+#[test]
+fn the_clipboard_is_left_alone_if_something_else_was_copied_meanwhile() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    assert!(sandbox.at_a_terminal(&["--get", "gmail", "--clipboard-timeout", "1"]).status.success());
+
+    std::fs::write(sandbox.file("clipboard"), "something the user copied afterwards").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+
+    assert_eq!(sandbox.clipboard().as_deref(), Some("something the user copied afterwards"));
+}
+
+#[test]
+fn without_a_clipboard_getting_at_a_terminal_fails_and_points_to_show() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    // A terminal, but no stand-in clipboard: the test build has none to offer.
+    let output = sandbox.run_with_env(&[("APPPASS_TEST_TTY", "1")], &["--get", "gmail"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr_of(&output).contains("--show"), "stderr={}", stderr_of(&output));
+    assert!(!stdout_of(&output).contains(&password));
+}
+
+#[test]
+fn creating_and_regenerating_do_not_print_the_password_unless_asked() {
+    let sandbox = Sandbox::new();
+
+    for args in [vec!["--app", "one"], vec!["--memorizable", "two"], vec!["--temporary", "three"], vec!["--update", "one"]] {
+        let name = args[1];
+        let output = sandbox.run(&args);
+        assert!(output.status.success(), "{args:?}: {}", stderr_of(&output));
+        let password = sandbox.password_of(name).unwrap();
+        assert!(!stdout_of(&output).contains(&password), "{args:?} printed the password: {}", stdout_of(&output));
+        assert!(!stderr_of(&output).contains(&password), "{args:?} printed the password on stderr");
+    }
+}
+
+#[test]
+fn creating_with_show_hands_the_new_password_to_a_script() {
+    let sandbox = Sandbox::new();
+
+    let created = sandbox.run(&["--app", "gmail", "--show"]);
+    assert_eq!(stdout_of(&created).trim_end(), sandbox.password_of("gmail").unwrap());
+
+    let regenerated = sandbox.run(&["--update", "gmail", "--show"]);
+    assert_eq!(stdout_of(&regenerated).trim_end(), sandbox.password_of("gmail").unwrap());
+}
+
+#[test]
+fn at_a_terminal_a_new_password_is_copied_so_it_can_be_pasted() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.at_a_terminal(&["--app", "gmail"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let password = sandbox.password_of("gmail").unwrap();
+    assert!(!stdout_of(&output).contains(&password));
+    assert_eq!(sandbox.clipboard(), Some(password));
+}
+
+#[test]
+fn a_custom_password_is_read_from_standard_input_not_from_the_command_line() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run_with_input(&["--update-custom", "gmail"], "typed-or-piped-secret\n");
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some("typed-or-piped-secret"));
+}
+
+#[test]
+fn a_password_on_the_command_line_is_refused_with_an_explanation() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let original = sandbox.password_of("gmail");
+
+    for flag in ["--password", "-p"] {
+        let output = sandbox.run(&["--update-custom", "gmail", flag, "on-the-command-line"]);
+        assert_eq!(output.status.code(), Some(5), "{flag}: {}", stderr_of(&output));
+        assert!(stderr_of(&output).contains("standard input"), "{flag}: {}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.password_of("gmail"), original);
 }

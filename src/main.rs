@@ -14,6 +14,10 @@ use crate::app::display::{printable, secret_for_output};
 #[cfg(feature = "console")]
 use crate::app::error::{AppError, AppResult};
 #[cfg(feature = "console")]
+use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
+#[cfg(feature = "console")]
+use crate::app::index::{Kind, Record};
+#[cfg(feature = "console")]
 use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
 #[cfg(feature = "console")]
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
@@ -47,6 +51,17 @@ fn main() {
 
 /// Runs the application and returns the process exit code.
 fn run() -> i32 {
+    // The clipboard helper is this same program started with an internal flag. It is
+    // recognised before anything else and never touches the vault.
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(app::clipboard::HELPER_FLAG) {
+        let clear_after = arguments
+            .next()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(app::clipboard::DEFAULT_CLEAR_AFTER);
+        return app::clipboard::run_helper(clear_after);
+    }
+
     #[cfg(feature = "console")]
     {
         run_cli()
@@ -96,14 +111,14 @@ fn run_cli() -> i32 {
                 .short('l')
                 .long("list")
                 .action(ArgAction::SetTrue)
-                .help("List all applications"),
+                .help("List all applications (names only; add --show to include the passwords)"),
         )
         .arg(
             Arg::new("get")
                 .short('g')
                 .long("get")
                 .action(ArgAction::Set)
-                .help("Get password for an application"),
+                .help("Get the password of an application: copied to the clipboard at a terminal, printed when the output is captured"),
         )
         .arg(
             Arg::new("delete")
@@ -123,14 +138,29 @@ fn run_cli() -> i32 {
             Arg::new("update-custom")
                 .long("update-custom")
                 .action(ArgAction::Set)
-                .help("Update password for an application with a custom password (requires --password)"),
+                .help("Replace the password of an application with one you choose, typed at a hidden prompt or read from standard input"),
         )
         .arg(
+            // No longer accepted: see `refuse_password_argument`. It is still parsed so that
+            // the refusal can explain why, instead of clap reporting an unknown argument.
             Arg::new("password")
                 .short('p')
                 .long("password")
                 .action(ArgAction::Set)
-                .help("Custom password to use with --update-custom"),
+                .hide(true),
+        )
+        .arg(
+            Arg::new("show")
+                .long("show")
+                .action(ArgAction::SetTrue)
+                .help("Print passwords instead of copying them to the clipboard; with --list, include the passwords"),
+        )
+        .arg(
+            Arg::new("clipboard-timeout")
+                .long("clipboard-timeout")
+                .action(ArgAction::Set)
+                .value_name("SECONDS")
+                .help("Seconds a copied password stays on the clipboard, from 1 to 600 (default: 45)"),
         )
         .arg(
             Arg::new("export")
@@ -278,28 +308,171 @@ fn prepare_vault() {
     crate::app::keyring::purge_expired();
 }
 
-/// A secret as it goes to standard output: exact for a program reading it, and with anything
-/// that could drive a terminal made visible when a terminal is showing it.
+/// Whether standard output is a terminal, where someone can read it and where it stays in the
+/// scroll-back.
 #[cfg(feature = "console")]
-fn shown(secret: &str) -> std::borrow::Cow<'_, str> {
+fn at_a_terminal() -> bool {
     use std::io::IsTerminal;
-    secret_for_output(secret, std::io::stdout().is_terminal())
+    // The test-suite captures the output of the binary, so it says when to behave as if it
+    // were not captured.
+    #[cfg(feature = "test-store")]
+    if std::env::var_os("APPPASS_TEST_TTY").is_some() {
+        return true;
+    }
+    std::io::stdout().is_terminal()
 }
 
-/// Prints every stored application with its password.
+/// How a command hands over a secret.
+///
+/// A secret is never put on a terminal unless `--show` asks for it: it is copied to the
+/// clipboard, which is cleared afterwards. When the output is captured by a program, a
+/// requested secret is written to it exactly, and nothing else is.
 #[cfg(feature = "console")]
-fn print_applications() -> AppResult<()> {
+struct Delivery {
+    show: bool,
+    clear_after: u64,
+}
+
+#[cfg(feature = "console")]
+impl Delivery {
+    fn from(arguments: &clap::ArgMatches) -> AppResult<Self> {
+        Ok(Self {
+            show: *arguments.get_one::<bool>("show").unwrap_or(&false),
+            clear_after: match arguments.get_one::<String>("clipboard-timeout") {
+                Some(seconds) => parse_clear_after(seconds)?,
+                None => DEFAULT_CLEAR_AFTER,
+            },
+        })
+    }
+
+    /// Hands over the password the user asked for with `--get`.
+    fn requested(&self, name: &str, secret: &str) -> AppResult<()> {
+        if !at_a_terminal() {
+            println!("{secret}");
+        } else if self.show {
+            println!("Application Name: {}", printable(name));
+            println!("Password: {}", printable(secret));
+        } else {
+            copy_secret(secret, self.clear_after)?;
+            println!(
+                "Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
+                printable(name),
+                self.clear_after
+            );
+        }
+        Ok(())
+    }
+
+    /// Reports that a password was created or replaced (`done` says which) and hands it over.
+    /// The password is already saved, so a missing clipboard is a note, not a failure.
+    fn produced(&self, secret: &str, done: &str) {
+        if !at_a_terminal() {
+            if self.show {
+                // The program reading the output asked for the password: it gets only that.
+                eprintln!("{done}");
+                println!("{secret}");
+            } else {
+                println!("{done}");
+            }
+        } else if self.show {
+            println!("{done}");
+            println!("Password: {}", printable(secret));
+        } else {
+            println!("{done}");
+            copy_and_report(secret, self.clear_after);
+        }
+    }
+}
+
+/// Copies `secret` and says so. Without a clipboard it says how to see the password instead.
+#[cfg(feature = "console")]
+fn copy_and_report(secret: &str, clear_after: u64) {
+    match copy_secret(secret, clear_after) {
+        Ok(()) => println!("It is on the clipboard, which will be cleared in {clear_after} seconds."),
+        Err(error) => eprintln!("Note: {error}"),
+    }
+}
+
+/// Reads a password chosen by the user without it ever being visible: at a hidden prompt
+/// (asked twice, because a typing mistake cannot be seen), or from standard input when that
+/// is not a terminal.
+#[cfg(feature = "console")]
+fn read_new_password(prompt: &str) -> AppResult<String> {
+    use std::io::{BufRead, IsTerminal};
+    let terminal_error = |error: std::io::Error| AppError::file("the terminal", error);
+
+    if std::io::stdin().is_terminal() {
+        let first = rpassword::prompt_password(format!("{prompt}: ")).map_err(terminal_error)?;
+        let second = rpassword::prompt_password("Type it again: ").map_err(terminal_error)?;
+        if first != second {
+            return Err(AppError::InvalidInput("the two passwords are different; nothing was changed".to_string()));
+        }
+        Ok(first)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).map_err(|error| AppError::file("standard input", error))?;
+        // Only the line break is removed: spaces are part of the password.
+        let password = line.strip_suffix('\n').unwrap_or(&line);
+        Ok(password.strip_suffix('\r').unwrap_or(password).to_string())
+    }
+}
+
+/// `--password VALUE` used to carry the new password. It is refused: by the time apppass
+/// sees it, the value is already in the shell history and was visible in the process list.
+#[cfg(feature = "console")]
+fn refuse_password_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if arguments.get_one::<String>("password").is_none() {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "a password is no longer accepted on the command line, where other programs can see it and \
+         the shell history keeps it. Run `apppass --update-custom NAME` and type it at the prompt, \
+         or send it through standard input"
+            .to_string(),
+    ))
+}
+
+/// The words used for each kind of password when listing.
+#[cfg(feature = "console")]
+fn describe_kind(record: &Record) -> String {
+    match (record.kind, record.expires_at) {
+        (Kind::Auto, _) => "generated".to_string(),
+        (Kind::Custom, _) => "custom".to_string(),
+        (Kind::Temporary, Some(expires_at)) => {
+            format!("temporary, expires in {} seconds", expires_at.saturating_sub(crate::app::keyring::now()))
+        }
+        (Kind::Temporary, None) => "temporary".to_string(),
+    }
+}
+
+/// Prints the applications in the vault. Their passwords are included only when asked for.
+#[cfg(feature = "console")]
+fn print_applications(show: bool) -> AppResult<()> {
     let applications = list_applications()?;
     if applications.is_empty() {
-        println!("No applications stored.");
-    }
-    for (name, password) in applications {
-        println!("Application Name: {}", printable(&name));
-        match password {
-            Some(password) => println!("Password: {}", shown(&password)),
-            None => println!("Password: (missing from the credential store; run `apppass --doctor`)"),
+        // A program reading the list must get an empty list, not a sentence.
+        if at_a_terminal() {
+            println!("No applications stored.");
+        } else {
+            eprintln!("No applications stored.");
         }
-        println!();
+        return Ok(());
+    }
+
+    for (record, password) in applications {
+        if show {
+            println!("Application Name: {}", printable(&record.name));
+            match password {
+                Some(password) => println!("Password: {}", secret_for_output(&password, at_a_terminal())),
+                None => println!("Password: (missing from the credential store; run `apppass --doctor`)"),
+            }
+            println!();
+        } else if at_a_terminal() {
+            let missing = if password.is_none() { ", MISSING: run `apppass --doctor`" } else { "" };
+            println!("  {}  ({}{})", printable(&record.name), describe_kind(&record), missing);
+        } else {
+            println!("{}", printable(&record.name));
+        }
     }
     Ok(())
 }
@@ -370,15 +543,17 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         prepare_vault();
     }
 
+    refuse_password_argument(apppass)?;
     let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
+    let delivery = Delivery::from(apppass)?;
 
     if let Some(name) = apppass.get_one::<String>("app") {
-        generate_save_safety_password(name, length)?;
-        println!("Password saved securely for '{}'.", printable(name));
+        let password = generate_save_safety_password(name, length)?;
+        delivery.produced(&password, &format!("Password saved securely for '{}'.", printable(name)));
     }
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
-        print_applications()?;
+        print_applications(delivery.show)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("adopt") {
@@ -392,8 +567,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     if let Some(name) = apppass.get_one::<String>("get") {
         let password = get_password_for_specify_app(name)?;
-        println!("Application Name: {}", printable(name));
-        println!("Password: {}", shown(&password));
+        delivery.requested(name, &password)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("delete") {
@@ -404,18 +578,13 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     // Update command - regenerates a new secure password
     if let Some(name) = apppass.get_one::<String>("update") {
         let new_password = update_password_regenerate(name, length)?;
-        println!("Password updated successfully for '{}'.", printable(name));
-        println!("New Password: {}", shown(&new_password));
+        delivery.produced(&new_password, &format!("Password updated successfully for '{}'.", printable(name)));
     }
 
-    // Update custom command - uses user-provided password
+    // Update custom command - the new password is typed at a hidden prompt or piped in
     if let Some(name) = apppass.get_one::<String>("update-custom") {
-        let new_pass = apppass.get_one::<String>("password").ok_or_else(|| {
-            AppError::InvalidInput(
-                "--update-custom requires --password/-p to specify the new password".to_string(),
-            )
-        })?;
-        update_password(name, new_pass)?;
+        let new_password = read_new_password(&format!("New password for '{}'", printable(name)))?;
+        update_password(name, &new_password)?;
         println!("Password updated successfully for '{}'.", printable(name));
     }
 
@@ -451,23 +620,28 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         };
 
         let otp = generate_otp(name, ttl, length.unwrap_or_else(configured_length))?;
-        println!("Temporary password saved for '{}'", printable(name));
-        println!("Temporary Password: {}", shown(&otp));
-        println!("It expires in {} seconds.", ttl);
-        println!(
-            "\nAfter that apppass no longer returns it, and removes it from the credential store the \
-             next time it runs."
+        delivery.produced(
+            &otp,
+            &format!(
+                "Temporary password saved for '{}'. It expires in {} seconds; after that apppass no longer \
+                 returns it, and removes it from the credential store the next time it runs.",
+                printable(name),
+                ttl
+            ),
         );
     }
 
     if let Some(name) = apppass.get_one::<String>("memorizable") {
         let words = apppass.get_one::<String>("words").map(|w| parse_words(w)).transpose()?;
-        let bits = generate_memorizable_password(name, words)?;
-        println!(
-            "Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy).",
-            printable(name),
-            words.unwrap_or(DEFAULT_WORDS),
-            bits
+        let (password, bits) = generate_memorizable_password(name, words)?;
+        delivery.produced(
+            &password,
+            &format!(
+                "Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy).",
+                printable(name),
+                words.unwrap_or(DEFAULT_WORDS),
+                bits
+            ),
         );
     }
 
@@ -619,7 +793,10 @@ fn run_interactive_console() {
                 };
 
                 match generate_save_safety_password(&app_name, length) {
-                    Ok(_) => println!("✓ Password saved for '{}'", printable(&app_name)),
+                    Ok(password) => {
+                        println!("✓ Password saved for '{}'", printable(&app_name));
+                        copy_and_report(&password, DEFAULT_CLEAR_AFTER);
+                    }
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }
@@ -630,13 +807,10 @@ fn run_interactive_console() {
                     continue;
                 }
                 
-                let password = prompt("Custom password: ");
-                if password.is_empty() {
-                    println!("✗ Password cannot be empty");
-                    continue;
-                }
-                
-                match crate::app::keyring::save_password(&app_name, &password, crate::app::index::Kind::Custom) {
+                // Typed without echo, and never over an existing application.
+                let saved = read_new_password("Custom password")
+                    .and_then(|password| crate::app::keyring::create_password(&app_name, &password, Kind::Custom));
+                match saved {
                     Ok(_) => println!("✓ Custom password saved for '{}'", printable(&app_name)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -646,8 +820,8 @@ fn run_interactive_console() {
                     println!("✗ No passwords to list");
                     continue;
                 }
-                println!("\n--- Stored Passwords ---");
-                if let Err(e) = print_applications() {
+                println!("\n--- Stored Applications ---");
+                if let Err(e) = print_applications(false) {
                     println!("✗ Error: {}", e);
                 }
             }
@@ -658,10 +832,14 @@ fn run_interactive_console() {
                 }
                 let app_name = prompt("Application name: ");
                 match get_password_for_specify_app(&app_name) {
-                    Ok(password) => {
-                        println!("Application: {}", printable(&app_name));
-                        println!("Password: {}", shown(&password));
-                    }
+                    Ok(password) => match copy_secret(&password, DEFAULT_CLEAR_AFTER) {
+                        Ok(()) => println!(
+                            "✓ Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
+                            printable(&app_name),
+                            DEFAULT_CLEAR_AFTER
+                        ),
+                        Err(e) => println!("✗ Error: {}", e),
+                    },
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }
@@ -683,7 +861,7 @@ fn run_interactive_console() {
                 match update_password_regenerate(&app_name, length) {
                     Ok(new_password) => {
                         println!("✓ Password updated for '{}'", printable(&app_name));
-                        println!("New Password: {}", shown(&new_password));
+                        copy_and_report(&new_password, DEFAULT_CLEAR_AFTER);
                     }
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -694,13 +872,9 @@ fn run_interactive_console() {
                     continue;
                 }
                 let app_name = prompt("Application name: ");
-                let password = prompt("New password: ");
-                if password.is_empty() {
-                    println!("✗ Password cannot be empty");
-                    continue;
-                }
-                
-                match update_password(&app_name, &password) {
+                let updated =
+                    read_new_password("New password").and_then(|password| update_password(&app_name, &password));
+                match updated {
                     Ok(_) => println!("✓ Password updated for '{}'", printable(&app_name)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -735,9 +909,8 @@ fn run_interactive_console() {
 
                 match generate_otp(&app_name, ttl, configured_length()) {
                     Ok(otp) => {
-                        println!("✓ Temporary password saved for '{}'", printable(&app_name));
-                        println!("Password: {}", shown(&otp));
-                        println!("It expires in {} seconds.", ttl);
+                        println!("✓ Temporary password saved for '{}'. It expires in {} seconds.", printable(&app_name), ttl);
+                        copy_and_report(&otp, DEFAULT_CLEAR_AFTER);
                     }
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -745,10 +918,13 @@ fn run_interactive_console() {
             "9" => {
                 let app_name = prompt("Application name: ");
                 match generate_memorizable_password(&app_name, None) {
-                    Ok(bits) => println!(
-                        "✓ Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy)",
-                        printable(&app_name), DEFAULT_WORDS, bits
-                    ),
+                    Ok((password, bits)) => {
+                        println!(
+                            "✓ Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy)",
+                            printable(&app_name), DEFAULT_WORDS, bits
+                        );
+                        copy_and_report(&password, DEFAULT_CLEAR_AFTER);
+                    }
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

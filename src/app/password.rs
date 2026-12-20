@@ -53,11 +53,15 @@ pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppR
 /// The password is alphanumeric. Without an explicit `length` it uses the length configured in
 /// the settings (30 characters unless changed).
 ///
+/// Returns the generated password, so that the caller can hand it to the user.
+///
 /// # Errors
 ///
 /// [`AppError::AlreadyExists`] if the application already has a password.
-pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<()> {
-    create_password(app_name, &random_alphanumeric(resolve_length(length)?), Kind::Auto)
+pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<String> {
+    let password = random_alphanumeric(resolve_length(length)?);
+    create_password(app_name, &password, Kind::Auto)?;
+    Ok(password)
 }
 
 /// Deletes the password for the specified application from the keyring.
@@ -67,7 +71,7 @@ pub fn delete_password(app_name: &str) -> AppResult<()> {
 }
 
 /// Generates a memorizable password (a diceware passphrase) for the specified application,
-/// saves it and returns its entropy in bits.
+/// saves it and returns it together with its entropy in bits.
 ///
 /// `words` is the number of words; `None` uses [`passphrase::DEFAULT_WORDS`].
 ///
@@ -75,11 +79,11 @@ pub fn delete_password(app_name: &str) -> AppResult<()> {
 ///
 /// [`AppError::AlreadyExists`] if the application already has a password;
 /// [`AppError::InvalidInput`] if `words` is outside the limits.
-pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> AppResult<f64> {
+pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> AppResult<(String, f64)> {
     let words = words.unwrap_or(passphrase::DEFAULT_WORDS);
     let password = Passphrase::generate(words)?.to_string();
     create_password(app_name, &password, Kind::Auto)?;
-    Ok(passphrase::entropy_bits(words))
+    Ok((password, passphrase::entropy_bits(words)))
 }
 
 #[cfg(test)]
@@ -236,9 +240,10 @@ mod tests {
     fn a_memorizable_password_is_a_six_word_passphrase_by_default() {
         fresh_store();
 
-        let bits = generate_memorizable_password("blog", None).unwrap();
+        let (returned, bits) = generate_memorizable_password("blog", None).unwrap();
 
         let password = get_from_keyring("blog").unwrap();
+        assert_eq!(returned, password);
         assert!(password.split('-').count() >= 7, "six words and a number: {password}");
         assert!(bits >= 77.0, "{bits} bits");
         assert!(!crate::app::passphrase::is_from_the_old_generator(&password));
@@ -248,7 +253,7 @@ mod tests {
     fn a_memorizable_password_can_have_more_words() {
         fresh_store();
 
-        let bits = generate_memorizable_password("blog", Some(8)).unwrap();
+        let (_, bits) = generate_memorizable_password("blog", Some(8)).unwrap();
 
         assert!(bits > 100.0, "{bits} bits");
         assert!(get_from_keyring("blog").unwrap().split('-').count() >= 9);

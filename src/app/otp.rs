@@ -151,7 +151,8 @@ mod tests {
 
         let listed = crate::app::keyring::list_applications().unwrap();
 
-        assert_eq!(listed, [("gmail".to_string(), Some("permanent".to_string()))]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0.name, "gmail");
     }
 
     #[test]

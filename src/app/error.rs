@@ -25,6 +25,8 @@ pub enum AppError {
     File { path: String, source: std::io::Error },
     /// The index and the credential store disagree; `apppass --doctor` gives the details.
     Inconsistent(String),
+    /// The secret could not be copied because there is no usable clipboard.
+    Clipboard(String),
     /// Another apppass process kept the vault locked for too long.
     #[cfg_attr(test, allow(dead_code))] // unit tests never wait for the lock
     Busy,
@@ -38,7 +40,7 @@ impl AppError {
     /// the argument parser.
     pub fn exit_code(&self) -> i32 {
         match self {
-            AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy => 1,
+            AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy | AppError::Clipboard(_) => 1,
             AppError::NotFound(_) => 3,
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
@@ -72,6 +74,11 @@ impl fmt::Display for AppError {
                 names.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ")
             ),
             AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
+            AppError::Clipboard(reason) => write!(
+                f,
+                "the password could not be copied to the clipboard ({}); use --show to print it instead",
+                printable(reason)
+            ),
             AppError::Busy => write!(f, "another apppass process is using the vault; try again in a moment"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{}': {source}", printable(path)),

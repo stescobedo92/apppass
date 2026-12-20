@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod display;
 pub mod error;
 pub mod guard;
