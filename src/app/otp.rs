@@ -5,7 +5,7 @@ use std::thread;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{save_to_keyring, delete_from_keyring, set_password_type};
+use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type};
 use crate::app::{APP_SERVICE, APP_INDEX, OTP_EXPIRY_SUFFIX, PASSWORD_TYPE_SUFFIX, PASSWORD_LENGTH_KEY};
 
 /// Saves the expiry timestamp for an OTP.
@@ -125,6 +125,16 @@ pub fn cleanup_expired_otps() {
 /// is spawned to delete it after the TTL expires. If the program exits before the TTL expires,
 /// the OTP will be cleaned up on next startup via `cleanup_expired_otps()`.
 pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
+    // A temporary password is deleted when it expires, so it must never take the place of a
+    // permanent one. Replacing another temporary password is fine.
+    match get_from_keyring(app_name) {
+        Ok(_) if get_otp_expiry(app_name).is_none() => {
+            return Err(AppError::AlreadyExists(app_name.to_string()));
+        }
+        Ok(_) | Err(AppError::NotFound(_)) => {}
+        Err(other) => return Err(other),
+    }
+
     let otp: String = thread_rng()
         .sample_iter(&Alphanumeric)
         .take(length)
@@ -167,7 +177,6 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::keyring::get_from_keyring;
 
     /// Every test starts from an empty in-memory store; the real keyring is never involved.
     fn fresh_store() {
@@ -289,6 +298,29 @@ mod tests {
         // Expiry should be gone
         let expiry = get_otp_expiry(app_name);
         assert!(expiry.is_none(), "Expiry should be deleted");
+    }
+
+    #[test]
+    fn a_temporary_password_cannot_replace_a_permanent_one() {
+        fresh_store();
+        save_to_keyring("gmail", "permanent-in-use").unwrap();
+
+        let result = generate_otp("gmail", 300, 10);
+
+        assert!(matches!(result, Err(AppError::AlreadyExists(ref name)) if name == "gmail"), "got {result:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "permanent-in-use");
+        assert_eq!(get_otp_expiry("gmail"), None, "the permanent password must not get an expiry");
+    }
+
+    #[test]
+    fn a_temporary_password_can_be_generated_again_for_the_same_name() {
+        fresh_store();
+        let first = generate_otp("vpn", 300, 20).unwrap();
+
+        let second = generate_otp("vpn", 300, 20).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(get_from_keyring("vpn").unwrap(), second);
     }
 
     // An OTP created with a TTL of zero is expired from the first moment, which lets these

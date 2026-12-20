@@ -269,22 +269,14 @@ impl App {
                         self.selected_list_item = 0;
                     }
                     6 => {
-                        // Generate OTP
-                        if !has_passwords {
-                            self.status_message = "✗ No passwords to generate OTP for".to_string();
-                            return Ok(());
-                        }
+                        // Generate OTP: creates a new entry, so it never needs existing ones
                         self.mode = Mode::GenerateOTP;
                         self.app_name_input.clear();
                         self.length_input.clear();  // Use for TTL
                         self.active_input = 0;
                     }
                     7 => {
-                        // Generate Memorizable Password
-                        if !has_passwords {
-                            self.status_message = "✗ No passwords to generate memorizable for".to_string();
-                            return Ok(());
-                        }
+                        // Generate Memorizable Password: creates a new entry too
                         self.mode = Mode::Memorizable;
                         self.app_name_input.clear();
                     }
@@ -1101,6 +1093,40 @@ mod tests {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }
+    }
+
+    #[test]
+    fn a_temporary_password_can_be_generated_in_an_empty_vault() {
+        let mut app = fresh_app();
+        app.selected_menu = 6; // Generate OTP
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::GenerateOTP, "status: {}", app.status_message);
+    }
+
+    #[test]
+    fn a_memorizable_password_can_be_generated_in_an_empty_vault() {
+        let mut app = fresh_app();
+        app.selected_menu = 7; // Generate Memorizable Password
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::Memorizable, "status: {}", app.status_message);
+    }
+
+    #[test]
+    fn generating_a_temporary_password_for_an_existing_application_is_refused() {
+        let mut app = fresh_app();
+        save_to_keyring("gmail", "permanent-in-use").unwrap();
+        app.selected_menu = 6; // Generate OTP
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "gmail");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
+        assert_eq!(get_from_keyring("gmail").unwrap(), "permanent-in-use");
     }
 
     #[test]

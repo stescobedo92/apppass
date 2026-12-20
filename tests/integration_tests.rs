@@ -424,3 +424,25 @@ fn a_password_created_after_deleting_a_temporary_one_is_not_deleted_later() {
     let later = extract_password(&sandbox.stdout(&["--get", "bank"]));
     assert_eq!(later, Some(permanent), "the permanent password outlives the old expiry");
 }
+
+#[test]
+fn a_temporary_password_does_not_overwrite_an_existing_password() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let permanent = extract_password(&sandbox.stdout(&["--get", "gmail"])).unwrap();
+
+    let output = sandbox.run(&["--otp", "gmail", "--ttl", "1"]);
+
+    assert_eq!(output.status.code(), Some(4), "stderr={}", stderr_of(&output));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_eq!(extract_password(&sandbox.stdout(&["--get", "gmail"])), Some(permanent));
+}
+
+#[test]
+fn a_temporary_password_can_be_the_first_entry_of_a_vault() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--otp", "vpn", "--ttl", "60"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+}

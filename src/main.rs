@@ -466,16 +466,8 @@ fn run_interactive_console() {
         } else {
             println!("│  7. Delete Password (No passwords)       │");
         }
-        if has_passwords {
-            println!("│  8. Generate OTP                         │");
-        } else {
-            println!("│  8. Generate OTP (No passwords)          │");
-        }
-        if has_passwords {
-            println!("│  9. Generate Memorizable Password        │");
-        } else {
-            println!("│  9. Generate Memorizable Password (No passwords)│");
-        }
+        println!("│  8. Generate OTP                         │");
+        println!("│  9. Generate Memorizable Password        │");
         if has_passwords {
             println!("│ 10. Export to CSV                        │");
         } else {
@@ -608,10 +600,6 @@ fn run_interactive_console() {
                 }
             }
             "8" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to generate OTP for");
-                    continue;
-                }
                 let app_name = prompt("OTP application name: ");
                 let ttl_str = prompt("TTL in seconds [300]: ");
                 let ttl: u64 = if ttl_str.is_empty() {
@@ -635,10 +623,6 @@ fn run_interactive_console() {
                 }
             }
             "9" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to generate memorizable for");
-                    continue;
-                }
                 let app_name = prompt("Application name: ");
                 match generate_memorizable_password(&app_name) {
                     Ok(_) => println!("✓ Memorizable password saved for '{}'", app_name),
