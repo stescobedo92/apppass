@@ -1,4 +1,4 @@
-use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type, has_auto_passwords, has_custom_passwords, get_password_type, cleanup_orphaned_index};
+use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type, has_auto_passwords, has_custom_passwords, get_password_type};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
 
@@ -118,9 +118,6 @@ pub struct App {
 impl App {
     /// Creates a new App instance
     pub fn new() -> Self {
-        // Clean up orphaned index at startup
-        cleanup_orphaned_index();
-        
         // Clean up expired OTPs at startup
         crate::app::otp::cleanup_expired_otps();
         

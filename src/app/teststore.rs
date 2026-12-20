@@ -80,7 +80,7 @@ pub mod memory {
     thread_local! {
         static SECRETS: RefCell<BTreeMap<(String, String), Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
         static BLOB_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
-        static DENY_READS_OF: RefCell<Option<String>> = const { RefCell::new(None) };
+        static DENY_READS_OF: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
     }
 
     /// Empties this thread's store and clears every emulated condition.
@@ -97,10 +97,16 @@ pub mod memory {
         BLOB_LIMIT.with(|l| l.set(limit));
     }
 
-    /// Makes every read under `service` fail with `NoStorageAccess` (pass `None` to stop).
-    #[allow(dead_code)] // hook for the regression tests that need this condition
-    pub fn deny_reads_of(service: Option<&str>) {
-        DENY_READS_OF.with(|d| *d.borrow_mut() = service.map(str::to_string));
+    /// Makes every read under `service` fail with `NoStorageAccess`, except for the users in
+    /// `except`. This is what a locked collection or a denied keychain prompt looks like.
+    pub fn deny_reads_of(service: &str, except: &[&str]) {
+        let except = except.iter().map(|user| user.to_string()).collect();
+        DENY_READS_OF.with(|d| *d.borrow_mut() = Some((service.to_string(), except)));
+    }
+
+    /// Reads work again.
+    pub fn allow_reads() {
+        DENY_READS_OF.with(|d| *d.borrow_mut() = None);
     }
 
     /// The user names stored under `service`, sorted.
@@ -134,7 +140,12 @@ pub mod memory {
         }
 
         fn get_secret(&self) -> Result<Vec<u8>> {
-            if DENY_READS_OF.with(|d| d.borrow().as_deref() == Some(self.service.as_str())) {
+            let denied = DENY_READS_OF.with(|d| {
+                d.borrow().as_ref().is_some_and(|(service, except)| {
+                    *service == self.service && !except.contains(&self.user)
+                })
+            });
+            if denied {
                 return Err(read_denied());
             }
             SECRETS.with(|s| s.borrow().get(&self.key()).cloned()).ok_or(Error::NoEntry)
@@ -185,6 +196,8 @@ pub mod file {
     pub const BLOB_LIMIT_VAR: &str = "APPPASS_TEST_BLOB_LIMIT";
     /// Optional: service whose secrets cannot be read.
     pub const DENY_READS_VAR: &str = "APPPASS_TEST_DENY_READS_OF";
+    /// Optional: comma-separated users that stay readable while reads are denied.
+    pub const DENY_READS_EXCEPT_VAR: &str = "APPPASS_TEST_DENY_READS_EXCEPT";
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -238,7 +251,10 @@ pub mod file {
 
         fn get_secret(&self) -> Result<Vec<u8>> {
             if std::env::var(DENY_READS_VAR).ok().as_deref() == Some(self.service.as_str()) {
-                return Err(read_denied());
+                let except = std::env::var(DENY_READS_EXCEPT_VAR).unwrap_or_default();
+                if !except.split(',').any(|user| user == self.user) {
+                    return Err(read_denied());
+                }
             }
             match std::fs::read(self.path()) {
                 Ok(secret) => Ok(secret),

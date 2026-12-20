@@ -200,6 +200,24 @@ Auto-lock set to 60 seconds.
 
 ---
 
+### 🩺 **Check the Vault**
+
+`apppass` never removes anything on its own. To check that every listed application still has its
+password in the credential store:
+
+```bash
+$ ./apppass --doctor
+  ok          github
+  missing     old-site  (listed, but no password is stored)
+2 applications: 1 ok, 1 missing, 0 unreadable.
+Run `apppass --doctor --repair` to remove the missing ones from the list.
+```
+
+`--doctor --repair` only removes entries whose password is confirmed to be absent. Entries that
+could not be read (for example because the keyring is locked) are reported and left untouched.
+
+---
+
 ### 🚦 **Exit Codes**
 
 Results are written to standard output and errors to standard error, so `apppass` can be used

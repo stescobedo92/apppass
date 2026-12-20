@@ -361,3 +361,50 @@ fn an_invalid_command_line_does_not_touch_the_credential_store() {
 
     assert_eq!(output.status.code(), Some(2), "stderr={}", stderr_of(&output));
 }
+
+// --- A store that cannot be read must never cost the user the index ----------------------
+
+/// Environment that makes every secret unreadable while the index stays readable.
+const SECRETS_UNREADABLE: [(&str, &str); 2] = [
+    ("APPPASS_TEST_DENY_READS_OF", "apppass"),
+    ("APPPASS_TEST_DENY_READS_EXCEPT", "apppass_index"),
+];
+
+#[test]
+fn a_run_with_unreadable_secrets_does_not_destroy_the_index() {
+    let sandbox = Sandbox::new();
+    for app in ["alpha", "beta", "gamma"] {
+        assert!(sandbox.run(&["--app", app]).status.success());
+    }
+
+    let failed = sandbox.run_with_env(&SECRETS_UNREADABLE, &["--list"]);
+    assert_eq!(failed.status.code(), Some(1), "the failure is reported: {}", stderr_of(&failed));
+
+    let listed = sandbox.stdout(&["--list"]);
+    for app in ["alpha", "beta", "gamma"] {
+        assert!(listed.contains(app), "{app} must still be listed once the store works again");
+    }
+}
+
+#[test]
+fn doctor_reports_a_healthy_vault() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run(&["--doctor"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("gmail"));
+}
+
+#[test]
+fn doctor_reports_unreadable_entries_and_repair_leaves_them_alone() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run_with_env(&SECRETS_UNREADABLE, &["--doctor", "--repair"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout_of(&output).contains("unreadable"), "stdout={}", stdout_of(&output));
+    assert!(sandbox.stdout(&["--list"]).contains("gmail"), "the entry must survive the repair");
+}

@@ -18,6 +18,8 @@ pub enum AppError {
     Store(keyring::Error),
     /// A file could not be read or written.
     File { path: String, source: std::io::Error },
+    /// The index and the credential store disagree; `apppass --doctor` gives the details.
+    Inconsistent(String),
 }
 
 /// Result of an apppass operation.
@@ -28,7 +30,7 @@ impl AppError {
     /// the argument parser.
     pub fn exit_code(&self) -> i32 {
         match self {
-            AppError::Store(_) => 1,
+            AppError::Store(_) | AppError::Inconsistent(_) => 1,
             AppError::NotFound(_) => 3,
             AppError::AlreadyExists(_) => 4,
             AppError::InvalidInput(_) => 5,
@@ -47,7 +49,7 @@ impl fmt::Display for AppError {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{name}'"),
             AppError::AlreadyExists(name) => write!(f, "a password already exists for '{name}'"),
-            AppError::InvalidInput(reason) => write!(f, "{reason}"),
+            AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{path}': {source}"),
         }

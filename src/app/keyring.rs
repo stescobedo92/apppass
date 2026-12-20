@@ -121,62 +121,90 @@ fn update_index(app_name: &str, add: bool) -> AppResult<()> {
     entry.set_password(&updated_index).map_err(AppError::Store)
 }
 
-/// Lists all applications stored in the keyring along with their passwords.
+/// The application names recorded in the index, sorted.
 ///
-/// This function retrieves the index of applications from the keyring and
-/// iterates through each application name to fetch and print the associated
-/// password. It automatically cleans up orphaned entries (entries in the index
-/// that no longer have passwords in the keyring).
+/// # Errors
 ///
-/// # Panics
-///
-/// This function will panic if it fails to access the keyring or retrieve
-/// the index of applications.
-#[allow(dead_code)]
-pub fn show_list_applications() -> AppResult<()> {
-    let index_entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
-    let data = match index_entry.get_password() {
+/// [`AppError::Store`] if the index could not be read. A missing index is an empty vault.
+pub fn indexed_names() -> AppResult<Vec<String>> {
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).map_err(AppError::Store)?;
+    let data = match entry.get_password() {
         Ok(data) => data,
-        Err(KeyringError::NoEntry) => {
-            println!("No applications stored.");
-            return Ok(());
-        }
+        Err(KeyringError::NoEntry) => return Ok(Vec::new()),
         Err(e) => return Err(AppError::Store(e)),
     };
 
-    let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-    let mut has_any_passwords = false;
+    let mut names: Vec<String> = data
+        .split(',')
+        .filter(|name| {
+            !name.is_empty()
+                && *name != crate::app::PASSWORD_LENGTH_KEY
+                && !name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
+                && !name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
+                && *name != APP_INDEX
+        })
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    Ok(names)
+}
 
-    for app_name in app_names {
-        // Skip metadata entries and internal index
-        if app_name == crate::app::PASSWORD_LENGTH_KEY
-            || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-            || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-            || app_name == APP_INDEX
-        {
-            continue;
-        }
+/// Every indexed application with its password, or `None` when the index names an
+/// application whose password is no longer in the credential store.
+///
+/// Listing never modifies the index. If a password cannot be read for any reason other than
+/// being absent, the whole listing fails and nothing is changed: an unreadable store must
+/// not be mistaken for an empty one.
+pub fn list_applications() -> AppResult<Vec<(String, Option<String>)>> {
+    let mut listed = Vec::new();
+    for name in indexed_names()? {
+        let password = match get_from_keyring(&name) {
+            Ok(password) => Some(password),
+            Err(AppError::NotFound(_)) => None,
+            Err(other) => return Err(other),
+        };
+        listed.push((name, password));
+    }
+    Ok(listed)
+}
 
-        // Verify password exists before displaying
-        match get_from_keyring(app_name) {
-            Ok(password) => {
-                println!("Application Name: {}", app_name);
-                println!("Password: {}", password);
-                println!();
-                has_any_passwords = true;
-            }
-            Err(_) => {
-                // Orphaned entry - remove from index silently
-                // Don't show error to user, just clean it up
-                let _ = update_index(app_name, false);
-            }
+/// What the credential store holds for an indexed application.
+#[derive(Debug)]
+pub enum Health {
+    /// The password is stored and readable.
+    Ok,
+    /// The store answered that there is no password under this name.
+    Missing,
+    /// The store could not be read, so nothing is known about this entry.
+    Unreadable(AppError),
+}
+
+/// Checks every indexed application against the credential store.
+pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
+    Ok(indexed_names()?
+        .into_iter()
+        .map(|name| {
+            let health = match get_from_keyring(&name) {
+                Ok(_) => Health::Ok,
+                Err(AppError::NotFound(_)) => Health::Missing,
+                Err(other) => Health::Unreadable(other),
+            };
+            (name, health)
+        })
+        .collect())
+}
+
+/// Removes from the index the applications whose password is confirmed to be absent, and
+/// returns their names. Entries that merely could not be read are left untouched.
+pub fn repair() -> AppResult<Vec<String>> {
+    let mut removed = Vec::new();
+    for (name, health) in diagnose()? {
+        if matches!(health, Health::Missing) {
+            update_index(&name, false)?;
+            removed.push(name);
         }
     }
-
-    if !has_any_passwords {
-        println!("No applications stored.");
-    }
-    Ok(())
+    Ok(removed)
 }
 
 /// Sets the type of password (auto-generated or custom) for tracking purposes.
@@ -237,42 +265,6 @@ pub fn has_any_passwords() -> bool {
         }
     }
     false
-}
-
-/// Cleans up orphaned apppass_index if it exists but has no real passwords.
-/// Should be called at application startup.
-///
-/// # Returns
-///
-/// * `()` - This function does not return a value.
-pub fn cleanup_orphaned_index() {
-    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
-        if let Ok(data) = entry.get_password() {
-            let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
-            let mut has_real_passwords = false;
-            
-            for app_name in &app_names {
-                // Skip metadata entries and internal index
-                if *app_name == crate::app::PASSWORD_LENGTH_KEY 
-                    || app_name.ends_with(crate::app::PASSWORD_TYPE_SUFFIX)
-                    || app_name.ends_with(crate::app::OTP_EXPIRY_SUFFIX)
-                    || *app_name == APP_INDEX {
-                    continue;
-                }
-                
-                // Verify the password actually exists in keyring
-                if get_from_keyring(app_name).is_ok() {
-                    has_real_passwords = true;
-                    break;
-                }
-            }
-            
-            // If no real passwords exist, delete the index
-            if !has_real_passwords {
-                let _ = entry.delete_credential();
-            }
-        }
-    }
 }
 
 /// Checks if there are any auto-generated passwords in the keyring.
@@ -549,24 +541,95 @@ mod tests {
         cleanup_test_entry(test_app);
     }
 
-    #[test]
-    fn test_cleanup_orphaned_index() {
-        // Should not panic when called
-        cleanup_orphaned_index();
-        assert!(true);
+    /// Stores `names` and then makes their secrets unreadable while the index stays readable:
+    /// a locked collection, or a keychain prompt answered with "Deny".
+    fn store_whose_secrets_cannot_be_read(names: &[&str]) {
+        for name in names {
+            save_to_keyring(name, "secret").unwrap();
+        }
+        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX]);
     }
 
     #[test]
-    fn test_show_list_applications() {
+    fn listing_fails_without_changing_the_index_when_secrets_cannot_be_read() {
         fresh_store();
-        let test_app = "test_list_app";
-        cleanup_test_entry(test_app);
-        
-        save_to_keyring(test_app, "password").unwrap();
-        
-        show_list_applications().unwrap();
-        
-        cleanup_test_entry(test_app);
+        store_whose_secrets_cannot_be_read(&["a", "b", "c"]);
+
+        let listed = list_applications();
+
+        assert!(matches!(listed, Err(AppError::Store(_))), "got {listed:?}");
+        assert_eq!(indexed_names().unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn listing_shows_an_entry_whose_secret_is_missing_instead_of_dropping_it() {
+        fresh_store();
+        save_to_keyring("ghost", "secret").unwrap();
+        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+
+        let listed = list_applications().unwrap();
+
+        assert_eq!(listed, [("ghost".to_string(), None)]);
+        assert_eq!(indexed_names().unwrap(), ["ghost"]);
+    }
+
+    #[test]
+    fn doctor_tells_missing_secrets_apart_from_unreadable_ones() {
+        fresh_store();
+        save_to_keyring("ghost", "secret").unwrap();
+        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        save_to_keyring("healthy", "secret").unwrap();
+        save_to_keyring("locked", "secret").unwrap();
+        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX, "healthy", "ghost"]);
+
+        let report = diagnose().unwrap();
+
+        assert_eq!(report.len(), 3);
+        assert!(matches!(report[0], (ref name, Health::Missing) if name == "ghost"));
+        assert!(matches!(report[1], (ref name, Health::Ok) if name == "healthy"));
+        assert!(matches!(report[2], (ref name, Health::Unreadable(_)) if name == "locked"));
+    }
+
+    #[test]
+    fn repair_removes_from_the_index_only_the_entries_confirmed_missing() {
+        fresh_store();
+        save_to_keyring("ghost", "secret").unwrap();
+        crate::app::store::entry(APP_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        save_to_keyring("healthy", "secret").unwrap();
+        save_to_keyring("locked", "secret").unwrap();
+        crate::app::teststore::memory::deny_reads_of(APP_SERVICE, &[APP_INDEX, "healthy", "ghost"]);
+
+        let removed = repair().unwrap();
+
+        assert_eq!(removed, ["ghost"]);
+        assert_eq!(indexed_names().unwrap(), ["healthy", "locked"]);
+    }
+
+    #[test]
+    fn repair_changes_nothing_when_no_secret_can_be_read() {
+        fresh_store();
+        store_whose_secrets_cannot_be_read(&["a", "b", "c"]);
+
+        let removed = repair().unwrap();
+
+        assert!(removed.is_empty());
+        crate::app::teststore::memory::allow_reads();
+        assert_eq!(get_from_keyring("a").unwrap(), "secret");
+        assert_eq!(indexed_names().unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn listing_returns_every_application_with_its_password() {
+        fresh_store();
+        save_to_keyring("gmail", "pw-1").unwrap();
+        save_to_keyring("github", "pw-2").unwrap();
+
+        let listed = list_applications().unwrap();
+
+        assert_eq!(
+            listed,
+            [("github".to_string(), Some("pw-2".to_string())), ("gmail".to_string(), Some("pw-1".to_string()))]
+        );
     }
 
     #[test]

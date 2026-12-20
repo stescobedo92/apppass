@@ -9,9 +9,7 @@ use clap::{Arg, ArgAction, Command};
 #[cfg(feature = "console")]
 use crate::app::error::{AppError, AppResult};
 #[cfg(feature = "console")]
-use crate::app::keyring::show_list_applications;
-#[cfg(feature = "console")]
-use crate::app::keyring::cleanup_orphaned_index;
+use crate::app::keyring::{diagnose, list_applications, repair, Health};
 #[cfg(feature = "console")]
 use crate::app::lock::start_auto_lock;
 #[cfg(feature = "console")]
@@ -162,6 +160,19 @@ fn run_cli() -> i32 {
                 .help("Set auto-lock timeout in seconds"),
         )
         .arg(
+            Arg::new("doctor")
+                .long("doctor")
+                .action(ArgAction::SetTrue)
+                .help("Check that every listed application still has its password in the credential store"),
+        )
+        .arg(
+            Arg::new("repair")
+                .long("repair")
+                .action(ArgAction::SetTrue)
+                .requires("doctor")
+                .help("With --doctor: remove from the list the applications whose password no longer exists"),
+        )
+        .arg(
             Arg::new("interactive")
                 .short('i')
                 .long("interactive")
@@ -212,15 +223,82 @@ fn run_cli() -> i32 {
 
 /// Arguments that read or modify the vault.
 #[cfg(feature = "console")]
-const VAULT_ACTIONS: [&str; 10] = [
+const VAULT_ACTIONS: [&str; 11] = [
     "app", "list", "get", "delete", "update", "update-custom", "export", "import", "otp", "memorizable",
+    "doctor",
 ];
 
 /// Housekeeping done once before a command works with the vault.
 #[cfg(feature = "console")]
 fn prepare_vault() {
-    cleanup_orphaned_index();
     cleanup_expired_otps();
+}
+
+/// Prints every stored application with its password.
+#[cfg(feature = "console")]
+fn print_applications() -> AppResult<()> {
+    let applications = list_applications()?;
+    if applications.is_empty() {
+        println!("No applications stored.");
+    }
+    for (name, password) in applications {
+        println!("Application Name: {}", name);
+        match password {
+            Some(password) => println!("Password: {}", password),
+            None => println!("Password: (missing from the credential store; run `apppass --doctor`)"),
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// Checks the index against the credential store and reports every disagreement. Nothing is
+/// modified unless `repair_requested`, and even then only entries whose password is confirmed
+/// to be absent are removed from the index.
+#[cfg(feature = "console")]
+fn run_doctor(repair_requested: bool) -> AppResult<()> {
+    if repair_requested {
+        for name in repair()? {
+            println!("Removed '{}' from the list: no password was stored for it.", name);
+        }
+    }
+
+    let report = diagnose()?;
+    if report.is_empty() {
+        println!("No applications stored.");
+        return Ok(());
+    }
+
+    let (mut missing, mut unreadable) = (0, 0);
+    for (name, health) in &report {
+        match health {
+            Health::Ok => println!("  ok          {}", name),
+            Health::Missing => {
+                missing += 1;
+                println!("  missing     {}  (listed, but no password is stored)", name);
+            }
+            Health::Unreadable(error) => {
+                unreadable += 1;
+                println!("  unreadable  {}  ({})", name, error);
+            }
+        }
+    }
+    println!(
+        "{} applications: {} ok, {} missing, {} unreadable.",
+        report.len(),
+        report.len() - missing - unreadable,
+        missing,
+        unreadable
+    );
+    if missing > 0 {
+        println!("Run `apppass --doctor --repair` to remove the missing ones from the list.");
+    }
+    if missing + unreadable > 0 {
+        return Err(AppError::Inconsistent(format!(
+            "the vault needs attention: {missing} missing, {unreadable} unreadable"
+        )));
+    }
+    Ok(())
 }
 
 /// Runs the actions requested on the command line, stopping at the first one that fails.
@@ -242,7 +320,11 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
-        show_list_applications()?;
+        print_applications()?;
+    }
+
+    if *apppass.get_one::<bool>("doctor").unwrap_or(&false) {
+        run_doctor(*apppass.get_one::<bool>("repair").unwrap_or(&false))?;
     }
 
     if let Some(name) = apppass.get_one::<String>("get") {
@@ -452,7 +534,7 @@ fn run_interactive_console() {
                     continue;
                 }
                 println!("\n--- Stored Passwords ---");
-                if let Err(e) = show_list_applications() {
+                if let Err(e) = print_applications() {
                     println!("✗ Error: {}", e);
                 }
             }
