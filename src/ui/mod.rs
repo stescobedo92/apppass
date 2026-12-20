@@ -8,19 +8,49 @@ pub use app::App;
 pub use event::{Event, EventHandler};
 
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 
+/// Puts the terminal back the way the interface found it: out of raw mode, off the alternate
+/// screen, with the cursor visible. Safe to call more than once.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+/// Restores the terminal when the interface ends, however it ends: normally, through an
+/// error returned half way, or by a panic that unwinds.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Makes a panic restore the terminal before its message is printed. Without this the
+/// message would be written on the alternate screen and lost, and the shell would be left
+/// in raw mode, where typed characters are not echoed.
+fn restore_terminal_on_panic() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
+}
+
 /// Runs the interactive TUI application
 pub fn run_tui() -> io::Result<()> {
-    // Setup terminal
+    restore_terminal_on_panic();
+
+    // Setup terminal. From here on the guard restores it on every way out.
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -31,14 +61,9 @@ pub fn run_tui() -> io::Result<()> {
     // Main loop
     let res = run_app(&mut terminal, &mut app, event_handler);
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    // Restore the terminal before printing anything meant to stay on screen
+    drop(terminal);
+    restore_terminal();
 
     if let Err(err) = res {
         eprintln!("Error: {:?}", err);

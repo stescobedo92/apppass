@@ -47,6 +47,7 @@ pub enum Mode {
 #[derive(Debug, Clone)]
 pub struct InputField {
     pub value: String,
+    /// Position of the cursor, counted in characters (not bytes) from the start of `value`.
     pub cursor_position: usize,
 }
 
@@ -58,14 +59,30 @@ impl InputField {
         }
     }
 
+    /// Replaces the text and puts the cursor at its end.
+    pub fn set(&mut self, value: String) {
+        self.cursor_position = value.chars().count();
+        self.value = value;
+    }
+
+    /// Byte offset of the character at position `characters`, or the end of the text.
+    ///
+    /// A `String` is indexed in bytes and a character can take up to four, so the cursor
+    /// position cannot be used as an index directly: doing so splits a character in two.
+    fn byte_offset(&self, characters: usize) -> usize {
+        self.value.char_indices().nth(characters).map_or(self.value.len(), |(offset, _)| offset)
+    }
+
     pub fn insert_char(&mut self, c: char) {
-        self.value.insert(self.cursor_position, c);
+        let at = self.byte_offset(self.cursor_position);
+        self.value.insert(at, c);
         self.cursor_position += 1;
     }
 
     pub fn delete_char(&mut self) {
         if self.cursor_position > 0 {
-            self.value.remove(self.cursor_position - 1);
+            let at = self.byte_offset(self.cursor_position - 1);
+            self.value.remove(at);
             self.cursor_position -= 1;
         }
     }
@@ -82,9 +99,16 @@ impl InputField {
     }
 
     pub fn move_cursor_right(&mut self) {
-        if self.cursor_position < self.value.len() {
+        if self.cursor_position < self.value.chars().count() {
             self.cursor_position += 1;
         }
+    }
+
+    /// Screen column of the cursor: the width of the text before it. Some characters are two
+    /// cells wide and some are none, so this is neither the byte nor the character count.
+    pub fn cursor_column(&self) -> u16 {
+        let before = &self.value[..self.byte_offset(self.cursor_position)];
+        ratatui::text::Line::from(before).width().min(u16::MAX as usize) as u16
     }
 }
 
@@ -345,16 +369,12 @@ impl App {
                     10 => {
                         // Settings (Password Length)
                         self.mode = Mode::Settings;
-                        self.length_input.clear();
-                        self.length_input.value = self.default_password_length.to_string();
-                        self.length_input.cursor_position = self.length_input.value.len();
+                        self.length_input.set(self.default_password_length.to_string());
                     }
                     11 => {
                         // Auto-Lock: idle time after which the interface closes
                         self.mode = Mode::AutoLock;
-                        self.length_input.clear();
-                        self.length_input.value = self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string();
-                        self.length_input.cursor_position = self.length_input.value.len();
+                        self.length_input.set(self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string());
                     }
                     12 => {
                         // Exit
@@ -589,8 +609,7 @@ impl App {
                     if !self.is_editing {
                         // First Enter: start editing app name
                         self.is_editing = true;
-                        self.app_name_input.value = old_app_name.clone();
-                        self.app_name_input.cursor_position = self.app_name_input.value.len();
+                        self.app_name_input.set(old_app_name.clone());
                         self.status_message = "Edit app name and press Enter to save (or Esc to cancel)".to_string();
                     } else {
                         // Second Enter: save with new app name
@@ -698,10 +717,8 @@ impl App {
                     if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
                         let entry = &self.password_list[self.selected_list_item];
                         self.is_editing = true;
-                        self.app_name_input.value = entry.app_name.clone();
-                        self.app_name_input.cursor_position = self.app_name_input.value.len();
-                        self.password_input.value = entry.password.clone();
-                        self.password_input.cursor_position = self.password_input.value.len();
+                        self.app_name_input.set(entry.app_name.clone());
+                        self.password_input.set(entry.password.clone());
                         self.active_input = 0;
                         self.status_message = "Edit app name/password, press Enter to save (Tab to switch fields, Esc to cancel)".to_string();
                     }
@@ -1216,6 +1233,102 @@ mod tests {
 
         assert!(app.status_message.contains("between 8 and 128"), "status: {}", app.status_message);
         assert_eq!(app.default_password_length, 30);
+    }
+
+    // --- Text input works with any character ------------------------------------------------
+
+    fn typed(text: &str) -> InputField {
+        let mut field = InputField::new();
+        for c in text.chars() {
+            field.insert_char(c);
+        }
+        field
+    }
+
+    #[test]
+    fn accented_wide_and_emoji_characters_can_be_typed() {
+        for text in ["contraseña", "é1", "🔒x", "日本語 パスワード", "ñ", "naïve café"] {
+            assert_eq!(typed(text).value, text);
+        }
+    }
+
+    #[test]
+    fn backspace_removes_one_character_whatever_its_size_in_bytes() {
+        let mut field = typed("añ🔒");
+
+        field.delete_char();
+        assert_eq!(field.value, "añ");
+        field.delete_char();
+        assert_eq!(field.value, "a");
+        field.delete_char();
+        field.delete_char(); // nothing left to delete
+        assert_eq!(field.value, "");
+    }
+
+    #[test]
+    fn the_cursor_moves_by_characters_so_text_can_be_inserted_anywhere() {
+        let mut field = typed("ñ🔒b");
+
+        field.move_cursor_left();
+        field.insert_char('X');
+        assert_eq!(field.value, "ñ🔒Xb");
+
+        for _ in 0..10 {
+            field.move_cursor_left(); // stops at the start
+        }
+        field.insert_char('¿');
+        assert_eq!(field.value, "¿ñ🔒Xb");
+
+        for _ in 0..10 {
+            field.move_cursor_right(); // stops at the end
+        }
+        field.insert_char('!');
+        assert_eq!(field.value, "¿ñ🔒Xb!");
+    }
+
+    #[test]
+    fn the_cursor_column_counts_screen_cells_not_bytes() {
+        assert_eq!(typed("abc").cursor_column(), 3);
+        assert_eq!(typed("añ").cursor_column(), 2, "ñ is two bytes and one cell");
+        assert_eq!(typed("日本").cursor_column(), 4, "each of these is three bytes and two cells");
+    }
+
+    #[test]
+    fn a_field_loaded_with_text_has_its_cursor_at_the_end() {
+        let mut field = InputField::new();
+
+        field.set("contraseña".to_string());
+        field.insert_char('!');
+
+        assert_eq!(field.value, "contraseña!");
+    }
+
+    #[test]
+    fn a_name_and_a_password_with_accents_can_be_saved_from_the_interface() {
+        let mut app = fresh_app();
+        app.selected_menu = 1; // Create Custom Password
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "Mi contraseña del banco");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "señal-única-🔒");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(get_from_keyring("Mi contraseña del banco").unwrap(), "señal-única-🔒", "status: {}", app.status_message);
+    }
+
+    #[test]
+    fn editing_an_existing_name_with_accents_does_not_panic() {
+        let mut app = fresh_app();
+        crate::app::keyring::save_password("señal", "pw", Kind::Custom).unwrap();
+        app.selected_menu = 4; // Update Custom Password
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter); // start editing "señal"
+
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "ización");
+
+        assert_eq!(app.app_name_input.value, "señaización");
     }
 
     // --- Auto-lock: the interface closes itself when nobody is using it --------------------
