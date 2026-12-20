@@ -4,7 +4,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::thread;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
-use keyring::Entry;
 use crate::app::keyring::{save_to_keyring, delete_from_keyring, set_password_type};
 use crate::app::{APP_SERVICE, APP_INDEX, OTP_EXPIRY_SUFFIX, PASSWORD_TYPE_SUFFIX, PASSWORD_LENGTH_KEY};
 
@@ -16,7 +15,7 @@ use crate::app::{APP_SERVICE, APP_INDEX, OTP_EXPIRY_SUFFIX, PASSWORD_TYPE_SUFFIX
 /// * `expiry_timestamp` - Unix timestamp when the OTP expires.
 fn save_otp_expiry(app_name: &str, expiry_timestamp: u64) -> Result<(), String> {
     let expiry_key = format!("{}{}", app_name, OTP_EXPIRY_SUFFIX);
-    if let Ok(entry) = Entry::new(APP_SERVICE, &expiry_key) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &expiry_key) {
         entry.set_password(&expiry_timestamp.to_string())
             .map_err(|e| format!("Failed to save OTP expiry: {}", e))
     } else {
@@ -35,7 +34,7 @@ fn save_otp_expiry(app_name: &str, expiry_timestamp: u64) -> Result<(), String> 
 /// * `Option<u64>` - The Unix timestamp when the OTP expires, or None if not set.
 fn get_otp_expiry(app_name: &str) -> Option<u64> {
     let expiry_key = format!("{}{}", app_name, OTP_EXPIRY_SUFFIX);
-    if let Ok(entry) = Entry::new(APP_SERVICE, &expiry_key) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &expiry_key) {
         if let Ok(value) = entry.get_password() {
             return value.parse::<u64>().ok();
         }
@@ -50,7 +49,7 @@ fn get_otp_expiry(app_name: &str) -> Option<u64> {
 /// * `app_name` - The name of the application.
 fn delete_otp_expiry(app_name: &str) {
     let expiry_key = format!("{}{}", app_name, OTP_EXPIRY_SUFFIX);
-    if let Ok(entry) = Entry::new(APP_SERVICE, &expiry_key) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &expiry_key) {
         let _ = entry.delete_credential();
     }
 }
@@ -92,7 +91,7 @@ pub fn is_otp_expired(app_name: &str) -> bool {
 /// Cleans up all expired OTPs from the keyring.
 /// Should be called at application startup.
 pub fn cleanup_expired_otps() {
-    if let Ok(entry) = Entry::new(APP_SERVICE, APP_INDEX) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
         if let Ok(data) = entry.get_password() {
             let app_names: Vec<String> = data.split(',')
                 .filter(|s| !s.is_empty())
@@ -191,32 +190,10 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> Result<S
 mod tests {
     use super::*;
     use crate::app::keyring::get_from_keyring;
-    use keyring::Entry;
 
-    /// Check if keyring service is available (returns false on headless CI systems)
-    fn is_keyring_available() -> bool {
-        let test_entry = Entry::new("apppass_test_probe", "keyring_availability_check");
-        match test_entry {
-            Ok(entry) => {
-                match entry.set_password("test") {
-                    Ok(_) => {
-                        let _ = entry.delete_credential();
-                        true
-                    }
-                    Err(_) => false
-                }
-            }
-            Err(_) => false
-        }
-    }
-
-    macro_rules! skip_if_no_keyring {
-        () => {
-            if !is_keyring_available() {
-                eprintln!("Skipping test: keyring service not available (CI environment)");
-                return;
-            }
-        };
+    /// Every test starts from an empty in-memory store; the real keyring is never involved.
+    fn fresh_store() {
+        crate::app::teststore::memory::fresh();
     }
 
     fn cleanup_test_otp(app_name: &str) {
@@ -225,7 +202,7 @@ mod tests {
 
     #[test]
     fn test_generate_otp_creates_password() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_create_unique_123";
         cleanup_test_otp(app_name);
         
@@ -248,7 +225,7 @@ mod tests {
 
     #[test]
     fn test_generate_otp_saves_expiry() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_expiry_save";
         cleanup_test_otp(app_name);
         
@@ -270,7 +247,7 @@ mod tests {
 
     #[test]
     fn test_is_otp_expired_false_initially() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_not_expired";
         cleanup_test_otp(app_name);
         
@@ -284,7 +261,7 @@ mod tests {
 
     #[test]
     fn test_is_otp_expired_true_after_ttl() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_expired_ttl_check";
         cleanup_test_otp(app_name);
         
@@ -311,7 +288,7 @@ mod tests {
 
     #[test]
     fn test_delete_otp_removes_password_and_expiry() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_delete_unique_456";
         cleanup_test_otp(app_name);
         
@@ -338,7 +315,7 @@ mod tests {
 
     #[test]
     fn test_save_and_get_otp_expiry() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_expiry_roundtrip";
         let timestamp = 1234567890u64;
         
@@ -377,7 +354,7 @@ mod tests {
 
     #[test]
     fn test_otp_length_variations() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_cases = [5, 10, 20, 50];
         
         for (i, length) in test_cases.iter().enumerate() {
@@ -394,7 +371,7 @@ mod tests {
 
     #[test]
     fn test_otp_contains_alphanumeric_only() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_otp_alphanumeric";
         cleanup_test_otp(app_name);
         

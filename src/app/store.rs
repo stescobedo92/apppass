@@ -1,0 +1,43 @@
+//! Single choke point for reaching the credential store.
+//!
+//! Every credential entry in the application is created through [`entry`]. That makes one
+//! guarantee easy to state and to test: a test build can never read or write the real
+//! operating-system credential store.
+
+use keyring::{Entry, Error as KeyringError};
+
+/// Returns the credential entry for `user` under `service`.
+///
+/// In test builds (unit tests, or binaries built with the `test-store` feature) the entry is
+/// backed by a store private to the test-suite instead of the operating-system keyring.
+pub fn entry(service: &str, user: &str) -> Result<Entry, KeyringError> {
+    #[cfg(any(test, feature = "test-store"))]
+    crate::app::teststore::ensure_installed();
+
+    Entry::new(service, user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::teststore::memory::MemoryCredential;
+
+    #[test]
+    fn test_builds_never_reach_the_os_credential_store() {
+        let entry = entry("apppass", "any-name").unwrap();
+
+        assert!(
+            entry.get_credential().is::<MemoryCredential>(),
+            "entries created in a test build must be backed by the in-memory store"
+        );
+    }
+
+    #[test]
+    fn in_memory_store_is_shared_between_entries_with_the_same_name() {
+        crate::app::teststore::memory::fresh();
+
+        entry("apppass", "shared").unwrap().set_password("s3cret").unwrap();
+
+        assert_eq!(entry("apppass", "shared").unwrap().get_password().unwrap(), "s3cret");
+    }
+}

@@ -227,6 +227,21 @@ Features available in TUI:
 
 ---
 
+## 🧪 **Development**
+
+Run the whole test-suite with:
+
+```bash
+cargo test --features test-store
+```
+
+The tests never touch your real credential store. Unit tests use an in-memory store, and the
+integration tests run a binary built with the test-only `test-store` feature against a temporary
+directory. A `test-store` build refuses to start unless `APPPASS_TEST_STORE` points to a directory,
+so do not enable that feature for a binary you intend to use.
+
+---
+
 ## 🙌 **Contribute**
 
 Have an idea to improve `apppass`? We welcome contributions! You can send a pull request or open an issue on the [GitHub repository](https://github.com/your-username/apppass).

@@ -125,10 +125,9 @@ pub fn delete_password(app_name: &str) -> Result<(), KeyringError> {
 /// * `file_path` - A string slice that holds the path to the file where passwords will be exported.
 pub fn export_passwords(file_path: &str) -> Result<(), KeyringError> {
     use crate::app::{APP_SERVICE, APP_INDEX};
-    use keyring::Entry;
     
     // Get the index of all applications from keyring
-    let entry = Entry::new(APP_SERVICE, APP_INDEX)?;
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX)?;
     let app_names_str = match entry.get_password() {
         Ok(data) => data,
         Err(KeyringError::NoEntry) => {
@@ -223,32 +222,10 @@ pub fn generate_memorizable_password(app_name: &str) -> Result<(), KeyringError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keyring::Entry;
 
-    /// Check if keyring service is available (returns false on headless CI systems)
-    fn is_keyring_available() -> bool {
-        let test_entry = Entry::new("apppass_test_probe", "keyring_availability_check");
-        match test_entry {
-            Ok(entry) => {
-                match entry.set_password("test") {
-                    Ok(_) => {
-                        let _ = entry.delete_credential();
-                        true
-                    }
-                    Err(_) => false
-                }
-            }
-            Err(_) => false
-        }
-    }
-
-    macro_rules! skip_if_no_keyring {
-        () => {
-            if !is_keyring_available() {
-                eprintln!("Skipping test: keyring service not available (CI environment)");
-                return;
-            }
-        };
+    /// Every test starts from an empty in-memory store; the real keyring is never involved.
+    fn fresh_store() {
+        crate::app::teststore::memory::fresh();
     }
 
     fn cleanup_test_password(app_name: &str) {
@@ -257,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_get_password_for_specify_app() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_get_pw_app";
         cleanup_test_password(app_name);
         
@@ -278,7 +255,7 @@ mod tests {
 
     #[test]
     fn test_update_password() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_update_pw_app";
         cleanup_test_password(app_name);
         
@@ -301,7 +278,7 @@ mod tests {
 
     #[test]
     fn test_generate_save_safety_password_default_length() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_gen_pw_default";
         cleanup_test_password(app_name);
         
@@ -316,7 +293,7 @@ mod tests {
 
     #[test]
     fn test_generate_save_safety_password_custom_length() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_gen_pw_custom";
         cleanup_test_password(app_name);
         
@@ -331,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_generate_save_safety_password_already_exists() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_gen_pw_exists";
         cleanup_test_password(app_name);
         
@@ -347,7 +324,7 @@ mod tests {
 
     #[test]
     fn test_delete_password() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_delete_pw_app";
         cleanup_test_password(app_name);
         
@@ -368,7 +345,7 @@ mod tests {
 
     #[test]
     fn test_update_password_regenerate() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_regen_pw_app";
         cleanup_test_password(app_name);
         
@@ -392,7 +369,7 @@ mod tests {
 
     #[test]
     fn test_generate_memorizable_password() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_memo_pw_app";
         cleanup_test_password(app_name);
         
@@ -415,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_generate_memorizable_password_already_exists() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_memo_pw_exists";
         cleanup_test_password(app_name);
         
@@ -432,7 +409,7 @@ mod tests {
 
     #[test]
     fn test_generated_password_is_alphanumeric() {
-        skip_if_no_keyring!();
+        fresh_store();
         let app_name = "test_alphanum_pw";
         cleanup_test_password(app_name);
         
@@ -446,61 +423,15 @@ mod tests {
 
     #[test]
     fn test_export_import_passwords_roundtrip() {
-        skip_if_no_keyring!();
-        // Use unique name to avoid conflicts with other tests
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let app_name = format!("test_export_import_app_{}", nanos);
-        let test_file = format!("test_export_temp_{}.csv", nanos);
-        let test_password = "export_test_pwd";
-        
-        cleanup_test_password(&app_name);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        
-        // Create a password
-        let save_result = save_to_keyring(&app_name, test_password);
-        assert!(save_result.is_ok(), "Failed to save password: {:?}", save_result);
-        
-        // Small delay to ensure keyring is updated
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        
-        // Export
-        let export_result = export_passwords(&test_file);
-        assert!(export_result.is_ok(), "Failed to export passwords: {:?}", export_result);
-        
-        // Delete original
-        let delete_result = delete_password(&app_name);
-        assert!(delete_result.is_ok(), "Failed to delete password: {:?}", delete_result);
-        
-        // Small delay to ensure deletion is complete
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        
-        // Verify password was deleted
-        let check_deleted = get_from_keyring(&app_name);
-        assert!(check_deleted.is_err(), "Password should be deleted before import");
-        
-        // Import
-        let import_result = import_passwords(&test_file);
-        assert!(import_result.is_ok(), "Failed to import passwords: {:?}", import_result);
-        
-        // Small delay to ensure import is complete
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        
-        // Verify imported with retry logic
-        let mut retrieved_ok = false;
-        for _ in 0..5 {
-            let retrieved = get_from_keyring(&app_name);
-            if retrieved.is_ok() {
-                assert_eq!(retrieved.unwrap(), test_password);
-                retrieved_ok = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(retrieved_ok, "Failed to retrieve imported password after multiple attempts");
-        
-        // Cleanup
-        cleanup_test_password(&app_name);
-        let _ = std::fs::remove_file(&test_file);
+        fresh_store();
+        let file = crate::app::teststore::TempPath::new("roundtrip.csv");
+        save_to_keyring("gmail", "export_test_pwd").unwrap();
+
+        export_passwords(file.as_str()).unwrap();
+        delete_password("gmail").unwrap();
+        assert!(get_from_keyring("gmail").is_err(), "password should be deleted before import");
+        import_passwords(file.as_str()).unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "export_test_pwd");
     }
 }

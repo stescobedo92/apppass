@@ -1,6 +1,5 @@
 use crate::app::keyring::{delete_from_keyring, get_from_keyring, save_to_keyring, set_password_type, has_auto_passwords, has_custom_passwords, get_password_type, cleanup_orphaned_index};
 use crossterm::event::{KeyCode, KeyEvent};
-use keyring::Entry;
 use std::io;
 
 /// Application modes
@@ -448,7 +447,7 @@ impl App {
         self.password_list.clear();
         self.selected_list_item = 0;
 
-        if let Ok(entry) = Entry::new(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
+        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
             if let Ok(data) = entry.get_password() {
                 let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
                 for app_name in app_names {
@@ -480,7 +479,7 @@ impl App {
         self.password_list.clear();
         self.selected_list_item = 0;
 
-        if let Ok(entry) = Entry::new(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
+        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
             if let Ok(data) = entry.get_password() {
                 let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
                 for app_name in app_names {
@@ -512,7 +511,7 @@ impl App {
 
     /// Check if there are any real passwords (excluding password_length setting, _type metadata, and internal index)
     pub fn has_passwords(&self) -> bool {
-        if let Ok(entry) = Entry::new(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
+        if let Ok(entry) = crate::app::store::entry(crate::app::APP_SERVICE, crate::app::APP_INDEX) {
             if let Ok(data) = entry.get_password() {
                 let app_names: Vec<&str> = data.split(',')
                     .filter(|s| !s.is_empty() 

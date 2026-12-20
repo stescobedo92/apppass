@@ -1,4 +1,7 @@
 pub mod keyring;
+pub mod store;
+#[cfg(any(test, feature = "test-store"))]
+pub mod teststore;
 pub mod password;
 pub mod otp;
 pub mod lock;

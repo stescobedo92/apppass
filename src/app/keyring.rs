@@ -1,6 +1,6 @@
 #[warn(unused_imports)]
 
-use keyring::{Entry, Error as KeyringError};
+use keyring::Error as KeyringError;
 use std::collections::{HashSet};
 use crate::app::{APP_INDEX, APP_SERVICE};
 
@@ -15,7 +15,7 @@ use crate::app::{APP_INDEX, APP_SERVICE};
 ///
 /// * `Result<(), KeyringError>` - Returns `Ok(())` if the password is saved successfully, otherwise returns a `KeyringError`.
 pub fn save_to_keyring(app_name: &str, password: &str) -> Result<(), KeyringError> {
-    let entry = Entry::new(APP_SERVICE, app_name)?;
+    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
     entry.set_password(password)?;
     update_index(app_name, true)?;
     Ok(())
@@ -31,7 +31,7 @@ pub fn save_to_keyring(app_name: &str, password: &str) -> Result<(), KeyringErro
 ///
 /// * `Result<String, KeyringError>` - Returns the password as a `String` if found, otherwise returns a `KeyringError`.
 pub fn get_from_keyring(app_name: &str) -> Result<String, KeyringError> {
-    let entry = Entry::new(APP_SERVICE, app_name)?;
+    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
     entry.get_password()
 }
 
@@ -45,13 +45,13 @@ pub fn get_from_keyring(app_name: &str) -> Result<String, KeyringError> {
 ///
 /// * `Result<(), KeyringError>` - Returns `Ok(())` if the password is deleted successfully, otherwise returns a `KeyringError`.
 pub fn delete_from_keyring(app_name: &str) -> Result<(), KeyringError> {
-    let entry = Entry::new(APP_SERVICE, app_name)?;
+    let entry = crate::app::store::entry(APP_SERVICE, app_name)?;
     entry.delete_credential()?;
     update_index(app_name, false)?;
     
     // Also delete type metadata if it exists
     let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    let type_entry = Entry::new(APP_SERVICE, &type_key);
+    let type_entry = crate::app::store::entry(APP_SERVICE, &type_key);
     if let Ok(entry) = type_entry {
         let _ = entry.delete_credential(); // Ignore error if metadata doesn't exist
     }
@@ -81,7 +81,7 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
         return Ok(());
     }
 
-    let entry = Entry::new(APP_SERVICE, APP_INDEX)?;
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX)?;
     
     // Read current index with retry logic for race conditions
     let mut index: HashSet<String> = match entry.get_password() {
@@ -141,7 +141,7 @@ fn update_index(app_name: &str, add: bool) -> Result<(), KeyringError> {
 /// the index of applications.
 #[allow(dead_code)]
 pub fn show_list_applications() {
-    let entry = Entry::new(APP_SERVICE, APP_INDEX);
+    let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX);
     match entry {
         Ok(index_entry) => match index_entry.get_password() {
             Ok(data) => {
@@ -198,7 +198,7 @@ pub fn show_list_applications() {
 /// * `Result<(), KeyringError>` - Returns `Ok(())` if successful.
 pub fn set_password_type(app_name: &str, password_type: &str) -> Result<(), KeyringError> {
     let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    let entry = Entry::new(APP_SERVICE, &type_key)?;
+    let entry = crate::app::store::entry(APP_SERVICE, &type_key)?;
     entry.set_password(password_type)?;
     Ok(())
 }
@@ -215,7 +215,7 @@ pub fn set_password_type(app_name: &str, password_type: &str) -> Result<(), Keyr
 #[allow(dead_code)]
 pub fn get_password_type(app_name: &str) -> Option<String> {
     let type_key = format!("{}{}", app_name, crate::app::PASSWORD_TYPE_SUFFIX);
-    if let Ok(entry) = Entry::new(APP_SERVICE, &type_key) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, &type_key) {
         entry.get_password().ok()
     } else {
         None
@@ -229,7 +229,7 @@ pub fn get_password_type(app_name: &str) -> Option<String> {
 /// * `bool` - Returns true if there are any passwords stored.
 #[allow(dead_code)]
 pub fn has_any_passwords() -> bool {
-    if let Ok(entry) = Entry::new(APP_SERVICE, APP_INDEX) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
         if let Ok(data) = entry.get_password() {
             let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
             
@@ -257,7 +257,7 @@ pub fn has_any_passwords() -> bool {
 ///
 /// * `()` - This function does not return a value.
 pub fn cleanup_orphaned_index() {
-    if let Ok(entry) = Entry::new(APP_SERVICE, APP_INDEX) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
         if let Ok(data) = entry.get_password() {
             let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
             let mut has_real_passwords = false;
@@ -293,7 +293,7 @@ pub fn cleanup_orphaned_index() {
 /// * `bool` - Returns true if there are auto-generated passwords.
 #[allow(dead_code)]
 pub fn has_auto_passwords() -> bool {
-    if let Ok(entry) = Entry::new(APP_SERVICE, APP_INDEX) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
         if let Ok(data) = entry.get_password() {
             let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
             let mut has_auto = false;
@@ -332,7 +332,7 @@ pub fn has_auto_passwords() -> bool {
 /// * `bool` - Returns true if there are custom passwords.
 #[allow(dead_code)]
 pub fn has_custom_passwords() -> bool {
-    if let Ok(entry) = Entry::new(APP_SERVICE, APP_INDEX) {
+    if let Ok(entry) = crate::app::store::entry(APP_SERVICE, APP_INDEX) {
         if let Ok(data) = entry.get_password() {
             let app_names: Vec<&str> = data.split(',').filter(|s| !s.is_empty()).collect();
             let mut has_custom = false;
@@ -367,37 +367,13 @@ pub fn has_custom_passwords() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keyring::Entry;
 
     const TEST_APP_NAME: &str = "test_app_keyring";
     const TEST_PASSWORD: &str = "test_password_123";
 
-    /// Check if keyring service is available (returns false on headless CI systems)
-    fn is_keyring_available() -> bool {
-        let test_entry = Entry::new("apppass_test_probe", "keyring_availability_check");
-        match test_entry {
-            Ok(entry) => {
-                // Try to set and delete a test password
-                match entry.set_password("test") {
-                    Ok(_) => {
-                        let _ = entry.delete_credential();
-                        true
-                    }
-                    Err(_) => false
-                }
-            }
-            Err(_) => false
-        }
-    }
-
-    /// Skip test if keyring is not available
-    macro_rules! skip_if_no_keyring {
-        () => {
-            if !is_keyring_available() {
-                eprintln!("Skipping test: keyring service not available (CI environment)");
-                return;
-            }
-        };
+    /// Every test starts from an empty in-memory store; the real keyring is never involved.
+    fn fresh_store() {
+        crate::app::teststore::memory::fresh();
     }
 
     fn cleanup_test_entry(app_name: &str) {
@@ -406,7 +382,7 @@ mod tests {
 
     #[test]
     fn test_save_to_keyring() {
-        skip_if_no_keyring!();
+        fresh_store();
         cleanup_test_entry(TEST_APP_NAME);
         let result = save_to_keyring(TEST_APP_NAME, TEST_PASSWORD);
         assert!(result.is_ok());
@@ -415,7 +391,7 @@ mod tests {
 
     #[test]
     fn test_get_from_keyring() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = format!("{}_get_{}", TEST_APP_NAME, std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -445,7 +421,7 @@ mod tests {
 
     #[test]
     fn test_delete_from_keyring() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_delete_keyring_entry";
         cleanup_test_entry(test_app);
         save_to_keyring(test_app, TEST_PASSWORD).unwrap();
@@ -457,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_update_index_add_and_remove() {
-        skip_if_no_keyring!();
+        fresh_store();
         // Use unique name with random component to avoid conflicts with other tests
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -483,7 +459,7 @@ mod tests {
         let mut found = false;
         for attempt in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(100 + (attempt * 10)));
-            let entry = Entry::new(APP_SERVICE, APP_INDEX).unwrap();
+            let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).unwrap();
             if let Ok(index) = entry.get_password() {
                 // Check if our app is in the index (may be among other apps from parallel tests)
                 let entries: Vec<&str> = index.split(',').map(|s| s.trim()).collect();
@@ -507,7 +483,7 @@ mod tests {
         let mut removed = false;
         for attempt in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(100 + (attempt * 10)));
-            let entry = Entry::new(APP_SERVICE, APP_INDEX).unwrap();
+            let entry = crate::app::store::entry(APP_SERVICE, APP_INDEX).unwrap();
             match entry.get_password() {
                 Ok(index) => {
                     let entries: Vec<&str> = index.split(',').map(|s| s.trim()).collect();
@@ -534,7 +510,7 @@ mod tests {
 
     #[test]
     fn test_set_and_get_password_type() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_type_app";
         cleanup_test_entry(test_app);
         save_to_keyring(test_app, "password").unwrap();
@@ -551,7 +527,7 @@ mod tests {
         cleanup_test_entry(test_app);
         // Cleanup type metadata
         let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = Entry::new(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
+        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
     }
 
     #[test]
@@ -572,7 +548,7 @@ mod tests {
 
     #[test]
     fn test_has_any_passwords_with_entry() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_has_passwords_app";
         cleanup_test_entry(test_app);
         
@@ -593,7 +569,7 @@ mod tests {
 
     #[test]
     fn test_show_list_applications() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_list_app";
         cleanup_test_entry(test_app);
         
@@ -607,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_has_auto_passwords() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_auto_pw_app";
         cleanup_test_entry(test_app);
         
@@ -619,12 +595,12 @@ mod tests {
         
         cleanup_test_entry(test_app);
         let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = Entry::new(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
+        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
     }
 
     #[test]
     fn test_has_custom_passwords() {
-        skip_if_no_keyring!();
+        fresh_store();
         // Use unique name to avoid conflicts with other tests
         let test_app = format!("test_custom_pw_{}", std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -653,12 +629,12 @@ mod tests {
         
         cleanup_test_entry(&test_app);
         let type_key = format!("{}{}", test_app, crate::app::PASSWORD_TYPE_SUFFIX);
-        let _ = Entry::new(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
+        let _ = crate::app::store::entry(APP_SERVICE, &type_key).and_then(|e| e.delete_credential());
     }
 
     #[test]
     fn test_save_overwrite_password() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_overwrite_app";
         cleanup_test_entry(test_app);
         
@@ -673,7 +649,7 @@ mod tests {
 
     #[test]
     fn test_delete_also_removes_type_metadata() {
-        skip_if_no_keyring!();
+        fresh_store();
         let test_app = "test_delete_meta_app";
         cleanup_test_entry(test_app);
         

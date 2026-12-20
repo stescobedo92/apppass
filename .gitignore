@@ -19,3 +19,6 @@ Cargo.lock
 .idea/apppass.iml
 .idea/modules.xml
 ../.idea/
+
+# Password exports are plain text: never commit one by accident
+*.csv
