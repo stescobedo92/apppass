@@ -53,6 +53,17 @@ impl Sandbox {
             .expect("failed to execute apppass")
     }
 
+    /// Starts `apppass` without waiting for it, to run several at the same time.
+    fn spawn(&self, args: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_apppass"))
+            .args(args)
+            .env("APPPASS_TEST_STORE", self.dir.join("store"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to start apppass")
+    }
+
     fn stdout(&self, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.run(args).stdout).into_owned()
     }
@@ -624,4 +635,67 @@ fn a_password_that_version_1_stored_without_listing_can_be_adopted() {
 
     assert!(sandbox.run(&["--adopt", "aws,prod"]).status.success());
     assert!(sandbox.stdout(&["--list"]).contains("left-behind-by-1.x"));
+}
+
+// --- Several apppass processes working on the same vault ------------------------------------
+
+#[test]
+fn passwords_created_at_the_same_time_are_all_listed() {
+    const WRITERS: usize = 16;
+    for round in 0..6 {
+        let sandbox = Sandbox::new();
+        let names: Vec<String> = (0..WRITERS).map(|n| format!("parallel-{n}")).collect();
+
+        let writers: Vec<_> = names.iter().map(|name| sandbox.spawn(&["--app", name])).collect();
+        for mut writer in writers {
+            assert!(writer.wait().unwrap().success(), "round {round}: a writer failed");
+        }
+
+        let listed = sandbox.stdout(&["--list"]);
+        let missing: Vec<&String> = names.iter().filter(|name| !listed.contains(name.as_str())).collect();
+        assert!(missing.is_empty(), "round {round}: stored but not listed: {missing:?}");
+    }
+}
+
+#[test]
+fn creating_and_deleting_at_the_same_time_leaves_no_password_unlisted() {
+    for round in 0..4 {
+        let sandbox = Sandbox::new();
+        let names: Vec<String> = (0..10).map(|n| format!("entry-{n}")).collect();
+        for name in &names {
+            assert!(sandbox.run(&["--app", name]).status.success());
+        }
+
+        // Delete the first half while a second batch is being created.
+        let mut running: Vec<_> = names[..5].iter().map(|name| sandbox.spawn(&["--delete", name])).collect();
+        let created: Vec<String> = (0..5).map(|n| format!("late-{n}")).collect();
+        running.extend(created.iter().map(|name| sandbox.spawn(&["--app", name])));
+        for mut process in running {
+            assert!(process.wait().unwrap().success(), "round {round}: a process failed");
+        }
+
+        let report = sandbox.run(&["--doctor"]);
+        assert!(report.status.success(), "round {round}: {}", stdout_of(&report));
+        let listed = sandbox.stdout(&["--list"]);
+        for name in names[5..].iter().chain(&created) {
+            assert!(listed.contains(name.as_str()), "round {round}: {name} is not listed");
+        }
+        for name in &names[..5] {
+            assert!(!listed.contains(name.as_str()), "round {round}: {name} should be deleted");
+        }
+    }
+}
+
+#[test]
+fn only_one_of_several_simultaneous_creations_of_the_same_name_succeeds() {
+    for round in 0..4 {
+        let sandbox = Sandbox::new();
+
+        let creators: Vec<_> = (0..10).map(|_| sandbox.spawn(&["--app", "contested"])).collect();
+        let codes: Vec<Option<i32>> = creators.into_iter().map(|mut c| c.wait().unwrap().code()).collect();
+
+        let succeeded = codes.iter().filter(|code| **code == Some(0)).count();
+        let refused = codes.iter().filter(|code| **code == Some(4)).count();
+        assert_eq!((succeeded, refused), (1, 9), "round {round}: exit codes {codes:?}");
+    }
 }

@@ -22,6 +22,9 @@ pub enum AppError {
     File { path: String, source: std::io::Error },
     /// The index and the credential store disagree; `apppass --doctor` gives the details.
     Inconsistent(String),
+    /// Another apppass process kept the vault locked for too long.
+    #[cfg_attr(test, allow(dead_code))] // unit tests never wait for the lock
+    Busy,
 }
 
 /// Result of an apppass operation.
@@ -32,7 +35,7 @@ impl AppError {
     /// the argument parser.
     pub fn exit_code(&self) -> i32 {
         match self {
-            AppError::Store(_) | AppError::Inconsistent(_) => 1,
+            AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy => 1,
             AppError::NotFound(_) => 3,
             AppError::AlreadyExists(_) | AppError::Unlisted(_) => 4,
             AppError::InvalidInput(_) => 5,
@@ -57,6 +60,7 @@ impl fmt::Display for AppError {
                  run `apppass --adopt {name}` to list it"
             ),
             AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
+            AppError::Busy => write!(f, "another apppass process is using the vault; try again in a moment"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{path}': {source}"),
         }

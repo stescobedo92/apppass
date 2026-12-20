@@ -2,6 +2,8 @@
 name = "apppass"
 version = "0.2.0"
 edition = "2021"
+# File locking in the standard library (std::fs::File::try_lock) is stable since 1.89.
+rust-version = "1.89"
 authors = ["Sergio Triana Escobedo <stescobedo.31@gmail.com>"]
 license = "MIT OR Apache-2.0"
 description = "Generate secure passwords for your applications."

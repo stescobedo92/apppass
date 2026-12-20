@@ -33,30 +33,70 @@ fn read_secret(name: &str) -> AppResult<Option<String>> {
     }
 }
 
-/// Whether, and how, the vault has a password for an application.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Presence {
-    /// Nothing is stored under this name.
-    Absent,
-    /// The application is in the index.
-    Listed(Record),
-    /// A password is stored under this name but the index does not list it. This is what a
-    /// 1.x vault left behind for names it could not index (see [`adopt`]).
-    Unlisted,
+/// Stores `password` as the permanent password of a new application.
+///
+/// The check and the write are one transaction: of several processes creating the same name
+/// at the same time, exactly one succeeds.
+///
+/// # Errors
+///
+/// [`AppError::AlreadyExists`] if the application is listed; [`AppError::Unlisted`] if the
+/// credential store holds a password under that name that the vault does not list.
+pub fn create_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
+    create(name, password, kind, None)
 }
 
-/// Looks `name` up. A temporary password whose time is up is removed and reported as absent.
-pub fn presence(name: &str) -> AppResult<Presence> {
-    if let Some(record) = index::load()?.get(name).cloned() {
-        if record.is_expired(now()) {
-            return match delete_from_keyring(name) {
-                Ok(()) | Err(AppError::NotFound(_)) => Ok(Presence::Absent),
-                Err(other) => Err(other),
-            };
+/// Stores `password` as a temporary password, valid until `expires_at`, for a new application
+/// or in place of another temporary password. It never replaces a permanent password.
+pub fn create_temporary(name: &str, password: &str, expires_at: u64) -> AppResult<()> {
+    create(name, password, Kind::Temporary, Some(expires_at))
+}
+
+fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
+    check(name, password)?;
+    index::update(|index| {
+        match index.get(name) {
+            // A temporary password whose time is up no longer counts.
+            Some(existing) if existing.is_expired(now()) => {}
+            Some(existing) if kind == Kind::Temporary && existing.kind == Kind::Temporary => {}
+            Some(_) => return Err(AppError::AlreadyExists(name.to_string())),
+            None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
+            None => {}
         }
-        return Ok(Presence::Listed(record));
+        secret(name)?.set_password(password).map_err(AppError::Store)?;
+        index.upsert(Record { name: name.to_string(), kind, expires_at });
+        Ok(())
+    })
+}
+
+/// Replaces the password of an application that already has one, making it a permanent
+/// password of the given kind.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if the application has no password (or only an expired one).
+pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
+    check(name, password)?;
+    index::update(|index| {
+        let alive = match index.get(name) {
+            Some(existing) => !existing.is_expired(now()),
+            None => read_secret(name)?.is_some(),
+        };
+        if !alive {
+            return Err(AppError::NotFound(name.to_string()));
+        }
+        secret(name)?.set_password(password).map_err(AppError::Store)?;
+        index.upsert(Record { name: name.to_string(), kind, expires_at: None });
+        Ok(())
+    })
+}
+
+fn check(name: &str, password: &str) -> AppResult<()> {
+    names::validate(name)?;
+    if password.is_empty() {
+        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
     }
-    Ok(if read_secret(name)?.is_some() { Presence::Unlisted } else { Presence::Absent })
+    Ok(())
 }
 
 /// Stores `password` for `name` as a permanent password of the given kind, creating the entry
@@ -70,7 +110,9 @@ pub fn save_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
     put(name, password, kind, None)
 }
 
-/// Stores `password` for `name` as a temporary password that is valid until `expires_at`.
+/// Stores `password` for `name` as a temporary password that is valid until `expires_at`,
+/// whatever was there. A shorthand for the tests.
+#[cfg(test)]
 pub fn save_temporary(name: &str, password: &str, expires_at: u64) -> AppResult<()> {
     put(name, password, Kind::Temporary, Some(expires_at))
 }
@@ -87,11 +129,7 @@ pub fn save_to_keyring(name: &str, password: &str) -> AppResult<()> {
 }
 
 fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
-    names::validate(name)?;
-    if password.is_empty() {
-        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
-    }
-
+    check(name, password)?;
     index::update(|index| {
         // The index is loaded, and a 1.x vault migrated, before the password is written.
         // Written the other way round, a first password stored for an application called
@@ -130,12 +168,14 @@ pub fn get_from_keyring(name: &str) -> AppResult<String> {
 ///
 /// [`AppError::NotFound`] if the vault has neither a password nor a record for `name`.
 pub fn delete_from_keyring(name: &str) -> AppResult<()> {
-    let had_password = match secret(name)?.delete_credential() {
-        Ok(()) => true,
-        Err(KeyringError::NoEntry) => false,
-        Err(error) => return Err(AppError::Store(error)),
-    };
-    let had_record = index::update(|index| Ok(index.remove(name).is_some()))?;
+    let (had_password, had_record) = index::update(|index| {
+        let had_password = match secret(name)?.delete_credential() {
+            Ok(()) => true,
+            Err(KeyringError::NoEntry) => false,
+            Err(error) => return Err(AppError::Store(error)),
+        };
+        Ok((had_password, index.remove(name).is_some()))
+    })?;
 
     if had_password || had_record {
         Ok(())
@@ -252,14 +292,16 @@ pub fn purge_expired() -> usize {
 /// [`AppError::NotFound`] if nothing is stored under `name`; [`AppError::AlreadyExists`] if
 /// it is already listed.
 pub fn adopt(name: &str) -> AppResult<()> {
-    match presence(name)? {
-        Presence::Absent => Err(AppError::NotFound(name.to_string())),
-        Presence::Listed(_) => Err(AppError::AlreadyExists(name.to_string())),
-        Presence::Unlisted => index::update(|index| {
-            index.upsert(Record { name: name.to_string(), kind: Kind::Custom, expires_at: None });
-            Ok(())
-        }),
-    }
+    index::update(|index| {
+        if index.get(name).is_some() {
+            return Err(AppError::AlreadyExists(name.to_string()));
+        }
+        if read_secret(name)?.is_none() {
+            return Err(AppError::NotFound(name.to_string()));
+        }
+        index.upsert(Record { name: name.to_string(), kind: Kind::Custom, expires_at: None });
+        Ok(())
+    })
 }
 
 fn any_record(wanted: impl Fn(&Record) -> bool) -> bool {
@@ -409,6 +451,40 @@ mod tests {
         assert!(names().is_empty(), "a setting is not an application");
     }
 
+    // --- Creating and replacing check and write in one step ---------------------------------
+
+    #[test]
+    fn creating_fails_when_the_application_already_has_a_password() {
+        fresh_store();
+        create_password("gmail", "first", Kind::Auto).unwrap();
+
+        let again = create_password("gmail", "second", Kind::Auto);
+
+        assert!(matches!(again, Err(AppError::AlreadyExists(ref name)) if name == "gmail"), "got {again:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "first");
+    }
+
+    #[test]
+    fn replacing_requires_an_application_that_has_a_password() {
+        fresh_store();
+        save_temporary("expired", "x", 1).unwrap();
+
+        assert!(matches!(replace_password("nope", "x", Kind::Custom), Err(AppError::NotFound(_))));
+        assert!(matches!(replace_password("expired", "x", Kind::Custom), Err(AppError::NotFound(_))));
+        assert!(names().iter().all(|name| name != "nope"));
+    }
+
+    #[test]
+    fn replacing_changes_the_password_and_records_the_new_kind() {
+        fresh_store();
+        create_password("gmail", "generated", Kind::Auto).unwrap();
+
+        replace_password("gmail", "chosen", Kind::Custom).unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "chosen");
+        assert_eq!(record_of("gmail").unwrap().unwrap().kind, Kind::Custom);
+    }
+
     // --- Passwords and bookkeeping live in different namespaces -----------------------------
 
     #[test]
@@ -477,12 +553,14 @@ mod tests {
     // --- Passwords that exist but are not listed --------------------------------------------
 
     #[test]
-    fn a_password_that_is_not_listed_is_reported_as_such() {
+    fn a_password_that_is_not_listed_can_be_read_by_name_but_not_created_over() {
         fresh_store();
         store_secret_directly("orphan", "left behind");
 
-        assert_eq!(presence("orphan").unwrap(), Presence::Unlisted);
-        assert_eq!(get_from_keyring("orphan").unwrap(), "left behind", "it can still be read by name");
+        let created = create_password("orphan", "new", Kind::Auto);
+
+        assert!(matches!(created, Err(AppError::Unlisted(ref name)) if name == "orphan"), "got {created:?}");
+        assert_eq!(get_from_keyring("orphan").unwrap(), "left behind");
         assert!(names().is_empty());
     }
 
@@ -509,13 +587,29 @@ mod tests {
     // --- Temporary passwords ----------------------------------------------------------------
 
     #[test]
-    fn an_expired_temporary_password_is_absent_and_gets_removed() {
+    fn an_expired_temporary_password_does_not_block_creating_a_new_entry() {
         fresh_store();
         save_temporary("vpn", "temporary", 1).unwrap();
 
-        assert_eq!(presence("vpn").unwrap(), Presence::Absent);
-        assert!(memory::users_of(SECRET_SERVICE).is_empty());
-        assert!(names().is_empty());
+        create_password("vpn", "permanent", Kind::Auto).unwrap();
+
+        assert_eq!(get_from_keyring("vpn").unwrap(), "permanent");
+        assert_eq!(record_of("vpn").unwrap().unwrap().expires_at, None);
+    }
+
+    #[test]
+    fn a_temporary_password_replaces_another_temporary_one_but_never_a_permanent_one() {
+        fresh_store();
+        create_temporary("vpn", "first", now() + 600).unwrap();
+        save_password("gmail", "permanent", Kind::Custom).unwrap();
+
+        create_temporary("vpn", "second", now() + 600).unwrap();
+        let over_permanent = create_temporary("gmail", "temporary", now() + 600);
+
+        assert_eq!(get_from_keyring("vpn").unwrap(), "second");
+        assert!(matches!(over_permanent, Err(AppError::AlreadyExists(_))), "got {over_permanent:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "permanent");
+        assert_eq!(record_of("gmail").unwrap().unwrap().kind, Kind::Custom);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! application name. The two cannot collide, whatever an application is called.
 
 use crate::app::error::{AppError, AppResult};
-use crate::app::{store, META_SERVICE};
+use crate::app::{guard, store, META_SERVICE};
 use keyring::Error as KeyringError;
 use serde::{Deserialize, Serialize};
 
@@ -96,11 +96,33 @@ impl Index {
 /// the stored index is damaged or was written by a newer version. In neither case is
 /// anything modified.
 pub fn load() -> AppResult<Index> {
+    match read_stored()? {
+        // A single read is atomic in every credential store: no lock is needed.
+        Some(text) => parse(&text),
+        // There is no index yet. Finding out whether a 1.x vault must be migrated writes to
+        // the store, so it happens with the lock held.
+        None => {
+            let _lock = guard::acquire()?;
+            load_locked()
+        }
+    }
+}
+
+/// The index as stored, `None` if none has been written yet.
+fn read_stored() -> AppResult<Option<String>> {
     let entry = store::entry(META_SERVICE, INDEX_KEY).map_err(AppError::Store)?;
     match entry.get_password() {
-        Ok(text) => parse(&text),
-        Err(KeyringError::NoEntry) => legacy::migrate(),
+        Ok(text) => Ok(Some(text)),
+        Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+/// Reads the index, migrating a 1.x vault if there is one. The caller must hold the lock.
+fn load_locked() -> AppResult<Index> {
+    match read_stored()? {
+        Some(text) => parse(&text),
+        None => legacy::migrate(),
     }
 }
 
@@ -134,8 +156,14 @@ fn save(index: &Index) -> AppResult<()> {
 
 /// Loads the index, applies `change` and saves the result if it is different. If `change`
 /// fails, nothing is saved.
+///
+/// The whole sequence runs while holding the vault lock, so two processes can never both
+/// start from the same index and overwrite each other's change. `change` may read and write
+/// passwords (that is how a password and its record are kept consistent) but it must not
+/// call back into this module: the lock is not re-entrant.
 pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T> {
-    let before = load()?;
+    let _lock = guard::acquire()?;
+    let before = load_locked()?;
     let mut index = before.clone();
     let outcome = change(&mut index)?;
     if index != before {

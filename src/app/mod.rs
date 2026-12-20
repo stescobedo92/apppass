@@ -1,4 +1,5 @@
 pub mod error;
+pub mod guard;
 pub mod index;
 pub mod keyring;
 pub mod limits;

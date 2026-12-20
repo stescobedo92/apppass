@@ -35,6 +35,8 @@ winget install apppass
 
 ### **Cargo (Rust Package Manager)**
 
+Requires Rust 1.89 or newer.
+
 ```bash
 # Install with all features (default - includes CLI and TUI)
 $ cargo install apppass

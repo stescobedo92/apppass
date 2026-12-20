@@ -1,6 +1,8 @@
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::Kind;
-use crate::app::keyring::{self, delete_from_keyring, get_from_keyring, presence, save_password, Presence};
+use crate::app::keyring::{
+    self, create_password, delete_from_keyring, get_from_keyring, replace_password, save_password,
+};
 use crate::app::limits::{check_length, configured_length};
 use crate::app::passphrase::{self, Passphrase};
 use rand::distributions::Alphanumeric;
@@ -26,17 +28,6 @@ pub fn random_alphanumeric(length: usize) -> String {
     thread_rng().sample_iter(&Alphanumeric).take(length).map(char::from).collect()
 }
 
-/// Fails if a password is already stored for `app_name`: with [`AppError::AlreadyExists`]
-/// when the vault lists it, and with [`AppError::Unlisted`] when the credential store holds
-/// one that the vault does not list.
-pub fn ensure_absent(app_name: &str) -> AppResult<()> {
-    match presence(app_name)? {
-        Presence::Absent => Ok(()),
-        Presence::Listed(_) => Err(AppError::AlreadyExists(app_name.to_string())),
-        Presence::Unlisted => Err(AppError::Unlisted(app_name.to_string())),
-    }
-}
-
 /// Replaces the password of an existing application with a custom one.
 ///
 /// # Errors
@@ -44,11 +35,7 @@ pub fn ensure_absent(app_name: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
 pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
-    if new_password.is_empty() {
-        return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
-    }
-    get_from_keyring(app_name)?;
-    save_password(app_name, new_password, Kind::Custom)
+    replace_password(app_name, new_password, Kind::Custom)
 }
 
 /// Replaces the password of an existing application with a newly generated one and returns it.
@@ -58,11 +45,8 @@ pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
 pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppResult<String> {
-    let length = resolve_length(length)?;
-    get_from_keyring(app_name)?;
-
-    let new_password = random_alphanumeric(length);
-    save_password(app_name, &new_password, Kind::Auto)?;
+    let new_password = random_alphanumeric(resolve_length(length)?);
+    replace_password(app_name, &new_password, Kind::Auto)?;
     Ok(new_password)
 }
 
@@ -75,10 +59,7 @@ pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppR
 ///
 /// [`AppError::AlreadyExists`] if the application already has a password.
 pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<()> {
-    let length = resolve_length(length)?;
-    ensure_absent(app_name)?;
-
-    save_password(app_name, &random_alphanumeric(length), Kind::Auto)
+    create_password(app_name, &random_alphanumeric(resolve_length(length)?), Kind::Auto)
 }
 
 /// Deletes the password for the specified application from the keyring.
@@ -133,9 +114,7 @@ pub fn import_passwords(file_path: &str) -> AppResult<()> {
 pub fn generate_memorizable_password(app_name: &str, words: Option<usize>) -> AppResult<f64> {
     let words = words.unwrap_or(passphrase::DEFAULT_WORDS);
     let password = Passphrase::generate(words)?.to_string();
-    ensure_absent(app_name)?;
-
-    save_password(app_name, &password, Kind::Auto)?;
+    create_password(app_name, &password, Kind::Auto)?;
     Ok(passphrase::entropy_bits(words))
 }
 

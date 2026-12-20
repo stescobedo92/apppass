@@ -7,8 +7,7 @@
 //! timer: a command-line process exits long before any timer could fire.
 
 use crate::app::error::{AppError, AppResult};
-use crate::app::index::Kind;
-use crate::app::keyring::{now, presence, save_temporary, Presence};
+use crate::app::keyring::{create_temporary, now};
 use crate::app::limits::{check_length, check_ttl};
 use crate::app::password::random_alphanumeric;
 
@@ -27,24 +26,18 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResul
     })?;
 
     // A temporary password is deleted when it expires, so it must never take the place of a
-    // permanent one. Replacing another temporary password is fine.
-    match presence(app_name)? {
-        Presence::Listed(record) if record.kind != Kind::Temporary => {
-            return Err(AppError::AlreadyExists(app_name.to_string()));
-        }
-        Presence::Unlisted => return Err(AppError::Unlisted(app_name.to_string())),
-        Presence::Listed(_) | Presence::Absent => {}
-    }
-
+    // permanent one: `create_temporary` refuses to. Replacing another temporary one is fine.
     let otp = random_alphanumeric(length);
-    save_temporary(app_name, &otp, expires_at)?;
+    create_temporary(app_name, &otp, expires_at)?;
     Ok(otp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::keyring::{delete_from_keyring, get_from_keyring, purge_expired, record_of, save_to_keyring};
+    use crate::app::keyring::{
+        delete_from_keyring, get_from_keyring, purge_expired, record_of, save_temporary, save_to_keyring,
+    };
     use crate::app::SECRET_SERVICE;
 
     fn expiry_of(name: &str) -> Option<u64> {
