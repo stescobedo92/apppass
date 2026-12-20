@@ -104,6 +104,47 @@ pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()>
     )
 }
 
+/// Moves the password of `old` to the name `new` and sets it to `password`, as a permanent
+/// password of the given kind. With `old == new` this is [`replace_password`].
+///
+/// The new name is recorded and written before anything of the old one is removed, in one
+/// transaction: a rename that cannot be completed leaves the original untouched.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if `old` has no password; [`AppError::AlreadyExists`] or
+/// [`AppError::Unlisted`] if `new` is taken (a rename never takes over another application);
+/// [`AppError::InvalidInput`] if `new` is not a valid name.
+pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> AppResult<()> {
+    if old == new {
+        return replace_password(old, password, kind);
+    }
+    check(new, password)?;
+    index::update_then(
+        |index| {
+            if !index.get(old).is_some_and(|existing| !existing.is_expired(now())) {
+                return Err(AppError::NotFound(old.to_string()));
+            }
+            match index.get(new) {
+                Some(existing) if !existing.is_expired(now()) => return Err(AppError::AlreadyExists(new.to_string())),
+                None if read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
+                _ => {}
+            }
+            index.remove(old);
+            index.upsert(Record { name: new.to_string(), kind, expires_at: None });
+            Ok(())
+        },
+        || {
+            write_secret(new, password)?;
+            // The new name is complete. Whatever happens now, the password is not lost.
+            match secret(old)?.delete_credential() {
+                Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+                Err(error) => Err(AppError::Store(error)),
+            }
+        },
+    )
+}
+
 fn check(name: &str, password: &str) -> AppResult<()> {
     names::validate(name)?;
     if password.is_empty() {
@@ -560,6 +601,71 @@ mod tests {
 
         assert_eq!(names().len(), 200);
         assert!(diagnose().unwrap().iter().all(|(_, health)| matches!(health, Health::Ok)));
+    }
+
+    // --- Renaming ---------------------------------------------------------------------------
+
+    #[test]
+    fn renaming_moves_the_password_and_its_record_to_the_new_name() {
+        fresh_store();
+        save_password("old", "s3cret", Kind::Custom).unwrap();
+
+        rename_and_replace("old", "new", "s3cret", Kind::Custom).unwrap();
+
+        assert_eq!(names(), ["new"]);
+        assert_eq!(get_from_keyring("new").unwrap(), "s3cret");
+        assert_eq!(memory::users_of(SECRET_SERVICE), ["new"], "nothing is left under the old name");
+    }
+
+    #[test]
+    fn renaming_never_takes_over_a_name_that_is_in_use() {
+        fresh_store();
+        save_password("a", "password-of-A", Kind::Custom).unwrap();
+        save_password("b", "password-of-B", Kind::Custom).unwrap();
+        store_secret_directly("unlisted", "left behind");
+
+        assert!(matches!(rename_and_replace("a", "b", "x", Kind::Custom), Err(AppError::AlreadyExists(_))));
+        assert!(matches!(rename_and_replace("a", "unlisted", "x", Kind::Custom), Err(AppError::Unlisted(_))));
+
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+        assert_eq!(get_from_keyring("b").unwrap(), "password-of-B");
+        assert_eq!(get_from_keyring("unlisted").unwrap(), "left behind");
+    }
+
+    #[test]
+    fn a_rename_to_an_invalid_name_or_of_a_missing_application_changes_nothing() {
+        fresh_store();
+        save_password("a", "password-of-A", Kind::Custom).unwrap();
+
+        assert!(matches!(rename_and_replace("a", "a ", "x", Kind::Custom), Err(AppError::InvalidInput(_))));
+        assert!(matches!(rename_and_replace("nope", "new", "x", Kind::Custom), Err(AppError::NotFound(_))));
+
+        assert_eq!(names(), ["a"]);
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+    }
+
+    #[test]
+    fn a_rename_whose_password_the_store_rejects_keeps_the_original() {
+        fresh_store();
+        save_password("a", "password-of-A", Kind::Custom).unwrap();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+
+        let result = rename_and_replace("a", "b", &"x".repeat(2000), Kind::Custom);
+
+        assert!(matches!(result, Err(AppError::Store(_))), "got {result:?}");
+        assert_eq!(names(), ["a"]);
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+    }
+
+    #[test]
+    fn renaming_to_the_same_name_just_replaces_the_password() {
+        fresh_store();
+        save_password("a", "old", Kind::Auto).unwrap();
+
+        rename_and_replace("a", "a", "new", Kind::Custom).unwrap();
+
+        assert_eq!(get_from_keyring("a").unwrap(), "new");
+        assert_eq!(record_of("a").unwrap().unwrap().kind, Kind::Custom);
     }
 
     // --- Passwords and bookkeeping live in different namespaces -----------------------------

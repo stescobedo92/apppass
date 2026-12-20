@@ -1,7 +1,7 @@
 use crate::app::index::Kind;
 use crate::app::keyring::{
-    delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords, has_custom_passwords, records,
-    save_password, set_setting, PASSWORD_LENGTH_SETTING,
+    create_password, delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords,
+    has_custom_passwords, records, rename_and_replace, set_setting, PASSWORD_LENGTH_SETTING,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
@@ -41,6 +41,15 @@ pub enum Mode {
     Settings,
     /// Auto-lock (idle time after which the interface closes)
     AutoLock,
+}
+
+/// Something that destroys a password and therefore waits for an explicit "y".
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pending {
+    /// Delete the password of this application
+    Delete(String),
+    /// Replace the password of `from` with a newly generated one, under the name `to`
+    Regenerate { from: String, to: String },
 }
 
 /// Input field for forms
@@ -164,6 +173,8 @@ pub struct App {
     pub last_activity: Instant,
     /// Set when the interface closed because nobody was using it
     pub closed_for_inactivity: bool,
+    /// A destructive action that has been asked for and not yet confirmed
+    pub pending: Option<Pending>,
 }
 
 impl App {
@@ -189,6 +200,7 @@ impl App {
             auto_lock: crate::app::limits::configured_auto_lock(),
             last_activity: Instant::now(),
             closed_for_inactivity: false,
+            pending: None,
         }
     }
 
@@ -239,6 +251,17 @@ impl App {
     /// Handles keyboard input
     pub fn handle_key(&mut self, key: KeyEvent) -> io::Result<()> {
         self.last_activity = Instant::now();
+
+        // A destructive action waits for "y". Any other key cancels it, and that key is
+        // consumed: it must not also act on the screen underneath.
+        if let Some(pending) = self.pending.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm(pending),
+                _ => self.status_message = "Cancelled: nothing was changed".to_string(),
+            }
+            return Ok(());
+        }
+
         match self.mode {
             Mode::Menu => self.handle_menu_key(key),
             Mode::Create => self.handle_create_key(key),
@@ -254,6 +277,46 @@ impl App {
             Mode::Import => self.handle_import_key(key),
             Mode::Settings => self.handle_settings_key(key),
             Mode::AutoLock => self.handle_auto_lock_key(key),
+        }
+    }
+
+    /// Asks for confirmation of a destructive action. It is carried out by the next key
+    /// press, and only if that key is "y".
+    fn ask(&mut self, pending: Pending) {
+        self.status_message = match &pending {
+            Pending::Delete(name) => format!("Delete '{}'? Its password cannot be recovered. Press y to confirm", name),
+            Pending::Regenerate { from, .. } => {
+                format!("Generate a new password for '{}'? The current one will be lost. Press y to confirm", from)
+            }
+        };
+        self.pending = Some(pending);
+    }
+
+    /// Carries out a destructive action that has just been confirmed.
+    fn confirm(&mut self, pending: Pending) {
+        match pending {
+            Pending::Delete(name) => match delete_from_keyring(&name) {
+                Ok(_) => {
+                    self.status_message = format!("✓ Password deleted for '{}'", name);
+                    self.load_passwords();
+                }
+                Err(e) => self.status_message = format!("✗ Error: {}", e),
+            },
+            Pending::Regenerate { from, to } => {
+                let new_password = crate::app::password::random_alphanumeric(self.default_password_length);
+                match rename_and_replace(&from, &to, &new_password, Kind::Auto) {
+                    Ok(_) => {
+                        self.status_message = format!(
+                            "✓ Password updated for '{}' (regenerated with {} chars)",
+                            to, self.default_password_length
+                        );
+                        self.is_editing = false;
+                        self.app_name_input.clear();
+                        self.load_passwords_of(Kind::Auto);
+                    }
+                    Err(e) => self.status_message = format!("✗ Error: {}", e),
+                }
+            }
         }
     }
 
@@ -443,7 +506,9 @@ impl App {
             }
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() && !self.password_input.value.is_empty() {
-                    match save_password(
+                    // Creating never replaces: an existing application is changed from
+                    // "Update Custom Password".
+                    match create_password(
                         &self.app_name_input.value,
                         &self.password_input.value,
                         Kind::Custom,
@@ -620,31 +685,8 @@ impl App {
                             return Ok(());
                         }
                         
-                        // Generate new password with current default length
-                        let new_password = crate::app::password::random_alphanumeric(self.default_password_length);
-                        
-                        // If name changed, delete old entry
-                        if new_app_name != old_app_name {
-                            let _ = delete_from_keyring(&old_app_name);
-                        }
-                        
-                        // Save with new name and new password
-                        match save_password(&new_app_name, &new_password, Kind::Auto) {
-                            Ok(_) => {
-                                self.status_message = format!(
-                                    "✓ Password updated for '{}' (regenerated with {} chars)",
-                                    new_app_name,
-                                    self.default_password_length
-                                );
-                                self.is_editing = false;
-                                self.app_name_input.clear();
-                                self.load_passwords_of(Kind::Auto);  // Reload only auto passwords
-                                self.selected_list_item = 0;
-                            }
-                            Err(e) => {
-                                self.status_message = format!("✗ Error: {}", e);
-                            }
-                        }
+                        // Regenerating destroys the current password: ask first.
+                        self.ask(Pending::Regenerate { from: old_app_name, to: new_app_name });
                     }
                 }
             }
@@ -738,13 +780,9 @@ impl App {
                     let new_app_name = self.app_name_input.value.clone();
                     let new_password = self.password_input.value.clone();
                     
-                    // If name changed, delete old entry
-                    if new_app_name != old_app_name {
-                        let _ = delete_from_keyring(&old_app_name);
-                    }
-                    
-                    // Save with new values
-                    match save_password(&new_app_name, &new_password, Kind::Custom) {
+                    // Saved under the new name before anything of the old one is removed,
+                    // and never over another application.
+                    match rename_and_replace(&old_app_name, &new_app_name, &new_password, Kind::Custom) {
                         Ok(_) => {
                             self.status_message = format!("✓ Custom password updated for '{}'", new_app_name);
                             self.is_editing = false;
@@ -832,18 +870,7 @@ impl App {
             KeyCode::Enter => {
                 if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
                     let app_name = self.password_list[self.selected_list_item].app_name.clone();
-                    match delete_from_keyring(&app_name) {
-                        Ok(_) => {
-                            self.status_message = format!("✓ Password deleted for '{}'", app_name);
-                            self.load_passwords();  // Reload the list
-                            if self.selected_list_item >= self.password_list.len() && self.selected_list_item > 0 {
-                                self.selected_list_item -= 1;
-                            }
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
+                    self.ask(Pending::Delete(app_name));
                 }
             }
             KeyCode::Char('r') => {
@@ -1233,6 +1260,115 @@ mod tests {
 
         assert!(app.status_message.contains("between 8 and 128"), "status: {}", app.status_message);
         assert_eq!(app.default_password_length, 30);
+    }
+
+    // --- Nothing is destroyed without a confirmation ---------------------------------------
+
+    /// Opens a menu entry on a vault with two custom and one generated password.
+    fn app_with_three_entries(menu: usize) -> App {
+        let mut app = fresh_app();
+        crate::app::keyring::save_password("a", "password-of-A", Kind::Custom).unwrap();
+        crate::app::keyring::save_password("b", "password-of-B", Kind::Custom).unwrap();
+        crate::app::keyring::save_password("generated", "ORIGINAL-IN-USE", Kind::Auto).unwrap();
+        app.selected_menu = menu;
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn deleting_asks_first_and_any_other_key_cancels() {
+        let mut app = app_with_three_entries(5); // Delete Password
+
+        press(&mut app, KeyCode::Enter);
+        assert!(get_from_keyring("a").is_ok(), "one key press must not delete: {}", app.status_message);
+        assert!(app.status_message.contains("Delete 'a'?"), "status: {}", app.status_message);
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(get_from_keyring("a").is_ok());
+        assert!(app.status_message.contains("Cancelled"), "status: {}", app.status_message);
+
+        // The cancelled question is gone: a later "y" confirms nothing.
+        press(&mut app, KeyCode::Char('y'));
+        assert!(get_from_keyring("a").is_ok());
+    }
+
+    #[test]
+    fn deleting_happens_once_confirmed_with_y() {
+        let mut app = app_with_three_entries(5);
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'));
+
+        assert!(get_from_keyring("a").is_err());
+        assert!(get_from_keyring("b").is_ok(), "only the selected entry is deleted");
+    }
+
+    #[test]
+    fn regenerating_asks_first_because_the_current_password_is_lost() {
+        let mut app = app_with_three_entries(3); // Update Auto-generated Password
+
+        press(&mut app, KeyCode::Enter); // select "generated"
+        press(&mut app, KeyCode::Enter); // save
+        assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE", "status: {}", app.status_message);
+        assert!(app.status_message.contains("will be lost"), "status: {}", app.status_message);
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'));
+        assert_ne!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
+    }
+
+    #[test]
+    fn renaming_onto_an_existing_application_is_refused_and_both_keep_their_passwords() {
+        let mut app = app_with_three_entries(4); // Update Custom Password
+
+        press(&mut app, KeyCode::Enter); // edit "a"
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "b");
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+        assert_eq!(get_from_keyring("b").unwrap(), "password-of-B");
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_saved_does_not_lose_the_original() {
+        let mut app = app_with_three_entries(4);
+
+        press(&mut app, KeyCode::Enter); // edit "a"
+        type_text(&mut app, " "); // a name ending in a space is not valid
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.starts_with('✗'), "status: {}", app.status_message);
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A", "the original must still be there");
+    }
+
+    #[test]
+    fn renaming_moves_the_password_to_the_new_name() {
+        let mut app = app_with_three_entries(4);
+
+        press(&mut app, KeyCode::Enter); // edit "a"
+        type_text(&mut app, "-renamed");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(get_from_keyring("a-renamed").unwrap(), "password-of-A", "status: {}", app.status_message);
+        assert!(get_from_keyring("a").is_err());
+    }
+
+    #[test]
+    fn creating_a_custom_password_never_replaces_an_existing_application() {
+        let mut app = app_with_three_entries(1); // Create Custom Password
+        type_text(&mut app, "a");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "something-else");
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
     }
 
     // --- Text input works with any character ------------------------------------------------
