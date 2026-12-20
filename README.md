@@ -341,6 +341,80 @@ Features available in TUI:
 
 ---
 
+<a id="security-model"></a>
+## 🛡️ **Security Model**
+
+`apppass` does not encrypt anything itself and has no master password. It stores each password in
+the credential store of your operating system and relies on that store to protect it. Knowing
+exactly what that gives you, and what it does not, is the difference between using it well and
+trusting it with the wrong thing.
+
+### Where your passwords are
+
+| System | Store | Protected by |
+|---|---|---|
+| Windows | Credential Manager (generic credentials) | Your Windows account (DPAPI) |
+| macOS | Your login keychain | Your login password; unlocked while you are logged in |
+| Linux | The Secret Service (GNOME Keyring, KWallet, KeePassXC…) | Your login password; unlocked while you are logged in |
+
+Each password is one entry under the service `apppass`, named after the application. A second
+service, `apppass-meta`, holds the list of applications, the kind and expiry of each password and
+your settings. Nothing is written anywhere else: there is no database file, no configuration file
+and no log. `apppass` has no network code, no telemetry and no update check.
+
+### What this protects you from
+
+- **Someone who gets your disk but not your login**: a stolen or discarded computer, a backup of
+  the disk, another operating system booted on the same machine. The store is encrypted with keys
+  derived from your account.
+- **Other user accounts on the same computer**, provided they are not administrators.
+- **Someone looking at your screen or your shell history**: passwords are not accepted as
+  command-line arguments, are not printed unless you pass `--show`, are masked in the interactive
+  interface, and are copied to a clipboard that is cleared afterwards and marked so that clipboard
+  histories leave it out, where the system supports it.
+
+### What it does not protect you from
+
+- **Programs running as you.** This is the important one. Any program you run under your own
+  account can ask the credential store for the same entries, without a prompt on Windows and
+  Linux. On macOS the keychain may ask before a different program reads an entry, but do not
+  treat that as a barrier against software you chose to run. `apppass` keeps your passwords out
+  of files, screens and shell histories; it cannot keep them from malware in your own session.
+- **Someone at your unlocked session.** With no master password, whoever can type in your terminal
+  can run `apppass --get <app> --show`. Lock your screen. The auto-lock of the interactive
+  interface closes it when idle; it does not lock the store.
+- **Administrators** (`root`, or a Windows administrator), who can act as you.
+- **A roaming profile on Windows.** Credentials are saved with enterprise persistence, the only
+  mode the underlying library offers, so in a domain with roaming profiles they follow you to
+  other computers of that domain. On a personal computer nothing leaves the machine.
+- **Memory inspection.** Passwords held by the interactive interface are wiped when they are no
+  longer needed, but `apppass` does not lock its memory or disable core dumps, and copies made by
+  the terminal, the clipboard or the operating system are outside its control.
+
+### Things worth knowing
+
+- **An exported CSV file is plain text.** It is created readable only by you on macOS and Linux;
+  on Windows it gets the permissions of the folder you write it to. Keep it somewhere encrypted
+  and delete it when you are done.
+- **A temporary password expires for `apppass`, not for the store.** After its time is up
+  `apppass` refuses to return it and removes it the next time it runs. Nothing runs in the
+  background, so until then the entry is still in the credential store, where another program
+  could read it.
+- **Names are not secret in the same way.** The list of applications is kept in the same store as
+  the passwords, but it is what `apppass --list` prints.
+- **On Linux the passwords travel encrypted** between `apppass` and the Secret Service. A Secret
+  Service must be running: on a server without one, `apppass` reports an error instead of
+  falling back to a file.
+
+You can see the entries yourself with the tools of your system (`cmdkey /list` on Windows,
+Keychain Access on macOS, Seahorse or `secret-tool` on Linux), and check them with
+`apppass --doctor`.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
+---
+
+<a id="verifying-a-release"></a>
 ## 🔏 **Verifying a Release**
 
 Every archive attached to a release is built by the project's GitHub Actions workflow from the
