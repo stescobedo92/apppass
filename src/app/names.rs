@@ -16,8 +16,8 @@ pub fn validate(name: &str) -> AppResult<()> {
         "it cannot be empty".to_string()
     } else if name.chars().count() > MAX_NAME_CHARS {
         format!("it is longer than {MAX_NAME_CHARS} characters")
-    } else if name.chars().any(char::is_control) {
-        "it contains control characters".to_string()
+    } else if name.chars().any(crate::app::display::is_unsafe_to_print) {
+        "it contains control or text-direction characters".to_string()
     } else if name != name.trim() {
         "it starts or ends with white space".to_string()
     } else {
@@ -26,7 +26,7 @@ pub fn validate(name: &str) -> AppResult<()> {
 
     Err(AppError::InvalidInput(format!(
         "'{}' is not a valid application name: {problem}",
-        name.escape_default()
+        crate::app::display::printable(name)
     )))
 }
 
@@ -47,7 +47,8 @@ mod tests {
     #[test]
     fn empty_padded_overlong_and_control_character_names_are_rejected() {
         let too_long = "x".repeat(MAX_NAME_CHARS + 1);
-        for name in ["", " gmail", "gmail ", "\tgmail", "a\nb", "a\rb", "safe\x1b[2Kspoofed", "bell\x07", too_long.as_str()] {
+        for name in ["", " gmail", "gmail ", "\tgmail", "a\nb", "a\rb", "safe\x1b[2Kspoofed", "bell\x07", "c1\u{9b}2K",
+                     "gmail\u{202e}moc.live", too_long.as_str()] {
             assert!(matches!(validate(name), Err(AppError::InvalidInput(_))), "{name:?} should be rejected");
         }
     }

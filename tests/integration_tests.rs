@@ -874,3 +874,40 @@ fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
     assert!(get("site2").contains("Password:   spaced pass  "));
     assert!(get("site3").contains("Password: =cmd|calc"));
 }
+
+// --- Nothing printed can drive the terminal -----------------------------------------------------
+
+/// A name that clears the line, rewrites it and changes the window title when printed raw.
+const HOSTILE_NAME: &str = "safe\u{1b}[2K\u{1b}[1Gspoofed-line\u{1b}]0;pwned-title\u{7}";
+
+fn has_control_characters(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() && c != '\n' && c != '\r')
+}
+
+#[test]
+fn a_hostile_name_already_in_the_vault_is_printed_harmlessly() {
+    // A name like this cannot be created any more, but a 1.x vault may hold one.
+    let sandbox = Sandbox::new();
+    sandbox.store_directly("apppass", HOSTILE_NAME, "pw1");
+    assert!(sandbox.run(&["--adopt", HOSTILE_NAME]).status.success());
+
+    for args in [vec!["--list"], vec!["--doctor"], vec!["--get", HOSTILE_NAME], vec!["--delete", HOSTILE_NAME]] {
+        let output = sandbox.run(&args);
+        let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+        assert!(!has_control_characters(&stdout), "{args:?} printed control characters: {stdout:?}");
+        assert!(!has_control_characters(&stderr), "{args:?} printed control characters: {stderr:?}");
+    }
+}
+
+#[test]
+fn hostile_text_in_an_error_message_is_printed_harmlessly() {
+    let sandbox = Sandbox::new();
+
+    for args in [vec!["--get", HOSTILE_NAME], vec!["--app", HOSTILE_NAME], vec!["--import", HOSTILE_NAME],
+                 vec!["--app", "ok", "--length", HOSTILE_NAME], vec!["--otp", "ok", "--ttl", HOSTILE_NAME]] {
+        let output = sandbox.run(&args);
+        assert!(!output.status.success(), "{args:?} should fail");
+        let stderr = stderr_of(&output);
+        assert!(!has_control_characters(&stderr), "{args:?} printed control characters: {stderr:?}");
+    }
+}

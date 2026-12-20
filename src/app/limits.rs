@@ -1,6 +1,7 @@
 //! Limits for the values a user can choose, defined once for the command line, the
 //! interactive menu and the TUI.
 
+use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 
 /// Shortest password apppass generates.
@@ -32,7 +33,7 @@ pub fn check_length(length: usize) -> AppResult<usize> {
 /// error: a mistyped length must not silently become the default.
 pub fn parse_length(text: &str) -> AppResult<usize> {
     let length = text.parse::<usize>().map_err(|_| {
-        AppError::InvalidInput(format!("'{text}' is not a valid password length: expected a whole number"))
+        AppError::InvalidInput(format!("'{}' is not a valid password length: expected a whole number", printable(text)))
     })?;
     check_length(length)
 }
@@ -51,7 +52,10 @@ pub fn check_ttl(ttl: u64) -> AppResult<u64> {
 /// Parses a time-to-live in seconds typed by the user.
 pub fn parse_ttl(text: &str) -> AppResult<u64> {
     let ttl = text.parse::<u64>().map_err(|_| {
-        AppError::InvalidInput(format!("'{text}' is not a valid time-to-live: expected a whole number of seconds"))
+        AppError::InvalidInput(format!(
+            "'{}' is not a valid time-to-live: expected a whole number of seconds",
+            printable(text)
+        ))
     })?;
     check_ttl(ttl)
 }

@@ -21,6 +21,7 @@
 //! every name is checked against the vault, before a single password is written. A file with
 //! any problem imports nothing.
 
+use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::Kind;
 use crate::app::{keyring, names};
@@ -51,7 +52,8 @@ impl OnConflict {
             "skip" => Ok(OnConflict::Skip),
             "overwrite" => Ok(OnConflict::Overwrite),
             other => Err(AppError::InvalidInput(format!(
-                "'{other}' is not a way to resolve conflicts: use fail, skip or overwrite"
+                "'{}' is not a way to resolve conflicts: use fail, skip or overwrite",
+                printable(other)
             ))),
         }
     }
@@ -138,7 +140,7 @@ pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
         return Err(AppError::Inconsistent(format!(
             "nothing was exported: these applications are listed but have no password in the \
              credential store: {}. Run `apppass --doctor` to see and repair them",
-            without_password.join(", ")
+            without_password.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ")
         )));
     }
     if rows.is_empty() {
@@ -276,10 +278,10 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
     }
 
     if !problems.is_empty() {
-        let mut message = format!("'{path}' cannot be imported and nothing was changed:");
+        let mut message = format!("'{}' cannot be imported and nothing was changed:", printable(path));
         for problem in problems.iter().take(PROBLEMS_SHOWN) {
             message.push_str("\n  ");
-            message.push_str(problem);
+            message.push_str(&printable(problem));
         }
         if problems.len() > PROBLEMS_SHOWN {
             message.push_str(&format!("\n  ... and {} more", problems.len() - PROBLEMS_SHOWN));
@@ -324,7 +326,7 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict) -> AppResult<Import
             Err(error) => {
                 return Err(AppError::Inconsistent(format!(
                     "the import stopped at '{}' after {done} of {total} applications: {error}",
-                    row.name
+                    printable(&row.name)
                 )))
             }
         }

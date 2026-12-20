@@ -84,7 +84,10 @@ pub fn check_words(words: usize) -> AppResult<usize> {
 /// Parses a number of words typed by the user.
 pub fn parse_words(text: &str) -> AppResult<usize> {
     let words = text.parse::<usize>().map_err(|_| {
-        AppError::InvalidInput(format!("'{text}' is not a valid number of words: expected a whole number"))
+        AppError::InvalidInput(format!(
+            "'{}' is not a valid number of words: expected a whole number",
+            crate::app::display::printable(text)
+        ))
     })?;
     check_words(words)
 }

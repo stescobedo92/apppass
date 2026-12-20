@@ -3,6 +3,7 @@
 //! Every failure keeps its real cause, so that the message shown to the user and the process
 //! exit code say what actually happened.
 
+use crate::app::display::printable;
 use std::fmt;
 
 /// Everything that can go wrong in an apppass operation.
@@ -54,12 +55,13 @@ impl AppError {
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AppError::NotFound(name) => write!(f, "no password is stored for '{name}'"),
-            AppError::AlreadyExists(name) => write!(f, "a password already exists for '{name}'"),
+            AppError::NotFound(name) => write!(f, "no password is stored for '{}'", printable(name)),
+            AppError::AlreadyExists(name) => write!(f, "a password already exists for '{}'", printable(name)),
             AppError::Unlisted(name) => write!(
                 f,
-                "a password for '{name}' is in the credential store but is not listed; \
-                 run `apppass --adopt {name}` to list it"
+                "a password for '{0}' is in the credential store but is not listed; \
+                 run `apppass --adopt {0}` to list it",
+                printable(name)
             ),
             AppError::ImportConflicts(names) => write!(
                 f,
@@ -67,12 +69,12 @@ impl fmt::Display for AppError {
                  Use `--on-conflict skip` to keep the passwords in the vault or \
                  `--on-conflict overwrite` to replace them",
                 names.len(),
-                names.join(", ")
+                names.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ")
             ),
             AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
             AppError::Busy => write!(f, "another apppass process is using the vault; try again in a moment"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
-            AppError::File { path, source } => write!(f, "cannot access '{path}': {source}"),
+            AppError::File { path, source } => write!(f, "cannot access '{}': {source}", printable(path)),
         }
     }
 }

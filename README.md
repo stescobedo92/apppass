@@ -263,7 +263,13 @@ Auto-lock set to 60 seconds.
 ### 🏷️ **Application Names**
 
 An application can be called almost anything: spaces, commas and accents are fine. A name cannot be
-empty, start or end with white space, contain control characters or be longer than 128 characters.
+empty, start or end with white space, be longer than 128 characters, or contain control characters
+or the invisible characters that change the direction of text.
+
+Whatever `apppass` prints (names, file paths, error messages) has such characters made visible
+first, for example as `\u{1b}`, so that nothing stored in the vault can drive your terminal. A
+password is printed exactly when another program reads the output, and made safe when a terminal
+displays it.
 
 ### ⬆️ **Upgrading from 1.x**
 

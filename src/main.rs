@@ -10,6 +10,8 @@ mod ui;
 use clap::{Arg, ArgAction, Command};
 
 #[cfg(feature = "console")]
+use crate::app::display::{printable, secret_for_output};
+#[cfg(feature = "console")]
 use crate::app::error::{AppError, AppResult};
 #[cfg(feature = "console")]
 use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
@@ -276,6 +278,14 @@ fn prepare_vault() {
     crate::app::keyring::purge_expired();
 }
 
+/// A secret as it goes to standard output: exact for a program reading it, and with anything
+/// that could drive a terminal made visible when a terminal is showing it.
+#[cfg(feature = "console")]
+fn shown(secret: &str) -> std::borrow::Cow<'_, str> {
+    use std::io::IsTerminal;
+    secret_for_output(secret, std::io::stdout().is_terminal())
+}
+
 /// Prints every stored application with its password.
 #[cfg(feature = "console")]
 fn print_applications() -> AppResult<()> {
@@ -284,9 +294,9 @@ fn print_applications() -> AppResult<()> {
         println!("No applications stored.");
     }
     for (name, password) in applications {
-        println!("Application Name: {}", name);
+        println!("Application Name: {}", printable(&name));
         match password {
-            Some(password) => println!("Password: {}", password),
+            Some(password) => println!("Password: {}", shown(&password)),
             None => println!("Password: (missing from the credential store; run `apppass --doctor`)"),
         }
         println!();
@@ -301,7 +311,7 @@ fn print_applications() -> AppResult<()> {
 fn run_doctor(repair_requested: bool) -> AppResult<()> {
     if repair_requested {
         for name in repair()? {
-            println!("Removed '{}' from the list: no password was stored for it.", name);
+            println!("Removed '{}' from the list: no password was stored for it.", printable(&name));
         }
     }
 
@@ -314,18 +324,18 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
     let (mut missing, mut unreadable, mut weak) = (0, 0, 0);
     for (name, health) in &report {
         match health {
-            Health::Ok => println!("  ok          {}", name),
+            Health::Ok => println!("  ok          {}", printable(name)),
             Health::Weak(reason) => {
                 weak += 1;
-                println!("  weak        {}  ({})", name, reason);
+                println!("  weak        {}  ({})", printable(name), reason);
             }
             Health::Missing => {
                 missing += 1;
-                println!("  missing     {}  (listed, but no password is stored)", name);
+                println!("  missing     {}  (listed, but no password is stored)", printable(name));
             }
             Health::Unreadable(error) => {
                 unreadable += 1;
-                println!("  unreadable  {}  ({})", name, error);
+                println!("  unreadable  {}  ({})", printable(name), error);
             }
         }
     }
@@ -364,7 +374,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     if let Some(name) = apppass.get_one::<String>("app") {
         generate_save_safety_password(name, length)?;
-        println!("Password saved securely for '{}'.", name);
+        println!("Password saved securely for '{}'.", printable(name));
     }
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
@@ -373,7 +383,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     if let Some(name) = apppass.get_one::<String>("adopt") {
         adopt(name)?;
-        println!("'{}' is now listed.", name);
+        println!("'{}' is now listed.", printable(name));
     }
 
     if *apppass.get_one::<bool>("doctor").unwrap_or(&false) {
@@ -382,20 +392,20 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     if let Some(name) = apppass.get_one::<String>("get") {
         let password = get_password_for_specify_app(name)?;
-        println!("Application Name: {}", name);
-        println!("Password: {}", password);
+        println!("Application Name: {}", printable(name));
+        println!("Password: {}", shown(&password));
     }
 
     if let Some(name) = apppass.get_one::<String>("delete") {
         delete_password(name)?;
-        println!("Password for '{}' deleted successfully.", name);
+        println!("Password for '{}' deleted successfully.", printable(name));
     }
 
     // Update command - regenerates a new secure password
     if let Some(name) = apppass.get_one::<String>("update") {
         let new_password = update_password_regenerate(name, length)?;
-        println!("Password updated successfully for '{}'.", name);
-        println!("New Password: {}", new_password);
+        println!("Password updated successfully for '{}'.", printable(name));
+        println!("New Password: {}", shown(&new_password));
     }
 
     // Update custom command - uses user-provided password
@@ -406,7 +416,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             )
         })?;
         update_password(name, new_pass)?;
-        println!("Password updated successfully for '{}'.", name);
+        println!("Password updated successfully for '{}'.", printable(name));
     }
 
     if let Some(path) = apppass.get_one::<String>("export") {
@@ -425,12 +435,12 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         if *apppass.get_one::<bool>("dry-run").unwrap_or(&false) {
             let plan = plan_import(path)?;
             let (new, conflicting) = (plan.new_names(), plan.conflicting_names());
-            println!("'{}' is valid. Nothing was changed.", path);
+            println!("'{}' is valid. Nothing was changed.", printable(path));
             println!("  {} new: {}", new.len(), new.join(", "));
             println!("  {} already in the vault: {}", conflicting.len(), conflicting.join(", "));
         } else {
             let summary = import_passwords(path, on_conflict)?;
-            println!("Passwords imported from '{}': {}.", path, describe_import(&summary));
+            println!("Passwords imported from '{}': {}.", printable(path), describe_import(&summary));
         }
     }
 
@@ -441,8 +451,8 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         };
 
         let otp = generate_otp(name, ttl, length.unwrap_or_else(configured_length))?;
-        println!("Temporary password saved for '{}'", name);
-        println!("Temporary Password: {}", otp);
+        println!("Temporary password saved for '{}'", printable(name));
+        println!("Temporary Password: {}", shown(&otp));
         println!("It expires in {} seconds.", ttl);
         println!(
             "\nAfter that apppass no longer returns it, and removes it from the credential store the \
@@ -455,7 +465,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         let bits = generate_memorizable_password(name, words)?;
         println!(
             "Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy).",
-            name,
+            printable(name),
             words.unwrap_or(DEFAULT_WORDS),
             bits
         );
@@ -514,7 +524,7 @@ fn describe_export(path: &str, summary: &ExportSummary) -> String {
     if summary.exported == 0 {
         format!("Nothing to export{left_out}: no file was written.")
     } else {
-        format!("{} passwords exported to '{}'{left_out}.", summary.exported, path)
+        format!("{} passwords exported to '{}'{left_out}.", summary.exported, printable(path))
     }
 }
 
@@ -609,7 +619,7 @@ fn run_interactive_console() {
                 };
 
                 match generate_save_safety_password(&app_name, length) {
-                    Ok(_) => println!("✓ Password saved for '{}'", app_name),
+                    Ok(_) => println!("✓ Password saved for '{}'", printable(&app_name)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }
@@ -627,7 +637,7 @@ fn run_interactive_console() {
                 }
                 
                 match crate::app::keyring::save_password(&app_name, &password, crate::app::index::Kind::Custom) {
-                    Ok(_) => println!("✓ Custom password saved for '{}'", app_name),
+                    Ok(_) => println!("✓ Custom password saved for '{}'", printable(&app_name)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }
@@ -649,8 +659,8 @@ fn run_interactive_console() {
                 let app_name = prompt("Application name: ");
                 match get_password_for_specify_app(&app_name) {
                     Ok(password) => {
-                        println!("Application: {}", app_name);
-                        println!("Password: {}", password);
+                        println!("Application: {}", printable(&app_name));
+                        println!("Password: {}", shown(&password));
                     }
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -672,8 +682,8 @@ fn run_interactive_console() {
 
                 match update_password_regenerate(&app_name, length) {
                     Ok(new_password) => {
-                        println!("✓ Password updated for '{}'", app_name);
-                        println!("New Password: {}", new_password);
+                        println!("✓ Password updated for '{}'", printable(&app_name));
+                        println!("New Password: {}", shown(&new_password));
                     }
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -691,7 +701,7 @@ fn run_interactive_console() {
                 }
                 
                 match update_password(&app_name, &password) {
-                    Ok(_) => println!("✓ Password updated for '{}'", app_name),
+                    Ok(_) => println!("✓ Password updated for '{}'", printable(&app_name)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }
@@ -701,11 +711,11 @@ fn run_interactive_console() {
                     continue;
                 }
                 let app_name = prompt("Application name to delete: ");
-                let confirm = prompt(&format!("Delete '{}'? (y/N): ", app_name));
+                let confirm = prompt(&format!("Delete '{}'? (y/N): ", printable(&app_name)));
                 
                 if confirm.to_lowercase() == "y" {
                     match delete_password(&app_name) {
-                        Ok(_) => println!("✓ Password deleted for '{}'", app_name),
+                        Ok(_) => println!("✓ Password deleted for '{}'", printable(&app_name)),
                         Err(e) => println!("✗ Error: {}", e),
                     }
                 } else {
@@ -725,8 +735,8 @@ fn run_interactive_console() {
 
                 match generate_otp(&app_name, ttl, configured_length()) {
                     Ok(otp) => {
-                        println!("✓ Temporary password saved for '{}'", app_name);
-                        println!("Password: {}", otp);
+                        println!("✓ Temporary password saved for '{}'", printable(&app_name));
+                        println!("Password: {}", shown(&otp));
                         println!("It expires in {} seconds.", ttl);
                     }
                     Err(e) => println!("✗ Error: {}", e),
@@ -737,7 +747,7 @@ fn run_interactive_console() {
                 match generate_memorizable_password(&app_name, None) {
                     Ok(bits) => println!(
                         "✓ Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy)",
-                        app_name, DEFAULT_WORDS, bits
+                        printable(&app_name), DEFAULT_WORDS, bits
                     ),
                     Err(e) => println!("✗ Error: {}", e),
                 }
@@ -761,7 +771,7 @@ fn run_interactive_console() {
             "11" => {
                 let path = prompt("Import file path: ");
                 match import_passwords(&path, OnConflict::Fail) {
-                    Ok(summary) => println!("✓ Imported from '{}': {}", path, describe_import(&summary)),
+                    Ok(summary) => println!("✓ Imported from '{}': {}", printable(&path), describe_import(&summary)),
                     Err(e) => println!("✗ Error: {}", e),
                 }
             }

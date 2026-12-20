@@ -307,7 +307,10 @@ pub fn purge_expired() -> usize {
     for record in index.records().iter().filter(|record| record.is_expired(now)) {
         match delete_from_keyring(&record.name) {
             Ok(()) => removed += 1,
-            Err(error) => eprintln!("Warning: could not remove the expired password '{}': {error}", record.name),
+            Err(error) => eprintln!(
+                "Warning: could not remove the expired password '{}': {error}",
+                crate::app::display::printable(&record.name)
+            ),
         }
     }
     removed
