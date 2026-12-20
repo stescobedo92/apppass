@@ -1262,6 +1262,38 @@ mod tests {
         assert_eq!(app.default_password_length, 30);
     }
 
+    // --- What the screen shows ---------------------------------------------------------------
+
+    /// The interface drawn on an 110x40 screen, one string per row.
+    fn screen(app: &App) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        terminal.draw(|frame| crate::ui::ui_render::render(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn row_of<'a>(rows: &'a [String], text: &str) -> &'a str {
+        rows.iter().find(|row| row.contains(text)).unwrap_or_else(|| panic!("no row shows {text:?}"))
+    }
+
+    #[test]
+    fn the_list_does_not_reveal_how_long_each_password_is() {
+        let mut app = fresh_app();
+        crate::app::keyring::save_password("short-one", "12345", Kind::Custom).unwrap();
+        crate::app::keyring::save_password("long-one", &"x".repeat(30), Kind::Custom).unwrap();
+        app.selected_menu = 2; // List All Passwords
+        press(&mut app, KeyCode::Enter);
+
+        let rows = screen(&app);
+
+        let mask = |name: &str| row_of(&rows, name).matches('*').count();
+        assert!(mask("short-one") > 0, "passwords are masked");
+        assert_eq!(mask("short-one"), mask("long-one"), "the mask must not depend on the password");
+    }
+
     // --- Nothing is destroyed without a confirmation ---------------------------------------
 
     /// Opens a menu entry on a vault with two custom and one generated password.

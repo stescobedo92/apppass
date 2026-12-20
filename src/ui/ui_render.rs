@@ -7,6 +7,9 @@ use ratatui::{
     Frame,
 };
 
+/// Shown in place of a password. Its length says nothing about the password.
+const PASSWORD_MASK: &str = "********";
+
 /// Main render function
 pub fn render(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -439,8 +442,9 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            let masked_pwd = "*".repeat(entry.password.len().min(20));
-            ListItem::new(format!("  {} - {}", entry.app_name, masked_pwd)).style(style)
+            // The same mask for every entry: a mask as long as the password would tell an
+            // onlooker which passwords are short.
+            ListItem::new(format!("  {} - {}", entry.app_name, PASSWORD_MASK)).style(style)
         })
         .collect();
 
