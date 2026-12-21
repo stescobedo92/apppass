@@ -293,19 +293,40 @@ pub(super) fn describe_record(record: &Record) -> String {
     lines.join("\n")
 }
 
-/// Shown after every export that wrote a file. It says who can read the file, which depends on
-/// the platform: only Unix lets the file be created private regardless of where it is.
-#[cfg(unix)]
-pub(super) const PLAIN_TEXT_WARNING: &str =
-    "Warning: the exported file holds your passwords in plain text. It was created \
-                                  readable only by you; keep it that way and delete it when you no longer need it.";
+/// What to keep in mind about a file that was just exported: who can read it, which
+/// depends on how it was written and on whether it could be made private.
+pub(super) fn export_warning(summary: &ExportSummary) -> &'static str {
+    match (summary.encrypted, summary.private) {
+        (true, _) => {
+            "The file is encrypted with your passphrase. Without the passphrase it cannot be read by anyone, \
+             you included: there is no way to recover it."
+        }
+        (false, true) => {
+            "Warning: the exported file holds your passwords in plain text. It was created readable only by \
+             you; keep it that way and delete it when you no longer need it. `--encrypt` writes it encrypted."
+        }
+        (false, false) => {
+            "Warning: the exported file holds your passwords in plain text, and it could not be made readable \
+             only by you: it has the permissions of the folder it was written to, so everyone who can read \
+             that folder can read your passwords. Move it somewhere only you can open and delete it when you \
+             no longer need it. `--encrypt` writes it encrypted."
+        }
+    }
+}
 
-#[cfg(not(unix))]
-pub(super) const PLAIN_TEXT_WARNING: &str =
-    "Warning: the exported file holds your passwords in plain text. It has the \
-                                  permissions of the folder it was written to, so everyone who can read that folder \
-                                  can read your passwords. Keep it in a folder only you can open and delete it when \
-                                  you no longer need it.";
+/// Reads the passphrase of a file that is being imported: at a hidden prompt, or from
+/// standard input when that is not a terminal.
+pub(super) fn read_passphrase(prompt: &str) -> AppResult<String> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password(format!("{prompt}: "))
+            .map_err(|error| AppError::file("the terminal", error));
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).map_err(|error| AppError::file("standard input", error))?;
+    let passphrase = line.strip_suffix('\n').unwrap_or(&line);
+    Ok(passphrase.strip_suffix('\r').unwrap_or(passphrase).to_string())
+}
 
 /// Says what an export did, including when it wrote no file.
 pub(super) fn describe_export(path: &str, summary: &ExportSummary) -> String {
@@ -316,11 +337,21 @@ pub(super) fn describe_export(path: &str, summary: &ExportSummary) -> String {
     if summary.exported == 0 {
         format!("Nothing to export{left_out}: no file was written.")
     } else {
-        format!("{} passwords exported to '{}'{left_out}.", summary.exported, printable(path))
+        format!(
+            "{} passwords exported to '{}'{}{left_out}.",
+            summary.exported,
+            printable(path),
+            if summary.encrypted { ", encrypted" } else { "" }
+        )
     }
 }
 
 /// "2 created, 1 replaced, 0 skipped"
 pub(super) fn describe_import(summary: &ImportSummary) -> String {
-    format!("{} created, {} replaced, {} skipped", summary.created, summary.replaced, summary.skipped)
+    let mut described =
+        format!("{} created, {} replaced, {} skipped", summary.created, summary.replaced, summary.skipped);
+    if summary.without_password > 0 {
+        described.push_str(&format!(" ({} without a password left out)", summary.without_password));
+    }
+    described
 }

@@ -37,6 +37,11 @@ arboard = { version = "3.7.0", default-features = false }
 # The hidden password prompt of the command line; a TUI-only build does not need it.
 rpassword = { version = "7.5.5", optional = true }
 zeroize = "1"
+# Encryption with a password: an encrypted export and, with a master password, the vault.
+# Argon2id turns the password into a key and XChaCha20-Poly1305 encrypts with it. Only what
+# is used is built: no password-hash strings, and the random numbers come from `rand`.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 
 [target.'cfg(windows)'.dependencies]
 # One call (SetHandleInformation) that the standard library does not expose; see

@@ -85,8 +85,8 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Delete => "↑↓: Navigate | Enter: Delete | r: Refresh | Esc: Back",
         Mode::GenerateOTP => "Tab: Switch Field | Enter: Generate | Esc: Back",
         Mode::Memorizable => "Enter: Generate | Esc: Back",
-        Mode::Export => "Enter: Export | Esc: Back",
-        Mode::Import => "Enter: Import | Esc: Back",
+        Mode::Export => "Tab: Switch Field | F2: Show/Hide | Enter: Export | Esc: Back",
+        Mode::Import => "Tab: Switch Field | F2: Show/Hide | Enter: Import | Esc: Back",
         Mode::Settings => "Enter: Save | Esc: Cancel",
         Mode::AutoLock => "Enter: Save | Esc: Cancel",
         Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
@@ -1046,76 +1046,82 @@ fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
 
 /// Renders the export passwords form
 fn render_export(f: &mut Frame, area: Rect, app: &App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
-        .margin(2)
-        .split(area);
-
-    let file_path_input = Paragraph::new(app.app_name_input.value.as_str())
-        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(Block::default().title("File Path (e.g., passwords.csv)").borders(Borders::ALL));
-    f.render_widget(file_path_input, chunks[0]);
-
-    // Info section
-    let info_text = "ℹ️  Export Passwords to CSV\n\
-                     Writes every permanent password to a new CSV file, in PLAIN TEXT.\n\
-                     The file must not exist yet. Keep it safe and delete it afterwards.";
-    let info = Paragraph::new(info_text)
-        .style(Style::default().fg(Color::Cyan))
-        .block(Block::default().borders(Borders::ALL).title("Info"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(info, chunks[1]);
-
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
-
-    // Set cursor position
-    let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
-    let cursor_y = chunks[0].y + 1;
-    f.set_cursor_position((cursor_x, cursor_y));
+    render_file_form(
+        f,
+        area,
+        app,
+        "Passphrase (leave it empty for a plain-text file; F2: show/hide)",
+        "ℹ️  Export Passwords\n\
+         Writes every permanent password to a new file, which must not exist yet.\n\
+         With a passphrase the file is encrypted; without one it is CSV in PLAIN TEXT:\n\
+         keep that one safe and delete it afterwards.",
+    );
 }
 
 /// Renders the import passwords form
 fn render_import(f: &mut Frame, area: Rect, app: &App) {
+    render_file_form(
+        f,
+        area,
+        app,
+        "Passphrase (only for an encrypted file; F2: show/hide)",
+        "ℹ️  Import Passwords\n\
+         Reads a file exported by apppass, plain or encrypted, or by another password\n\
+         manager or browser. Applications that already exist are never replaced from here.",
+    );
+}
+
+/// Renders what the export and import forms share: the path of the file, a passphrase that
+/// is masked as it is typed, an explanation and the status.
+fn render_file_form(f: &mut Frame, area: Rect, app: &App, passphrase_title: &str, info_text: &str) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
-        .margin(2)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(6),
+            Constraint::Length(4),
+            Constraint::Min(0),
+        ])
+        .margin(1)
         .split(area);
+    let style_of = |field: usize| {
+        if app.active_input == field {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
 
     let file_path_input = Paragraph::new(app.app_name_input.value.as_str())
-        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .style(style_of(0))
         .block(Block::default().title("File Path (e.g., passwords.csv)").borders(Borders::ALL));
     f.render_widget(file_path_input, chunks[0]);
 
-    // Info section
-    let info_text = "ℹ️  Import Passwords from CSV\n\
-                     Imports passwords from a CSV file into the keyring.\n\
-                     Example: Enter 'my_passwords.csv' to import from that file.";
+    let passphrase_input = Paragraph::new(typed_password(app))
+        .style(style_of(1))
+        .block(Block::default().title(passphrase_title).borders(Borders::ALL));
+    f.render_widget(passphrase_input, chunks[1]);
+
     let info = Paragraph::new(info_text)
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
-    f.render_widget(info, chunks[1]);
+    f.render_widget(info, chunks[2]);
 
-    // Status message
     if !app.status_message.is_empty() {
         let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
+            .block(Block::default().borders(Borders::ALL).title("Status"))
+            .wrap(Wrap { trim: false });
+        f.render_widget(status, chunks[3]);
     }
 
-    // Set cursor position
-    let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
-    let cursor_y = chunks[0].y + 1;
-    f.set_cursor_position((cursor_x, cursor_y));
+    let (field, column) = if app.active_input == 1 {
+        (chunks[1], typed_password_cursor(app))
+    } else {
+        (chunks[0], app.app_name_input.cursor_column())
+    };
+    f.set_cursor_position((field.x + column.min(field.width.saturating_sub(2)) + 1, field.y + 1));
 }

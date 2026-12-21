@@ -179,7 +179,7 @@ pub fn command() -> Command {
             Arg::new("export")
                 .long("export")
                 .action(ArgAction::Set)
-                .help("Export passwords to a CSV file, in plain text"),
+                .help("Export passwords to a CSV file: in plain text, or encrypted with --encrypt"),
         )
         .arg(
             Arg::new("force")
@@ -189,10 +189,24 @@ pub fn command() -> Command {
                 .help("With --export: replace the file if it already exists"),
         )
         .arg(
+            Arg::new("encrypt")
+                .long("encrypt")
+                .action(ArgAction::SetTrue)
+                .requires("export")
+                .help("With --export: encrypt the file with a passphrase, typed at a hidden prompt or read from standard input"),
+        )
+        .arg(
+            Arg::new("encrypted")
+                .long("encrypted")
+                .action(ArgAction::SetTrue)
+                .requires("import")
+                .help("With --import: refuse a file that is not encrypted, so that only one written with the passphrase is accepted"),
+        )
+        .arg(
             Arg::new("import")
                 .long("import")
                 .action(ArgAction::Set)
-                .help("Import passwords from CSV"),
+                .help("Import passwords from a file exported by apppass (plain or encrypted) or by another password manager or browser"),
         )
         .arg(
             Arg::new("on-conflict")

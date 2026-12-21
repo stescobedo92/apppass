@@ -867,11 +867,62 @@ fn an_export_warns_that_the_file_is_plain_text() {
     assert!(stdout_of(&output).contains("1 passwords exported"), "{}", stdout_of(&output));
     let warning = stderr_of(&output);
     assert!(warning.contains("plain text"), "{warning}");
-    // The warning must say who can read the file, and that differs between platforms.
-    #[cfg(unix)]
+    // The warning says who can read the file, and the file was created so that only its
+    // owner can.
     assert!(warning.contains("readable only by you"), "{warning}");
-    #[cfg(not(unix))]
-    assert!(warning.contains("permissions of the folder"), "{warning}");
+}
+
+/// Who can do what with `path`, as Windows itself describes it: the part of its security
+/// descriptor after "D:". Asked of PowerShell, not of the tool the program uses to set it.
+#[cfg(windows)]
+fn windows_access_list(path: &str) -> String {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let powershell = format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+    // A method of .NET rather than the Get-Acl command, which needs a module to be loaded.
+    let script = format!(
+        "[System.IO.File]::GetAccessControl('{}').GetSecurityDescriptorSddlForm('Access')",
+        path.replace('\'', "''")
+    );
+    let output =
+        Command::new(powershell).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+    let sddl = stdout_of(&output);
+    sddl.trim().split_once("D:").unwrap_or_else(|| panic!("no access list in {sddl:?}")).1.to_string()
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_an_exported_file_can_be_opened_by_its_owner_alone() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    for (file, arguments) in [("plain.csv", vec![]), ("replaced.csv", vec!["--force"])] {
+        let file = sandbox.file(file);
+        if !arguments.is_empty() {
+            std::fs::write(&file, "something that was there, with the permissions of the folder").unwrap();
+        }
+        let output = sandbox.run(&[&["--export", &file], arguments.as_slice()].concat());
+        assert!(output.status.success(), "stderr={}", stderr_of(&output));
+
+        // "P": what the folder grants is not inherited. One entry: everything ("FA"), for
+        // the owner ("OW"). Nothing for anybody else.
+        let access = windows_access_list(&file);
+        let (flags, entries) = access.split_once('(').unwrap_or_else(|| panic!("no entries in {access:?}"));
+        assert!(flags.contains('P'), "{access}");
+        assert_eq!(format!("({entries}"), "(A;;FA;;;OW)", "{access}");
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with("application,password"), "and its owner reads it");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_an_encrypted_export_is_private_too() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let file = sandbox.file("vault.apppass");
+
+    assert!(sandbox.run_with_input(&["--export", &file, "--encrypt"], PASSPHRASE).status.success());
+
+    assert!(windows_access_list(&file).ends_with("(A;;FA;;;OW)"), "{}", windows_access_list(&file));
 }
 
 #[test]
@@ -1450,6 +1501,261 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--rollback", "gmail"]).status.success());
     assert_eq!(sandbox.password_of("gmail").as_deref(), Some(first.as_str()));
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
+}
+
+// --- Encrypted exports ---------------------------------------------------------------------
+
+const PASSPHRASE: &str = "correct horse battery\n";
+
+/// A vault with "gmail" in it, exported encrypted. Returns the sandbox, the file and the password.
+fn vault_exported_encrypted() -> (Sandbox, String, String) {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "me@example.com"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+    let file = sandbox.file("vault.apppass");
+    let exported = sandbox.run_with_input(&["--export", &file, "--encrypt"], PASSPHRASE);
+    assert!(exported.status.success(), "stderr={}", stderr_of(&exported));
+    (sandbox, file, password)
+}
+
+#[test]
+fn an_encrypted_export_shows_nothing_of_the_vault_and_imports_back_with_its_passphrase() {
+    let (_origin, file, password) = vault_exported_encrypted();
+    let destination = Sandbox::new();
+
+    let content = std::fs::read_to_string(&file).unwrap();
+    assert!(content.starts_with("apppass encrypted export 1\n"), "{content}");
+    for secret in [password.as_str(), "gmail", "me@example.com"] {
+        assert!(!content.contains(secret), "'{secret}' can be read in the file");
+    }
+
+    let imported = destination.run_with_input(&["--import", &file], PASSPHRASE);
+
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    assert_eq!(destination.password_of("gmail").as_deref(), Some(password.as_str()));
+    assert!(destination.stdout(&["--info", "gmail"]).contains("me@example.com"));
+}
+
+#[test]
+fn an_encrypted_export_says_that_it_is_encrypted_instead_of_warning_about_plain_text() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let encrypted = sandbox.run_with_input(&["--export", &sandbox.file("a"), "--encrypt"], PASSPHRASE);
+    let plain = sandbox.run(&["--export", &sandbox.file("b")]);
+
+    assert!(stdout_of(&encrypted).contains("encrypted") && !stderr_of(&encrypted).contains("plain text"));
+    assert!(stderr_of(&plain).contains("plain text"));
+}
+
+#[test]
+fn an_encrypted_export_does_not_open_with_another_passphrase() {
+    let (_origin, file, _) = vault_exported_encrypted();
+    let destination = Sandbox::new();
+
+    let refused = destination.run_with_input(&["--import", &file], "another horse battery\n");
+
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("passphrase"), "{}", stderr_of(&refused));
+    assert_eq!(destination.stdout(&["--list"]), "", "nothing was imported");
+}
+
+#[test]
+fn an_encrypted_export_that_was_changed_is_refused() {
+    let (_origin, file, _) = vault_exported_encrypted();
+    let content = std::fs::read_to_string(&file).unwrap();
+    let body_starts = content.find("\n\n").unwrap() + 2;
+    let mut changed = content.into_bytes();
+    changed[body_starts + 40] = if changed[body_starts + 40] == b'A' { b'B' } else { b'A' };
+    std::fs::write(&file, changed).unwrap();
+    let destination = Sandbox::new();
+
+    let refused = destination.run_with_input(&["--import", &file], PASSPHRASE);
+
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert_eq!(destination.stdout(&["--list"]), "");
+}
+
+#[test]
+fn a_passphrase_too_short_to_protect_an_export_is_refused_and_no_file_is_written() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let file = sandbox.file("vault.apppass");
+
+    let refused = sandbox.run_with_input(&["--export", &file, "--encrypt"], "short\n");
+
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(!std::path::Path::new(&file).exists());
+}
+
+#[test]
+fn a_dry_run_reads_an_encrypted_file_too() {
+    let (_origin, file, _) = vault_exported_encrypted();
+    let destination = Sandbox::new();
+
+    let planned = destination.run_with_input(&["--import", &file, "--dry-run"], PASSPHRASE);
+
+    assert!(planned.status.success(), "stderr={}", stderr_of(&planned));
+    assert!(stdout_of(&planned).contains("1 new: gmail"), "{}", stdout_of(&planned));
+    assert_eq!(destination.stdout(&["--list"]), "");
+}
+
+#[test]
+fn an_import_can_demand_an_encrypted_file() {
+    let (_origin, encrypted, password) = vault_exported_encrypted();
+    let destination = Sandbox::new();
+    let plain = destination.file("planted.csv");
+    std::fs::write(&plain, "application,password\r\ngmail,planted\r\n").unwrap();
+
+    // A plain file where an encrypted one was expected: refused, whatever passphrase comes with it.
+    let refused = destination.run_with_input(&["--import", &plain, "--encrypted"], PASSPHRASE);
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("not encrypted"), "{}", stderr_of(&refused));
+    assert_eq!(destination.stdout(&["--list"]), "", "nothing was imported");
+
+    let accepted = destination.run_with_input(&["--import", &encrypted, "--encrypted"], PASSPHRASE);
+    assert!(accepted.status.success(), "stderr={}", stderr_of(&accepted));
+    assert_eq!(destination.password_of("gmail").as_deref(), Some(password.as_str()));
+}
+
+#[test]
+fn an_import_of_a_plain_file_says_that_it_was_not_encrypted() {
+    let sandbox = Sandbox::new();
+    let plain = sandbox.file("plain.csv");
+    std::fs::write(&plain, "application,password\r\ngmail,s3cret\r\n").unwrap();
+
+    let imported = sandbox.run(&["--import", &plain]);
+
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    assert!(stdout_of(&imported).contains("not encrypted"), "{}", stdout_of(&imported));
+}
+
+// --- Importing what other password managers export ----------------------------------------
+
+/// Imports `content` as a file into a new vault and returns the vault and what was printed.
+fn imported(content: &str) -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("export.csv");
+    std::fs::write(&file, content).unwrap();
+    let output = sandbox.run(&["--import", &file]);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    (sandbox, stdout_of(&output))
+}
+
+fn listed(sandbox: &Sandbox) -> Vec<String> {
+    sandbox.stdout(&["--list"]).lines().map(String::from).collect()
+}
+
+#[test]
+fn a_bitwarden_export_is_imported_with_its_details_and_without_its_notes_only_items() {
+    let (sandbox, said) = imported(concat!(
+        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n",
+        "Work,,login,GitHub,2FA is on the phone,,0,https://github.com/login,octocat,gh-s3cret,\n",
+        ",,note,Wifi at home,just a note,,0,,,,\n",
+    ));
+
+    assert_eq!(listed(&sandbox), ["GitHub"]);
+    assert_eq!(sandbox.password_of("GitHub").as_deref(), Some("gh-s3cret"));
+    let info = sandbox.stdout(&["--info", "GitHub"]);
+    for expected in ["octocat", "https://github.com/login", "2FA is on the phone", "Work"] {
+        assert!(info.contains(expected), "'{expected}' is missing from:\n{info}");
+    }
+    assert!(said.contains("1 without a password"), "it says what it left out: {said}");
+}
+
+#[test]
+fn a_browser_export_is_imported() {
+    let (sandbox, _) =
+        imported("name,url,username,password,note\nexample.com,https://example.com/,me,pw-1,from Chrome\n");
+
+    assert_eq!(sandbox.password_of("example.com").as_deref(), Some("pw-1"));
+    let info = sandbox.stdout(&["--info", "example.com"]);
+    assert!(info.contains("Username: me") && info.contains("from Chrome"), "{info}");
+}
+
+#[test]
+fn a_firefox_export_has_no_names_so_each_entry_is_named_after_its_site() {
+    let (sandbox, _) = imported(concat!(
+        "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\",\"timeCreated\",\"timeLastUsed\",\"timePasswordChanged\"\n",
+        "\"https://www.example.com\",\"alice\",\"pw-a\",,\"https://www.example.com\",\"{1}\",\"1\",\"2\",\"3\"\n",
+        "\"https://www.example.com\",\"bob\",\"pw-b\",,\"https://www.example.com\",\"{2}\",\"1\",\"2\",\"3\"\n",
+        "\"https://mail.example.org:8443/login?x=1\",\"carol\",\"pw-c\",,\"\",\"{3}\",\"1\",\"2\",\"3\"\n",
+    ));
+
+    assert_eq!(listed(&sandbox), ["example.com", "example.com (bob)", "mail.example.org"]);
+    assert_eq!(sandbox.password_of("example.com").as_deref(), Some("pw-a"));
+    assert_eq!(sandbox.password_of("example.com (bob)").as_deref(), Some("pw-b"));
+}
+
+#[test]
+fn keepass_one_password_and_lastpass_exports_are_imported() {
+    let keepassxc = concat!(
+        "\"Group\",\"Title\",\"Username\",\"Password\",\"URL\",\"Notes\",\"TOTP\",\"Icon\",\"Last Modified\",\"Created\"\n",
+        "\"Root/Internet\",\"Forum\",\"me\",\"pw-k\",\"https://forum.example\",\"\",\"\",\"0\",\"2026-01-01T00:00:00Z\",\"2026-01-01T00:00:00Z\"\n",
+    );
+    let (sandbox, _) = imported(keepassxc);
+    assert_eq!(sandbox.password_of("Forum").as_deref(), Some("pw-k"));
+    assert!(sandbox.stdout(&["--info", "Forum"]).contains("Root/Internet"), "the group becomes a tag");
+
+    let keepass = "\"Account\",\"Login Name\",\"Password\",\"Web Site\",\"Comments\"\n\"Bank\",\"me\",\"pw-b\",\"https://bank.example\",\"pin elsewhere\"\n";
+    let (sandbox, _) = imported(keepass);
+    assert_eq!(sandbox.password_of("Bank").as_deref(), Some("pw-b"));
+    assert!(sandbox.stdout(&["--info", "Bank"]).contains("pin elsewhere"));
+
+    let one_password = "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\nShop,https://shop.example,me,pw-1,,false,false,personal,gift card\n";
+    let (sandbox, _) = imported(one_password);
+    assert_eq!(sandbox.password_of("Shop").as_deref(), Some("pw-1"));
+    assert!(sandbox.stdout(&["--info", "Shop"]).contains("personal"));
+
+    let lastpass =
+        "url,username,password,totp,extra,name,grouping,fav\nhttps://news.example,me,pw-l,,a note,News,Reading,0\n";
+    let (sandbox, _) = imported(lastpass);
+    assert_eq!(sandbox.password_of("News").as_deref(), Some("pw-l"));
+    let info = sandbox.stdout(&["--info", "News"]);
+    assert!(info.contains("a note") && info.contains("Reading"), "{info}");
+}
+
+#[test]
+fn entries_with_the_same_name_in_another_managers_file_are_told_apart() {
+    let (sandbox, _) = imported("name,url,username,password\nGoogle,https://google.com,work,pw-1\nGoogle,https://google.com,home,pw-2\nGoogle,https://google.com,home,pw-3\n");
+
+    assert_eq!(listed(&sandbox), ["Google", "Google (home)", "Google (home) 2"]);
+}
+
+#[test]
+fn text_that_could_drive_a_terminal_is_removed_from_what_another_manager_exported() {
+    let (sandbox, _) =
+        imported("name,url,username,password,note\nBad\u{1b}[2JName,https://x.example,me\u{202e},pw\u{1b}kept,note\n");
+
+    assert_eq!(listed(&sandbox), ["Bad[2JName"]);
+    assert_eq!(sandbox.password_of("Bad[2JName").as_deref(), Some("pw\u{1b}kept"), "a password is never altered");
+    assert!(sandbox.stdout(&["--info", "Bad[2JName"]).contains("Username: me\n"));
+}
+
+#[test]
+fn a_header_that_cannot_be_used_is_not_imported_as_if_it_were_an_entry() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("logins.csv");
+    std::fs::write(&file, "username,password\nme,pw-1\n").unwrap();
+
+    let output = sandbox.run(&["--import", &file]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("header"), "{}", stderr_of(&output));
+    assert_eq!(sandbox.stdout(&["--list"]), "", "nothing was imported, not even a 'username'");
+}
+
+#[test]
+fn a_dry_run_of_another_managers_file_shows_the_names_it_would_use() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("logins.csv");
+    std::fs::write(&file, "\"url\",\"username\",\"password\"\n\"https://www.example.com\",\"alice\",\"pw-a\"\n")
+        .unwrap();
+
+    let planned = sandbox.run(&["--import", &file, "--dry-run"]);
+
+    assert!(stdout_of(&planned).contains("1 new: example.com"), "{}", stdout_of(&planned));
+    assert_eq!(sandbox.stdout(&["--list"]), "");
 }
 
 // --- Settings: what is chosen once instead of in every command ------------------------------

@@ -16,11 +16,17 @@
 //! An export is a plain-text copy of the vault. It never replaces an existing file unless
 //! asked, and it is all or nothing: if any password cannot be read, no file is written.
 //!
+//! With a passphrase the same content is written encrypted (see [`crate::app::envelope`]),
+//! and an import asks for the passphrase to read it back.
+//!
 //! Who can read the file depends on the platform. On Unix it is created with mode 0600,
 //! readable only by its owner wherever it is. On Windows a file gets the permissions of the
-//! folder it is created in, and restricting them further needs calls that are not available
-//! in safe Rust; the user is told so instead of being promised a privacy that would only
-//! hold inside their own profile.
+//! folder it is created in, so they are cut down to its owner while the file is still empty;
+//! where that cannot be done (a drive without permissions, for instance) the user is told
+//! instead of being promised a privacy the file does not have.
+//!
+//! An import also reads what other password managers and browsers export (see
+//! [`crate::app::foreign`]): the columns are recognised by their names.
 //!
 //! An import is planned before it is applied: the whole file is read and validated, and
 //! every name is checked against the vault, before a single password is written. A file with
@@ -29,9 +35,11 @@
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
+use crate::app::foreign::{self, Columns};
 use crate::app::index::Kind;
-use crate::app::{keyring, names};
+use crate::app::{envelope, keyring, names, seal};
 use std::collections::HashSet;
+use zeroize::Zeroizing;
 
 /// First row of a file in the current format.
 pub const HEADER: [&str; 6] = ["application", "password", "username", "url", "notes", "tags"];
@@ -81,6 +89,14 @@ struct Row {
 /// A validated file, with every row classified against the vault. Nothing has been written.
 pub struct ImportPlan {
     rows: Vec<Row>,
+    /// Rows left out because they have no password: other managers export notes, cards and
+    /// identities in the same file.
+    pub without_password: usize,
+    /// The columns that were recognised, when the file was written by another program.
+    pub recognised: Option<String>,
+    /// Whether the file was encrypted, and so could only have been written by someone who
+    /// has its passphrase.
+    pub encrypted: bool,
 }
 
 impl ImportPlan {
@@ -101,6 +117,12 @@ pub struct ImportSummary {
     pub created: usize,
     pub replaced: usize,
     pub skipped: usize,
+    /// Rows of the file that were left out because they have no password.
+    pub without_password: usize,
+    /// The columns that were recognised, when the file was written by another program.
+    pub recognised: Option<String>,
+    /// Whether the file was encrypted.
+    pub encrypted: bool,
 }
 
 /// What an export did.
@@ -112,6 +134,10 @@ pub struct ExportSummary {
     /// Temporary passwords, which are deliberately not exported: an import would turn them
     /// into permanent ones.
     pub temporary_left_out: usize,
+    /// Whether the file is encrypted with a passphrase.
+    pub encrypted: bool,
+    /// Whether the file was left readable only by its owner.
+    pub private: bool,
 }
 
 /// Puts an apostrophe before a value that a spreadsheet would run as a formula, or that
@@ -132,7 +158,14 @@ fn protect(value: &str) -> std::borrow::Cow<'_, str> {
 /// store, and [`AppError::Store`] if the store cannot be read: in both cases no file is
 /// written, because a backup that silently lacks entries is worse than none.
 /// [`AppError::File`] if `path` exists and `force` is false, or cannot be written.
-pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
+/// [`AppError::InvalidInput`] if `passphrase` is too short to protect the file.
+///
+/// With a `passphrase` the file is encrypted with it; without one it is plain text.
+pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> AppResult<ExportSummary> {
+    // Refused before the vault is read: a passphrase that protects nothing exports nothing.
+    if let Some(passphrase) = passphrase {
+        seal::check_new_password("passphrase", passphrase)?;
+    }
     let mut summary = ExportSummary::default();
     let mut rows: Vec<[String; 6]> = Vec::new();
     let mut without_password: Vec<String> = Vec::new();
@@ -169,21 +202,26 @@ pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
     for row in &rows {
         writer.write_record(row.iter().map(|value| protect(value).into_owned())).map_err(csv_error)?;
     }
-    let content = writer.into_inner().map_err(|error| file_error(error.into_error()))?;
+    let content = Zeroizing::new(writer.into_inner().map_err(|error| file_error(error.into_error()))?);
 
-    write_private(path, &content, force).map_err(file_error)?;
+    summary.private = match passphrase {
+        Some(passphrase) => write_private(path, envelope::seal(&content, passphrase)?.as_bytes(), force),
+        None => write_private(path, &content, force),
+    }
+    .map_err(file_error)?;
+    summary.encrypted = passphrase.is_some();
     summary.exported = rows.len();
     Ok(summary)
 }
 
-/// Writes `content` to `path` as a file created by this call, which on Unix only its owner
-/// can read (see the module documentation for other platforms).
+/// Writes `content` to `path` as a file created by this call, and returns whether the file
+/// was left readable only by its owner (see the module documentation).
 ///
 /// The content is never written into a file that already existed. Without `replace`, an
 /// existing path is an error. With `replace`, the content goes to a new file next to the
 /// target, which is then renamed over it: a link at the path is replaced instead of followed,
 /// and nobody can be holding the new file open from before.
-fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<()> {
+fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<bool> {
     use std::path::Path;
 
     if !replace {
@@ -205,17 +243,38 @@ fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<(
     let suffix = crate::app::password::random_alphanumeric(16);
     let temporary = directory.join(format!(".{}.{suffix}.tmp", name.to_string_lossy()));
 
-    create_and_write(&temporary, content)?;
+    // The renamed file keeps the permissions it was created with.
+    let private = create_and_write(&temporary, content)?;
     std::fs::rename(&temporary, target).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
-    })
+    })?;
+    Ok(private)
 }
 
-/// Creates `path`, which must not exist, private to its owner on Unix, and writes `content`
-/// to it. A file that could not be written completely is removed.
-fn create_and_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+/// Creates `path`, which must not exist, makes it private to its owner and writes `content`
+/// to it. Returns whether it could be made private. A file that could not be written
+/// completely is removed.
+fn create_and_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<bool> {
     use std::io::Write;
 
+    let (mut file, private) = create_private(path)?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written.map(|()| private)
+}
+
+/// Creates `path`, which must not exist, open for writing and private to its owner. Returns
+/// the open file and whether it could be made private.
+///
+/// On Unix the file is created with mode 0600, so it is private from its first instant. On
+/// Windows it is created with the permissions of its folder, which are cut down right after.
+/// What would defeat that is a handle opened in between: it keeps the access it was opened
+/// with, whatever the permissions become. So the file is opened without sharing, and until
+/// the returned handle is closed nobody else can open it to read or to write.
+fn create_private(path: &std::path::Path) -> std::io::Result<(std::fs::File, bool)> {
     let mut options = std::fs::OpenOptions::new();
     // `create_new` fails if anything is at the path, including a link.
     options.write(true).create_new(true);
@@ -224,14 +283,106 @@ fn create_and_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-
-    let written = file.write_all(content).and_then(|()| file.sync_all());
-    if written.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
     }
-    written
+    let file = options.open(path)?;
+    let private = owner_only::restrict(path);
+    Ok((file, private))
+}
+
+/// Leaving a file readable only by its owner.
+#[cfg(unix)]
+mod owner_only {
+    /// The file was created with mode 0600, which is already that.
+    pub fn restrict(_path: &std::path::Path) -> bool {
+        true
+    }
+}
+
+/// Leaving a file readable only by its owner.
+#[cfg(not(any(unix, windows)))]
+mod owner_only {
+    /// Nothing is known about permissions here, so nothing is promised.
+    pub fn restrict(_path: &std::path::Path) -> bool {
+        false
+    }
+}
+
+/// Leaving a file readable only by its owner, on Windows.
+///
+/// A new file has the permissions of its folder, and changing them is an operating-system
+/// call that safe Rust does not offer. `icacls`, the tool that ships with Windows for this,
+/// is run instead, by its full path in the system directory so that nothing in the current
+/// directory or in `PATH` can take its place.
+#[cfg(windows)]
+mod owner_only {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    /// "OWNER RIGHTS": whoever owns the file, which is who created it.
+    const OWNER: &str = "*S-1-3-4";
+    /// Most accounts that are removed from a file before giving up.
+    const MOST_ACCOUNTS: usize = 16;
+
+    fn icacls(path: &Path) -> Command {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut command = Command::new(system_root.join("System32").join("icacls.exe"));
+        command.arg(path).stdin(Stdio::null()).stderr(Stdio::null());
+        command
+    }
+
+    fn done(command: &mut Command) -> bool {
+        command.stdout(Stdio::null()).status().is_ok_and(|status| status.success())
+    }
+
+    /// Who has access to `path` and which, as `icacls` lists it: one entry per line, the
+    /// first after the path, each ending in rights such as `(F)` or `(I)(RX)`. `None` if the
+    /// listing could not be had or read.
+    fn access(path: &Path) -> Option<Vec<(String, String)>> {
+        let output = icacls(path).output().ok().filter(|output| output.status.success())?;
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let shown_path = path.to_string_lossy();
+        let mut entries = Vec::new();
+        for (number, line) in listing.lines().enumerate() {
+            let line = if number == 0 { line.strip_prefix(shown_path.as_ref())? } else { line };
+            // The rights start at the last ":(" of the line; an account name has none.
+            if let Some(at) = line.rfind(":(") {
+                entries.push((line[..at].trim().to_string(), line[at + 1..].trim().to_string()));
+            }
+        }
+        Some(entries)
+    }
+
+    /// Leaves `path` accessible to its owner alone, and returns whether that is how it is
+    /// afterwards: the result is read back, not assumed.
+    pub fn restrict(path: &Path) -> bool {
+        // What the folder gives to others goes first.
+        if !done(icacls(path).arg("/inheritance:r")) {
+            return false;
+        }
+        // Then whatever was granted on the file itself, account by account.
+        let Some(accounts) = access(path) else {
+            return false;
+        };
+        for (account, _) in accounts.iter().take(MOST_ACCOUNTS) {
+            // An account that could not be resolved is listed by its identifier, which is
+            // written with an asterisk to be taken as one.
+            let who = if account.starts_with("S-1-") { format!("*{account}") } else { account.clone() };
+            if !done(icacls(path).args(["/remove", &who])) {
+                return false;
+            }
+        }
+        if !done(icacls(path).args(["/grant:r", &format!("{OWNER}:(F)")])) {
+            return false;
+        }
+        access(path).is_some_and(|entries| entries.len() == 1 && entries[0].1 == "(F)")
+    }
 }
 
 /// Removes the apostrophe the current format puts before a value that a spreadsheet would
@@ -253,24 +404,69 @@ fn line_of(content: &[u8], byte: u64) -> u64 {
     1 + content[..start].iter().filter(|byte| **byte == b'\n').count() as u64
 }
 
-/// Reads and validates `path` and classifies every row against the vault, without writing
-/// anything.
+/// Whether `path` is an encrypted export, which needs its passphrase to be read.
 ///
 /// # Errors
 ///
-/// [`AppError::File`] if the file cannot be read; [`AppError::InvalidInput`], naming every
-/// offending line, if any row is malformed, has an invalid name or an empty password, or
-/// repeats a name.
-pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
-    let content = std::fs::read(path).map_err(|error| AppError::file(path, error))?;
+/// [`AppError::File`] if the file cannot be read.
+pub fn is_encrypted(path: &str) -> AppResult<bool> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| AppError::file(path, error))?;
+    let mut start = Vec::new();
+    file.take(64).read_to_end(&mut start).map_err(|error| AppError::file(path, error))?;
+    Ok(envelope::is_envelope(&start))
+}
+
+/// What the first row of a file says about the rest.
+enum Layout {
+    /// Written by apppass: this many columns, in the order of [`HEADER`], with the values
+    /// marked against spreadsheet formulas.
+    Own(usize),
+    /// Written by apppass 1.x: no header, two columns, every value literal.
+    Legacy,
+    /// Written by another program: the columns are where its header says.
+    Foreign(Columns),
+}
+
+/// Reads and validates `path` and classifies every row against the vault, without writing
+/// anything. `passphrase` is what an encrypted file is read with; giving one is also a demand
+/// that the file be encrypted.
+///
+/// # Errors
+///
+/// [`AppError::File`] if the file cannot be read; [`AppError::InvalidInput`] if it is
+/// encrypted and the passphrase is missing or is not its own, or, naming every offending
+/// line, if any row is malformed, has an invalid name or an empty password, or repeats a
+/// name.
+pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan> {
+    let stored = std::fs::read(path).map_err(|error| AppError::file(path, error))?;
+    let encrypted = envelope::is_envelope(&stored);
+    let content = match (encrypted, passphrase) {
+        (true, Some(passphrase)) => envelope::open(&stored, passphrase)?,
+        (true, None) => {
+            return Err(AppError::InvalidInput(format!(
+                "'{}' is encrypted: its passphrase is needed to read it",
+                printable(path)
+            )))
+        }
+        // A passphrase says that the file is expected to be one that only its holder could
+        // have written. A plain file in its place is not that, whatever it contains.
+        (false, Some(_)) => {
+            return Err(AppError::InvalidInput(format!(
+                "'{}' is not encrypted, and an encrypted file was expected: anyone could have written it. \
+                 Import it without a passphrase if that is what you mean to do",
+                printable(path)
+            )))
+        }
+        (false, None) => Zeroizing::new(stored),
+    };
     let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(content.as_slice());
 
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut problems: Vec<String> = Vec::new();
-    // What the first row says about the file: how many columns every row has, and whether
-    // values carry the apostrophe mark. Without a header it is a 1.x export.
-    let (mut columns, mut marked) = (HEADER_WITHOUT_DETAILS.len(), false);
+    let mut without_password = 0;
+    let mut layout = Layout::Legacy;
 
     for (number, record) in reader.records().enumerate() {
         let record = match record {
@@ -282,45 +478,75 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
         };
         let line = record.position().map_or(number as u64 + 1, |position| line_of(&content, position.byte()));
 
-        if number == 0 && (record.iter().eq(HEADER) || record.iter().eq(HEADER_WITHOUT_DETAILS)) {
-            (columns, marked) = (record.len(), true);
-            continue;
+        if number == 0 {
+            if record.iter().eq(HEADER) || record.iter().eq(HEADER_WITHOUT_DETAILS) {
+                layout = Layout::Own(record.len());
+                continue;
+            }
+            if let Some(columns) = Columns::recognise(record.iter()) {
+                layout = Layout::Foreign(columns);
+                continue;
+            }
+            // A header that cannot be used must not be imported as if it were an entry.
+            if foreign::is_a_header(record.iter()) {
+                problems.push(
+                    "line 1 is a header, but it has no password column, or none to name each entry by \
+                     (name, title or url)"
+                        .to_string(),
+                );
+                break;
+            }
         }
-        if record.len() != columns {
-            problems.push(format!(
-                "line {line}: expected {columns} fields ({}), found {}",
-                HEADER[..columns].join(","),
-                record.len()
-            ));
-            continue;
-        }
-        let cell = |column: usize| match record.get(column) {
-            Some(value) if marked => restore(value),
-            Some(value) => value,
-            None => "",
-        };
-        let (name, password) = (cell(0), cell(1));
-        // An empty cell says nothing about that detail: it does not clear what the vault has.
-        let detail = |column: usize| Some(cell(column)).filter(|value| !value.is_empty()).map(String::from);
-        let details = DetailsChange {
-            username: detail(2),
-            url: detail(3),
-            notes: detail(4),
-            tags: detail(5).map(|tags| parse_tags(&tags)),
-        }
-        .validated();
 
-        if let Err(error) = names::validate(name) {
+        let (name, password, details) = match &layout {
+            Layout::Foreign(columns) => {
+                let Some(entry) = columns.entry(record.iter()) else {
+                    without_password += 1;
+                    continue;
+                };
+                // Another program's file can repeat a name; apppass cannot.
+                (foreign::tell_apart(&entry.name, &entry.username, &seen), entry.password, entry.details)
+            }
+            Layout::Own(_) | Layout::Legacy => {
+                let (columns, marked) = match layout {
+                    Layout::Own(columns) => (columns, true),
+                    _ => (HEADER_WITHOUT_DETAILS.len(), false),
+                };
+                if record.len() != columns {
+                    problems.push(format!(
+                        "line {line}: expected {columns} fields ({}), found {}",
+                        HEADER[..columns].join(","),
+                        record.len()
+                    ));
+                    continue;
+                }
+                let cell = |column: usize| match record.get(column) {
+                    Some(value) if marked => restore(value),
+                    Some(value) => value,
+                    None => "",
+                };
+                // An empty cell says nothing about that detail: it does not clear what the
+                // vault has.
+                let detail = |column: usize| Some(cell(column)).filter(|value| !value.is_empty()).map(String::from);
+                let details = DetailsChange {
+                    username: detail(2),
+                    url: detail(3),
+                    notes: detail(4),
+                    tags: detail(5).map(|tags| parse_tags(&tags)),
+                };
+                (cell(0).to_string(), cell(1).to_string(), details)
+            }
+        };
+
+        if let Err(error) = names::validate(&name) {
             problems.push(format!("line {line}: {error}"));
         } else if password.is_empty() {
             problems.push(format!("line {line}: the password of '{name}' is empty"));
-        } else if !seen.insert(name.to_string()) {
+        } else if !seen.insert(name.clone()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
-            match details {
-                Ok(details) => {
-                    rows.push(Row { name: name.to_string(), password: password.to_string(), details, exists: false })
-                }
+            match details.validated() {
+                Ok(details) => rows.push(Row { name, password, details, exists: false }),
                 Err(error) => problems.push(format!("line {line}: '{name}': {error}")),
             }
         }
@@ -341,7 +567,11 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
     for row in &mut rows {
         row.exists = keyring::has_password(&row.name)?;
     }
-    Ok(ImportPlan { rows })
+    let recognised = match &layout {
+        Layout::Foreign(columns) => Some(columns.describe()),
+        _ => None,
+    };
+    Ok(ImportPlan { rows, without_password, recognised, encrypted })
 }
 
 /// Imports the passwords in `path` as custom passwords.
@@ -352,14 +582,19 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
 /// applications that already have a password and `on_conflict` is [`OnConflict::Fail`]. In
 /// all of those cases nothing has been written. A credential store that fails half way is
 /// reported as [`AppError::Inconsistent`], saying how far the import got.
-pub fn import_passwords(path: &str, on_conflict: OnConflict) -> AppResult<ImportSummary> {
-    let plan = plan_import(path)?;
+pub fn import_passwords(path: &str, on_conflict: OnConflict, passphrase: Option<&str>) -> AppResult<ImportSummary> {
+    let plan = plan_import(path, passphrase)?;
     if on_conflict == OnConflict::Fail && plan.rows.iter().any(|row| row.exists) {
         return Err(AppError::ImportConflicts(plan.conflicting_names().into_iter().map(String::from).collect()));
     }
 
     let total = plan.rows.len();
-    let mut summary = ImportSummary::default();
+    let mut summary = ImportSummary {
+        without_password: plan.without_password,
+        recognised: plan.recognised.clone(),
+        encrypted: plan.encrypted,
+        ..ImportSummary::default()
+    };
     for (done, row) in plan.rows.iter().enumerate() {
         let written = match (row.exists, on_conflict) {
             (true, OnConflict::Skip) => {
@@ -436,11 +671,11 @@ mod tests {
         }
         let file = TempPath::new("roundtrip.csv");
 
-        let summary = export_passwords(file.as_str(), false).unwrap();
+        let summary = export_passwords(file.as_str(), false, None).unwrap();
         for (name, _) in AWKWARD {
             delete_from_keyring(name).unwrap();
         }
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!(summary.exported, AWKWARD.len());
         for (name, password) in AWKWARD {
@@ -469,7 +704,7 @@ mod tests {
         save_password("gmail", "s3cret", Kind::Auto).unwrap();
         let file = TempPath::new("header.csv");
 
-        export_passwords(file.as_str(), false).unwrap();
+        export_passwords(file.as_str(), false, None).unwrap();
 
         assert_eq!(read(&file), "application,password,username,url,notes,tags\r\ngmail,s3cret,,,,\r\n");
     }
@@ -490,7 +725,7 @@ mod tests {
         }
         let file = TempPath::new("formulas.csv");
 
-        export_passwords(file.as_str(), false).unwrap();
+        export_passwords(file.as_str(), false, None).unwrap();
 
         let exported = read(&file);
         for line in exported.lines().skip(1) {
@@ -503,7 +738,7 @@ mod tests {
         for (name, _) in dangerous {
             delete_from_keyring(name).unwrap();
         }
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
         for (name, password) in dangerous {
             assert_eq!(get_from_keyring(name).unwrap(), password, "{name}");
             assert_eq!(record_of(name).unwrap().unwrap().details, details, "{name}");
@@ -517,12 +752,12 @@ mod tests {
         let file = TempPath::new("existing.csv");
         std::fs::write(file.as_str(), "something the user wants to keep").unwrap();
 
-        let refused = export_passwords(file.as_str(), false);
+        let refused = export_passwords(file.as_str(), false, None);
 
         assert!(matches!(refused, Err(AppError::File { .. })), "{refused:?}");
         assert_eq!(read(&file), "something the user wants to keep");
 
-        export_passwords(file.as_str(), true).unwrap();
+        export_passwords(file.as_str(), true, None).unwrap();
         assert!(read(&file).contains("gmail,s3cret"));
     }
 
@@ -531,7 +766,7 @@ mod tests {
         memory::fresh();
         let file = TempPath::new("empty.csv");
 
-        let summary = export_passwords(file.as_str(), false).unwrap();
+        let summary = export_passwords(file.as_str(), false, None).unwrap();
 
         assert_eq!(summary.exported, 0);
         assert!(!std::path::Path::new(file.as_str()).exists());
@@ -544,7 +779,7 @@ mod tests {
         save_temporary("vpn", "temporary", crate::app::keyring::now() + 600).unwrap();
         let file = TempPath::new("temporary.csv");
 
-        let summary = export_passwords(file.as_str(), false).unwrap();
+        let summary = export_passwords(file.as_str(), false, None).unwrap();
 
         assert_eq!((summary.exported, summary.temporary_left_out), (1, 1));
         assert!(!read(&file).contains("vpn"));
@@ -558,7 +793,7 @@ mod tests {
         crate::app::store::entry(crate::app::SECRET_SERVICE, "ghost").unwrap().delete_credential().unwrap();
         let file = TempPath::new("incomplete.csv");
 
-        let result = export_passwords(file.as_str(), false);
+        let result = export_passwords(file.as_str(), false, None);
 
         assert!(matches!(result, Err(AppError::Inconsistent(ref why)) if why.contains("ghost")), "{result:?}");
         assert!(!std::path::Path::new(file.as_str()).exists());
@@ -573,7 +808,7 @@ mod tests {
         let file = format!("{}/vault.csv", dir.as_str());
         std::fs::write(&file, "an older export").unwrap();
 
-        export_passwords(&file, true).unwrap();
+        export_passwords(&file, true, None).unwrap();
 
         assert!(std::fs::read_to_string(&file).unwrap().contains("gmail,s3cret"));
         let left: Vec<_> = std::fs::read_dir(dir.as_str()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -594,7 +829,7 @@ mod tests {
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
 
-        export_passwords(&file, true).unwrap();
+        export_passwords(&file, true, None).unwrap();
 
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "someone else's file");
         let exported = std::fs::symlink_metadata(&file).unwrap();
@@ -612,7 +847,7 @@ mod tests {
         std::fs::write(file.as_str(), "old").unwrap();
         std::fs::set_permissions(file.as_str(), std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        export_passwords(file.as_str(), true).unwrap();
+        export_passwords(file.as_str(), true, None).unwrap();
 
         let mode = std::fs::metadata(file.as_str()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode is {mode:o}");
@@ -626,7 +861,7 @@ mod tests {
         save_password("gmail", "s3cret", Kind::Auto).unwrap();
         let file = TempPath::new("private.csv");
 
-        export_passwords(file.as_str(), false).unwrap();
+        export_passwords(file.as_str(), false, None).unwrap();
 
         let mode = std::fs::metadata(file.as_str()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode is {mode:o}");
@@ -639,7 +874,7 @@ mod tests {
         memory::fresh();
         let file = file_with("gmail,first\ngithub,second\n");
 
-        let summary = import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        let summary = import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!((summary.created, summary.replaced, summary.skipped), (2, 0, 0));
         assert_eq!(get_from_keyring("gmail").unwrap(), "first");
@@ -651,7 +886,7 @@ mod tests {
         memory::fresh();
         let file = file_with("site1,\"pa,ss\"\"word\"\nsite2,\"  spaced pass  \"\n\"aws,prod\",x\n");
 
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!(get_from_keyring("site1").unwrap(), "pa,ss\"word");
         assert_eq!(get_from_keyring("site2").unwrap(), "  spaced pass  ");
@@ -663,7 +898,7 @@ mod tests {
         memory::fresh();
         let file = file_with("gmail,first\nsite1,pa,ss\nalone\n");
 
-        let result = import_passwords(file.as_str(), OnConflict::Fail);
+        let result = import_passwords(file.as_str(), OnConflict::Fail, None);
 
         let message = result.unwrap_err().to_string();
         assert!(message.contains("line 2") && message.contains("line 3"), "{message}");
@@ -678,7 +913,7 @@ mod tests {
             memory::fresh();
             let file = file_with(content);
 
-            let result = import_passwords(file.as_str(), OnConflict::Fail);
+            let result = import_passwords(file.as_str(), OnConflict::Fail, None);
 
             assert!(matches!(result, Err(AppError::InvalidInput(_))), "{content:?}: {result:?}");
             assert!(names().is_empty(), "{content:?}");
@@ -690,7 +925,7 @@ mod tests {
         memory::fresh();
         let file = file_with("gmail,first\ngmail,second\n");
 
-        let result = import_passwords(file.as_str(), OnConflict::Overwrite);
+        let result = import_passwords(file.as_str(), OnConflict::Overwrite, None);
 
         assert!(matches!(result, Err(AppError::InvalidInput(_))), "{result:?}");
         assert!(names().is_empty());
@@ -702,7 +937,7 @@ mod tests {
         save_password("gmail", "in-use", Kind::Auto).unwrap();
         let file = file_with("gmail,attacker-chosen\nnew-site,x\n");
 
-        let result = import_passwords(file.as_str(), OnConflict::Fail);
+        let result = import_passwords(file.as_str(), OnConflict::Fail, None);
 
         assert!(matches!(result, Err(AppError::ImportConflicts(ref names)) if names == &["gmail"]), "{result:?}");
         assert_eq!(get_from_keyring("gmail").unwrap(), "in-use");
@@ -715,7 +950,7 @@ mod tests {
         save_password("gmail", "in-use", Kind::Auto).unwrap();
         let file = file_with("gmail,from-the-file\nnew-site,x\n");
 
-        let summary = import_passwords(file.as_str(), OnConflict::Skip).unwrap();
+        let summary = import_passwords(file.as_str(), OnConflict::Skip, None).unwrap();
 
         assert_eq!((summary.created, summary.replaced, summary.skipped), (1, 0, 1));
         assert_eq!(get_from_keyring("gmail").unwrap(), "in-use");
@@ -728,7 +963,7 @@ mod tests {
         save_password("gmail", "in-use", Kind::Auto).unwrap();
         let file = file_with("gmail,from-the-file\nnew-site,x\n");
 
-        let summary = import_passwords(file.as_str(), OnConflict::Overwrite).unwrap();
+        let summary = import_passwords(file.as_str(), OnConflict::Overwrite, None).unwrap();
 
         assert_eq!((summary.created, summary.replaced, summary.skipped), (1, 1, 0));
         assert_eq!(get_from_keyring("gmail").unwrap(), "from-the-file");
@@ -740,7 +975,7 @@ mod tests {
         save_password("gmail", "in-use", Kind::Auto).unwrap();
         let file = file_with("gmail,from-the-file\nnew-site,x\nother,y\n");
 
-        let plan = plan_import(file.as_str()).unwrap();
+        let plan = plan_import(file.as_str(), None).unwrap();
 
         assert_eq!(plan.new_names(), ["new-site", "other"]);
         assert_eq!(plan.conflicting_names(), ["gmail"]);
@@ -756,7 +991,7 @@ mod tests {
         save_password("github", "in-use", Kind::Auto).unwrap();
         let file = file_with("github_otp_expiry,1\napppass_index,evil\ngithub_type,custom\n");
 
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
         purge_expired();
 
         assert_eq!(get_from_keyring("github").unwrap(), "in-use");
@@ -769,7 +1004,7 @@ mod tests {
         memory::fresh();
         let file = file_with("application,password\ngmail,first\n");
 
-        let summary = import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        let summary = import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!(summary.created, 1);
         assert_eq!(names(), ["gmail"]);
@@ -782,7 +1017,7 @@ mod tests {
         memory::fresh();
         let file = file_with("application,password\n'=cmd|calc,'+1+1\nplain,''quoted\n");
 
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!(get_from_keyring("=cmd|calc").unwrap(), "+1+1");
         assert_eq!(get_from_keyring("plain").unwrap(), "'quoted");
@@ -793,7 +1028,7 @@ mod tests {
         memory::fresh();
         let file = file_with("gmail,'starts-with-an-apostrophe\n");
 
-        import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!(get_from_keyring("gmail").unwrap(), "'starts-with-an-apostrophe");
     }
@@ -803,7 +1038,7 @@ mod tests {
         memory::fresh();
         let file = file_with("");
 
-        let summary = import_passwords(file.as_str(), OnConflict::Fail).unwrap();
+        let summary = import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
 
         assert_eq!((summary.created, summary.replaced, summary.skipped), (0, 0, 0));
     }
@@ -812,8 +1047,62 @@ mod tests {
     fn a_file_that_cannot_be_read_is_a_file_error() {
         memory::fresh();
 
-        let result = import_passwords("does/not/exist.csv", OnConflict::Fail);
+        let result = import_passwords("does/not/exist.csv", OnConflict::Fail, None);
 
         assert!(matches!(result, Err(AppError::File { .. })), "{result:?}");
+    }
+
+    // --- An exported file is private from the moment it exists -----------------------------
+
+    #[cfg(windows)]
+    #[test]
+    fn while_a_file_is_being_written_nobody_else_can_open_it() {
+        // Permissions are cut down just after the file is created. A handle opened in between
+        // would keep whatever the folder allowed, so until the writer is done there must be
+        // no way to get one.
+        let file = TempPath::new("exclusive.csv");
+
+        let (writer, private) = create_private(std::path::Path::new(file.as_str())).unwrap();
+
+        let attempt = std::fs::File::open(file.as_str());
+        assert!(attempt.is_err(), "the file could be opened while it was being written");
+        assert!(private, "and by now it is its owner's alone");
+        drop(writer);
+        assert!(std::fs::File::open(file.as_str()).is_ok(), "its owner opens it once it is written");
+    }
+
+    // --- A passphrase is a demand that the file be encrypted --------------------------------
+
+    #[test]
+    fn a_plain_file_is_refused_when_a_passphrase_was_given_for_it() {
+        // Whoever gives a passphrase expects a file that only its holder could have written.
+        // A plain file in its place must not be taken as if it were that.
+        memory::fresh();
+        let file = TempPath::new("swapped.csv");
+        std::fs::write(file.as_str(), "application,password\r\ngmail,planted\r\n").unwrap();
+
+        let outcome = import_passwords(file.as_str(), OnConflict::Fail, Some("correct horse battery"));
+
+        assert!(
+            matches!(outcome, Err(AppError::InvalidInput(ref reason)) if reason.contains("not encrypted")),
+            "{outcome:?}"
+        );
+        assert!(records().unwrap().is_empty(), "nothing was imported");
+        assert!(import_passwords(file.as_str(), OnConflict::Fail, None).is_ok(), "without one it is a plain import");
+    }
+
+    #[test]
+    fn an_import_says_whether_the_file_was_encrypted() {
+        memory::fresh();
+        save_password("gmail", "s3cret", Kind::Auto).unwrap();
+        let (plain, encrypted) = (TempPath::new("said-plain.csv"), TempPath::new("said-encrypted.apppass"));
+        export_passwords(plain.as_str(), false, None).unwrap();
+        export_passwords(encrypted.as_str(), false, Some("correct horse battery")).unwrap();
+
+        let from_plain = import_passwords(plain.as_str(), OnConflict::Skip, None).unwrap();
+        let from_encrypted =
+            import_passwords(encrypted.as_str(), OnConflict::Skip, Some("correct horse battery")).unwrap();
+
+        assert!(!from_plain.encrypted && from_encrypted.encrypted);
     }
 }

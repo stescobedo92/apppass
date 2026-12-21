@@ -62,6 +62,14 @@ changes how passwords are entered and shown, which is why it is a new major vers
   (`application,password,username,url,notes,tags`); files with only the first two columns are
   still imported.
 - Every entry records when it was created and when its password was last set.
+- `--export --encrypt` writes the export encrypted with a passphrase (Argon2id and
+  XChaCha20-Poly1305, in a documented format that does not need `apppass` to be read), and
+  `--import` asks for the passphrase of such a file.
+- `--import` reads what other password managers and browsers export (Bitwarden, KeePass,
+  KeePassXC, LastPass, Chrome, Edge, Firefox, Safari and others), recognising the columns by
+  what they are called.
+- On Windows an exported file is left accessible to its owner alone, instead of with the
+  permissions of the folder it is written to.
 - `--config` shows and changes the settings from the command line: the length and the symbols of
   generated passwords, the look-alike characters, how long the clipboard keeps a password, the
   auto-lock time, how many previous passwords are kept and how many days the trash keeps a

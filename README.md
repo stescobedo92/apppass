@@ -301,9 +301,20 @@ and they are not part of an export.
 
 ---
 
-### 📂 **Export Passwords to a CSV File**
+### 📂 **Export Passwords to a File**
 
-Save all your permanent passwords to a file:
+Save all your permanent passwords to a file. With `--encrypt` the file is encrypted with a
+passphrase that you type at a hidden prompt (or send through standard input from a script):
+
+```bash
+$ ./apppass --export vault.apppass --encrypt
+Passphrase to encrypt the file with:
+Type it again:
+12 passwords exported to 'vault.apppass', encrypted.
+The file is encrypted with your passphrase. Without the passphrase it cannot be read by anyone, you included: there is no way to recover it.
+```
+
+Without `--encrypt` it is a CSV file that anything can read:
 
 ```bash
 $ ./apppass --export passwords.csv
@@ -313,10 +324,15 @@ Warning: the exported file holds your passwords in plain text. ...
 
 What to expect from an export:
 
-- **It is plain text.** Anyone who gets the file gets your passwords. On Linux and macOS it is
-  created readable only by you. On Windows it gets the permissions of the folder you export to, so
-  export into a folder only you can open (your user profile, for example). Delete the file when
-  you no longer need it.
+- **Encrypted, it is safe to keep and to copy around.** The passphrase must have at least eight
+  characters; make it a long one, because whoever gets the file can try passphrases against it
+  for as long as they like. Nothing else is needed to read the file back, and nothing can read
+  it without the passphrase. The format is described [below](#encrypted-export-format).
+- **In plain text, anyone who gets the file gets your passwords.** Delete it when you no longer
+  need it.
+- **Either way the file is created so that only you can open it**: with mode 0600 on Linux and
+  macOS, and on Windows with the permissions of the folder removed and access left to its owner.
+  If that cannot be done (on a drive without permissions, for example), the warning says so.
 - **It never replaces an existing file** unless you add `--force`.
 - **It is complete or it is not written.** If any listed password cannot be read, no file is
   created and the problem is reported.
@@ -330,13 +346,43 @@ What to expect from an export:
 
 ### 📂 **Import Passwords from a CSV File**
 
-Import passwords from a CSV file written by `--export`. A file with just two columns, application
-and password, works too:
+Import passwords from a file written by `--export`. An encrypted file asks for its passphrase; a
+CSV file with just two columns, application and password, works too:
 
 ```bash
-$ ./apppass --import passwords.csv
-Passwords imported from 'passwords.csv': 12 created, 0 replaced, 0 skipped.
+$ ./apppass --import vault.apppass
+Passphrase of the file:
+Passwords imported from 'vault.apppass': 12 created, 0 replaced, 0 skipped.
 ```
+
+An encrypted file can only have been written by someone who has its passphrase; a plain one could
+have been written, or changed, by anyone. When you expect an encrypted file, say so with
+`--encrypted`: a plain file in its place is then refused instead of being imported.
+
+```bash
+$ ./apppass --import vault.apppass --encrypted
+```
+
+#### Coming from another password manager
+
+`--import` also reads the CSV files that other password managers and browsers export. The columns
+are recognised by what they are called (name or title, user name, password, URL, notes, tags,
+folder or group), which is how Bitwarden, KeePass and KeePassXC, LastPass, Firefox, Safari and
+the Chromium browsers (Chrome, Edge) write theirs, so nothing has to be converted first. A file
+whose header cannot be used is refused, and nothing is imported:
+
+```bash
+$ ./apppass --import bitwarden_export.csv --dry-run     # see what it would do
+$ ./apppass --import bitwarden_export.csv
+Passwords imported from 'bitwarden_export.csv': 87 created, 0 replaced, 0 skipped (3 without a password left out).
+  Written by another program; the columns used are: name, password, user name, address, notes, tags.
+```
+
+The name, user name, address and notes of each entry are kept, and its folder or group becomes a
+tag. Entries without a password (notes, cards) are left out and counted. An entry without a name,
+as in a browser export, is named after its site, and entries with the same name are told apart by
+who signs in (`Google`, `Google (work)`). One-time-password seeds are not imported. Such an export
+is plain text: delete it once it is imported.
 
 The whole file is checked before anything is written. If any row is malformed, has an invalid name
 or an empty password, or repeats a name, nothing is imported and every offending line is reported.
@@ -540,9 +586,10 @@ and no log. `apppass` has no network code, no telemetry and no update check.
 
 ### Things worth knowing
 
-- **An exported CSV file is plain text.** It is created readable only by you on macOS and Linux;
-  on Windows it gets the permissions of the folder you write it to. Keep it somewhere encrypted
-  and delete it when you are done.
+- **An export is only as private as you make it.** `--export --encrypt` writes a file that
+  cannot be read without its passphrase. Without `--encrypt` the file is plain text: it is
+  created so that only you can open it, but anything that runs as you, and anyone you send it
+  to, can read it. Delete it when you are done.
 - **A temporary password expires for `apppass`, not for the store.** After its time is up
   `apppass` refuses to return it and removes it the next time it runs. Nothing runs in the
   background, so until then the entry is still in the credential store, where another program
@@ -564,6 +611,27 @@ Keychain Access on macOS, Seahorse or `secret-tool` on Linux), and check them wi
 `apppass --doctor`.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
+
+---
+
+<a id="encrypted-export-format"></a>
+### Encrypted export format
+
+An encrypted export does not depend on `apppass` to be read. It is a text file:
+
+```text
+apppass encrypted export 1
+kdf: argon2id m=65536 t=3 p=1
+salt: <16 bytes in base64>
+
+<base64, in lines of 76 characters>
+```
+
+The key is 32 bytes of Argon2id (version 1.3) over the passphrase and the salt, with the memory
+in kibibytes (`m`), the passes (`t`) and the lanes (`p`) of the second line. The body is a 24-byte
+nonce, then the CSV content encrypted with XChaCha20-Poly1305 under that key and nonce, then its
+16-byte tag. The associated data is the header: its three lines exactly as shown, each ended by a
+line feed. Any implementation of those two algorithms, libsodium for one, opens the file.
 
 ---
 

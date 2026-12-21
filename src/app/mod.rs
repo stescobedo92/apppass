@@ -1,7 +1,10 @@
+pub mod base64;
 pub mod clipboard;
 pub mod details;
 pub mod display;
+pub mod envelope;
 pub mod error;
+pub mod foreign;
 pub mod generator;
 pub mod guard;
 pub mod index;
@@ -11,6 +14,7 @@ pub mod names;
 pub mod otp;
 pub mod passphrase;
 pub mod password;
+pub mod seal;
 pub mod search;
 pub mod settings;
 pub mod store;

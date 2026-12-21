@@ -20,10 +20,11 @@ use crate::app::password::{
     update_password,
 };
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
-use crate::app::transfer::{export_passwords, import_passwords, plan_import, OnConflict};
+use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
-    describe_kind, describe_record, describe_trash, read_new_password, strength, Delivery, PLAIN_TEXT_WARNING,
+    describe_kind, describe_record, describe_trash, export_warning, read_new_password, read_passphrase, strength,
+    Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -621,10 +622,15 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(path) = apppass.get_one::<String>("export") {
-        let summary = export_passwords(path, *apppass.get_one::<bool>("force").unwrap_or(&false))?;
+        let passphrase = match *apppass.get_one::<bool>("encrypt").unwrap_or(&false) {
+            true => Some(zeroize::Zeroizing::new(read_new_password("Passphrase to encrypt the file with")?)),
+            false => None,
+        };
+        let force = *apppass.get_one::<bool>("force").unwrap_or(&false);
+        let summary = export_passwords(path, force, passphrase.as_ref().map(|passphrase| passphrase.as_str()))?;
         println!("{}", describe_export(path, &summary));
         if summary.exported > 0 {
-            eprintln!("{}", PLAIN_TEXT_WARNING);
+            eprintln!("{}", export_warning(&summary));
         }
     }
 
@@ -633,15 +639,44 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             Some(policy) => OnConflict::parse(policy)?,
             None => OnConflict::Fail,
         };
+        // An encrypted file is read with its passphrase, which is asked for only then, or
+        // when the command demands an encrypted file: a plain one is refused in that case.
+        let demanded = *apppass.get_one::<bool>("encrypted").unwrap_or(&false);
+        let passphrase = match demanded || is_encrypted(path)? {
+            true => Some(zeroize::Zeroizing::new(read_passphrase("Passphrase of the file")?)),
+            false => None,
+        };
+        let not_encrypted = |encrypted: bool| {
+            if !encrypted {
+                println!(
+                    "  The file was not encrypted, so anyone could have written it. `--encrypted` refuses \
+                     such a file."
+                );
+            }
+        };
+        let passphrase = passphrase.as_ref().map(|passphrase| passphrase.as_str());
+        let recognised = |columns: &Option<String>| {
+            if let Some(columns) = columns {
+                println!("  Written by another program; the columns used are: {columns}.");
+            }
+        };
         if *apppass.get_one::<bool>("dry-run").unwrap_or(&false) {
-            let plan = plan_import(path)?;
+            let plan = plan_import(path, passphrase)?;
             let (new, conflicting) = (plan.new_names(), plan.conflicting_names());
+            let printed = |names: Vec<&str>| names.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ");
             println!("'{}' is valid. Nothing was changed.", printable(path));
-            println!("  {} new: {}", new.len(), new.join(", "));
-            println!("  {} already in the vault: {}", conflicting.len(), conflicting.join(", "));
+            recognised(&plan.recognised);
+            not_encrypted(plan.encrypted);
+            println!("  {} new: {}", new.len(), printed(new));
+            println!("  {} already in the vault: {}", conflicting.len(), printed(conflicting));
+            if plan.without_password > 0 {
+                println!("  {} without a password, which would be left out", plan.without_password);
+            }
         } else {
-            let summary = import_passwords(path, on_conflict)?;
+            let summary = import_passwords(path, on_conflict, passphrase)?;
             println!("Passwords imported from '{}': {}.", printable(path), describe_import(&summary));
+            recognised(&summary.recognised);
+            not_encrypted(summary.encrypted);
         }
     }
 

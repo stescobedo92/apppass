@@ -158,6 +158,25 @@ impl std::fmt::Debug for InputField {
     }
 }
 
+/// What to tell the user after an export that wrote `path`. A plain-text file that could not
+/// be made private is not reported as a success like any other: it does not start with the
+/// mark that the screens draw in green.
+fn export_status(summary: &crate::app::transfer::ExportSummary, path: &str) -> String {
+    match (summary.encrypted, summary.private) {
+        (true, _) => {
+            format!("✓ {} passwords exported to '{}', encrypted with your passphrase", summary.exported, path)
+        }
+        (false, true) => {
+            format!("✓ {} passwords exported in PLAIN TEXT to '{}': keep that file safe", summary.exported, path)
+        }
+        (false, false) => format!(
+            "! {} passwords exported in PLAIN TEXT to '{}', which could not be made readable only by you: it \
+             has the permissions of its folder. Move it somewhere only you can open, or export with a passphrase",
+            summary.exported, path
+        ),
+    }
+}
+
 /// The name the interface uses for each kind of password
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
@@ -580,12 +599,12 @@ impl App {
                             return Ok(());
                         }
                         self.mode = Mode::Export;
-                        self.app_name_input.clear(); // Use for file path
+                        self.leave_file_form_fields(); // the file path and the passphrase
                     }
                     9 => {
                         // Import Passwords
                         self.mode = Mode::Import;
-                        self.app_name_input.clear(); // Use for file path
+                        self.leave_file_form_fields();
                     }
                     10 => {
                         // Settings (Password Length)
@@ -1369,90 +1388,94 @@ impl App {
 
     /// Handles keys for export passwords
     fn handle_export_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() {
-                    // An existing file is never replaced from here.
-                    match crate::app::transfer::export_passwords(&self.app_name_input.value, false) {
-                        Ok(summary) if summary.exported == 0 => {
-                            self.status_message = "✗ Nothing to export: no file was written".to_string();
-                        }
-                        Ok(summary) => {
-                            self.status_message = format!(
-                                "✓ {} passwords exported in PLAIN TEXT to '{}': keep that file safe",
-                                summary.exported, self.app_name_input.value
-                            );
-                            self.app_name_input.clear();
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
+        if self.handle_file_form_key(key) {
+            return Ok(());
+        }
+        if key.code == KeyCode::Enter && !self.app_name_input.value.is_empty() {
+            // A passphrase encrypts the file; without one it is plain text. An existing
+            // file is never replaced from here.
+            let passphrase = Some(self.password_input.value.as_str()).filter(|typed| !typed.is_empty());
+            match crate::app::transfer::export_passwords(&self.app_name_input.value, false, passphrase) {
+                Ok(summary) if summary.exported == 0 => {
+                    self.status_message = "✗ Nothing to export: no file was written".to_string();
                 }
+                Ok(summary) => {
+                    self.status_message = export_status(&summary, &self.app_name_input.value);
+                    self.leave_file_form_fields();
+                }
+                Err(e) => self.status_message = format!("✗ Error: {}", e),
             }
-            KeyCode::Char(c) => {
-                self.app_name_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.app_name_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.app_name_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.app_name_input.move_cursor_right();
-            }
-            _ => {}
         }
         Ok(())
     }
 
     /// Handles keys for import passwords
     fn handle_import_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() {
-                    // Existing applications are never overwritten from here: resolving
-                    // conflicts is an explicit choice made on the command line.
-                    let imported = crate::app::transfer::import_passwords(
-                        &self.app_name_input.value,
-                        crate::app::transfer::OnConflict::Fail,
-                    );
-                    match imported {
-                        Ok(summary) => {
-                            self.status_message = format!(
-                                "✓ {} passwords imported from '{}'",
-                                summary.created, self.app_name_input.value
-                            );
-                            self.app_name_input.clear();
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
+        if self.handle_file_form_key(key) {
+            return Ok(());
+        }
+        if key.code == KeyCode::Enter && !self.app_name_input.value.is_empty() {
+            let passphrase = Some(self.password_input.value.as_str()).filter(|typed| !typed.is_empty());
+            // Existing applications are never overwritten from here: resolving conflicts is
+            // an explicit choice made on the command line.
+            let imported = match (crate::app::transfer::is_encrypted(&self.app_name_input.value), passphrase) {
+                (Ok(true), None) => {
+                    self.status_message =
+                        "✗ This file is encrypted: type its passphrase in the second field (Tab)".to_string();
+                    self.active_input = 1;
+                    return Ok(());
                 }
+                (Err(e), _) => Err(e),
+                (Ok(_), passphrase) => crate::app::transfer::import_passwords(
+                    &self.app_name_input.value,
+                    crate::app::transfer::OnConflict::Fail,
+                    passphrase,
+                ),
+            };
+            match imported {
+                Ok(summary) => {
+                    self.status_message =
+                        format!("✓ {} passwords imported from '{}'", summary.created, self.app_name_input.value);
+                    if summary.without_password > 0 {
+                        self.status_message
+                            .push_str(&format!(" ({} entries without a password left out)", summary.without_password));
+                    }
+                    self.leave_file_form_fields();
+                }
+                Err(e) => self.status_message = format!("✗ Error: {}", e),
             }
-            KeyCode::Char(c) => {
-                self.app_name_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.app_name_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.app_name_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.app_name_input.move_cursor_right();
-            }
-            _ => {}
         }
         Ok(())
+    }
+
+    /// Empties the two fields of the export and import forms.
+    fn leave_file_form_fields(&mut self) {
+        self.app_name_input.clear();
+        self.password_input.clear();
+        self.reveal = false;
+        self.active_input = 0;
+    }
+
+    /// Handles what the export and import forms share: a file path, a passphrase that is
+    /// masked as it is typed, and moving between the two. Returns whether the key was one of
+    /// those; Enter is left to the form.
+    fn handle_file_form_key(&mut self, key: KeyEvent) -> bool {
+        let passphrase = self.active_input == 1;
+        let field = if passphrase { &mut self.password_input } else { &mut self.app_name_input };
+        match key.code {
+            KeyCode::Esc => {
+                self.leave_file_form_fields();
+                self.mode = Mode::Menu;
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.active_input = (self.active_input + 1) % 2,
+            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::Char(c) => field.insert_char(c),
+            KeyCode::Backspace => field.delete_char(),
+            KeyCode::Left => field.move_cursor_left(),
+            KeyCode::Right => field.move_cursor_right(),
+            _ => return false,
+        }
+        true
     }
 
     /// Handles keys in the auto-lock screen
@@ -2518,6 +2541,134 @@ mod tests {
 
         let password = get_from_keyring("generated").unwrap();
         assert!(password.chars().any(|c| c.is_ascii_punctuation()), "{password}");
+    }
+
+    // --- Exporting and importing with a passphrase -------------------------------------------
+
+    use crate::app::teststore::TempPath;
+
+    const PASSPHRASE: &str = "correct horse battery";
+
+    /// Exports the vault of `app_with_bank_password` to `file` from the interface, typing
+    /// `passphrase` in the second field if there is one.
+    fn export_from_the_interface(file: &TempPath, passphrase: &str) -> App {
+        let mut app = app_with_bank_password(8); // Export Passwords
+        type_text(&mut app, file.as_str());
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, passphrase);
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    fn import_from_the_interface(file: &TempPath, passphrase: &str) -> App {
+        crate::app::teststore::memory::fresh();
+        let mut app = App::new();
+        app.selected_menu = 9; // Import Passwords
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, file.as_str());
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, passphrase);
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn an_export_with_a_passphrase_is_encrypted_and_imports_back_with_it() {
+        let file = TempPath::new("interface-export.apppass");
+
+        let app = export_from_the_interface(&file, PASSPHRASE);
+        assert!(
+            app.status_message.starts_with('✓') && app.status_message.contains("encrypted"),
+            "{}",
+            app.status_message
+        );
+        let written = std::fs::read_to_string(file.as_str()).unwrap();
+        assert!(written.starts_with("apppass encrypted export") && !written.contains("Sup3rS3cretBank"));
+
+        let app = import_from_the_interface(&file, PASSPHRASE);
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+    }
+
+    #[test]
+    fn an_export_without_a_passphrase_is_plain_text_and_says_so() {
+        let file = TempPath::new("interface-export.csv");
+
+        let app = export_from_the_interface(&file, "");
+
+        assert!(app.status_message.contains("PLAIN TEXT"), "{}", app.status_message);
+        assert!(std::fs::read_to_string(file.as_str()).unwrap().contains("Sup3rS3cretBank"));
+    }
+
+    #[test]
+    fn a_passphrase_too_short_exports_nothing() {
+        let file = TempPath::new("interface-short.apppass");
+
+        let app = export_from_the_interface(&file, "short");
+
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        assert!(!std::path::Path::new(file.as_str()).exists());
+    }
+
+    #[test]
+    fn importing_an_encrypted_file_asks_for_its_passphrase_and_refuses_another() {
+        let file = TempPath::new("interface-import.apppass");
+        export_from_the_interface(&file, PASSPHRASE);
+
+        let without = import_from_the_interface(&file, "");
+        assert!(without.status_message.contains("passphrase"), "{}", without.status_message);
+        assert!(get_from_keyring("bank").is_err());
+
+        let wrong = import_from_the_interface(&file, "another horse battery");
+        assert!(wrong.status_message.starts_with('✗'), "{}", wrong.status_message);
+        assert!(get_from_keyring("bank").is_err());
+    }
+
+    #[test]
+    fn a_plain_file_is_not_imported_when_a_passphrase_was_typed_for_it() {
+        let file = TempPath::new("interface-swapped.csv");
+        std::fs::write(file.as_str(), "application,password\r\nbank,planted\r\n").unwrap();
+
+        let app = import_from_the_interface(&file, PASSPHRASE);
+
+        assert!(
+            app.status_message.starts_with('✗') && app.status_message.contains("not encrypted"),
+            "{}",
+            app.status_message
+        );
+        assert!(get_from_keyring("bank").is_err(), "nothing was imported");
+    }
+
+    #[test]
+    fn a_plain_export_that_could_not_be_made_private_says_so() {
+        use crate::app::transfer::ExportSummary;
+        let exported = |private| ExportSummary { exported: 3, private, ..ExportSummary::default() };
+
+        let private = export_status(&exported(true), "vault.csv");
+        let exposed = export_status(&exported(false), "vault.csv");
+        let encrypted = export_status(&ExportSummary { encrypted: true, ..exported(false) }, "vault.apppass");
+
+        assert!(private.contains("PLAIN TEXT") && !private.contains("could not"), "{private}");
+        assert!(
+            exposed.contains("PLAIN TEXT") && exposed.contains("could not be made readable only by you"),
+            "{exposed}"
+        );
+        assert!(exposed.starts_with('!'), "it is not reported as a plain success: {exposed}");
+        assert!(encrypted.starts_with('✓') && encrypted.contains("encrypted"), "{encrypted}");
+    }
+
+    #[test]
+    fn a_passphrase_is_masked_while_it_is_typed_and_forgotten_on_leaving() {
+        let mut app = app_with_bank_password(8);
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, PASSPHRASE);
+
+        assert!(!shows(&app, PASSPHRASE));
+        press(&mut app, KeyCode::F(2));
+        assert!(shows(&app, PASSPHRASE), "F2 shows what is being typed");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.password_input.value.is_empty() && !app.reveal);
     }
 
     #[test]
