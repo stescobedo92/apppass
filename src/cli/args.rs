@@ -1,0 +1,195 @@
+//! The command line that `apppass` accepts.
+
+use clap::{Arg, ArgAction, Command};
+
+/// Shown at the end of `--help`.
+const EXIT_CODES_HELP: &str = "Exit codes:\n  \
+    0  success\n  \
+    1  the credential store failed\n  \
+    2  invalid command line\n  \
+    3  no password is stored for that application\n  \
+    4  a password already exists for that application\n  \
+    5  invalid value\n  \
+    6  a file could not be read or written";
+
+/// Every option of the command line. Parsing it never reaches the credential store.
+pub fn command() -> Command {
+    let command = Command::new("apppass")
+        .version(env!("CARGO_PKG_VERSION"))
+        .author("Sergio Triana Escobedo")
+        .about("Generate secure passwords for your applications.")
+        .after_help(EXIT_CODES_HELP)
+        .arg(
+            Arg::new("app")
+                .short('a')
+                .long("app")
+                .action(ArgAction::Set)
+                .help("Generate a password for an application"),
+        )
+        .arg(
+            Arg::new("length")
+                .short('n')
+                .long("length")
+                .action(ArgAction::Set)
+                .help("Password length, from 8 to 128 characters (default: 30, or the length saved in the settings)"),
+        )
+        .arg(
+            Arg::new("list")
+                .short('l')
+                .long("list")
+                .action(ArgAction::SetTrue)
+                .help("List all applications (names only; add --show to include the passwords)"),
+        )
+        .arg(
+            Arg::new("get")
+                .short('g')
+                .long("get")
+                .action(ArgAction::Set)
+                .help("Get the password of an application: copied to the clipboard at a terminal, printed when the output is captured"),
+        )
+        .arg(
+            Arg::new("delete")
+                .short('d')
+                .long("delete")
+                .action(ArgAction::Set)
+                .help("Delete an application"),
+        )
+        .arg(
+            Arg::new("update")
+                .short('u')
+                .long("update")
+                .action(ArgAction::Set)
+                .help("Update password for an application (regenerates a new secure password)"),
+        )
+        .arg(
+            Arg::new("update-custom")
+                .long("update-custom")
+                .action(ArgAction::Set)
+                .help("Replace the password of an application with one you choose, typed at a hidden prompt or read from standard input"),
+        )
+        .arg(
+            // No longer accepted: see `refuse_password_argument`. It is still parsed so that
+            // the refusal can explain why, instead of clap reporting an unknown argument.
+            Arg::new("password")
+                .short('p')
+                .long("password")
+                .action(ArgAction::Set)
+                .hide(true),
+        )
+        .arg(
+            Arg::new("show")
+                .long("show")
+                .action(ArgAction::SetTrue)
+                .help("Print passwords instead of copying them to the clipboard; with --list, include the passwords"),
+        )
+        .arg(
+            Arg::new("clipboard-timeout")
+                .long("clipboard-timeout")
+                .action(ArgAction::Set)
+                .value_name("SECONDS")
+                .help("Seconds a copied password stays on the clipboard, from 1 to 600 (default: 45)"),
+        )
+        .arg(
+            Arg::new("export")
+                .long("export")
+                .action(ArgAction::Set)
+                .help("Export passwords to a CSV file, in plain text"),
+        )
+        .arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .requires("export")
+                .help("With --export: replace the file if it already exists"),
+        )
+        .arg(
+            Arg::new("import")
+                .long("import")
+                .action(ArgAction::Set)
+                .help("Import passwords from CSV"),
+        )
+        .arg(
+            Arg::new("on-conflict")
+                .long("on-conflict")
+                .action(ArgAction::Set)
+                .requires("import")
+                .value_name("fail|skip|overwrite")
+                .help("With --import: what to do with applications that already have a password (default: fail, which imports nothing)"),
+        )
+        .arg(
+            Arg::new("dry-run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue)
+                .requires("import")
+                .help("With --import: check the file and show what would be imported, without changing anything"),
+        )
+        .arg(
+            Arg::new("otp")
+                .long("temporary")
+                .visible_alias("otp")
+                .action(ArgAction::Set)
+                .help("Generate a temporary password that expires after --ttl seconds (a random password, not a TOTP/2FA code)"),
+        )
+        .arg(
+            Arg::new("ttl")
+                .long("ttl")
+                .action(ArgAction::Set)
+                .help("Time-to-live of a temporary password in seconds, from 1 to 31536000 (default: 300)"),
+        )
+        .arg(
+            Arg::new("memorizable")
+                .long("memorizable")
+                .action(ArgAction::Set)
+                .help("Generate a memorizable password (a diceware passphrase) for an application"),
+        )
+        .arg(
+            Arg::new("words")
+                .long("words")
+                .action(ArgAction::Set)
+                .help("Number of words of a memorizable password, from 5 to 12 (default: 6)"),
+        )
+        .arg(
+            // Removed: see `refuse_lock_argument`. Still parsed so that the refusal can explain.
+            Arg::new("lock").long("lock").action(ArgAction::Set).hide(true),
+        )
+        .arg(
+            Arg::new("doctor")
+                .long("doctor")
+                .action(ArgAction::SetTrue)
+                .help("Check that every listed application still has its password in the credential store"),
+        )
+        .arg(
+            Arg::new("repair")
+                .long("repair")
+                .action(ArgAction::SetTrue)
+                .requires("doctor")
+                .help("With --doctor: remove from the list the applications whose password no longer exists"),
+        )
+        .arg(
+            Arg::new("adopt")
+                .long("adopt")
+                .action(ArgAction::Set)
+                .help("List a password that is in the credential store but that apppass does not list"),
+        )
+        .arg(
+            // Removed: see `refuse_interactive_argument`. Still parsed so that the refusal can
+            // say what to use instead.
+            Arg::new("interactive").short('i').long("interactive").action(ArgAction::SetTrue).hide(true),
+        );
+
+    #[cfg(feature = "tui")]
+    let command =
+        command.arg(Arg::new("ui").long("ui").action(ArgAction::SetTrue).help("Launch interactive UI mode (TUI)"));
+
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    /// clap checks the definition (ids referred to by `requires`, duplicated flags, ...) when
+    /// it is first used. Doing it here means a mistake fails a test instead of the program.
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        super::command().debug_assert();
+    }
+}

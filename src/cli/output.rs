@@ -1,0 +1,155 @@
+//! How the command line hands things over: secrets, prompts and summaries.
+
+use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
+use crate::app::display::printable;
+use crate::app::error::{AppError, AppResult};
+use crate::app::index::{Kind, Record};
+use crate::app::transfer::{ExportSummary, ImportSummary};
+
+/// Whether standard output is a terminal, where someone can read it and where it stays in the
+/// scroll-back.
+pub(super) fn at_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    // The test-suite captures the output of the binary, so it says when to behave as if it
+    // were not captured.
+    #[cfg(feature = "test-store")]
+    if std::env::var_os("APPPASS_TEST_TTY").is_some() {
+        return true;
+    }
+    std::io::stdout().is_terminal()
+}
+
+/// How a command hands over a secret.
+///
+/// A secret is never put on a terminal unless `--show` asks for it: it is copied to the
+/// clipboard, which is cleared afterwards. When the output is captured by a program, a
+/// requested secret is written to it exactly, and nothing else is.
+pub(super) struct Delivery {
+    pub(super) show: bool,
+    clear_after: u64,
+}
+
+impl Delivery {
+    pub(super) fn from(arguments: &clap::ArgMatches) -> AppResult<Self> {
+        Ok(Self {
+            show: *arguments.get_one::<bool>("show").unwrap_or(&false),
+            clear_after: match arguments.get_one::<String>("clipboard-timeout") {
+                Some(seconds) => parse_clear_after(seconds)?,
+                None => DEFAULT_CLEAR_AFTER,
+            },
+        })
+    }
+
+    /// Hands over the password the user asked for with `--get`.
+    pub(super) fn requested(&self, name: &str, secret: &str) -> AppResult<()> {
+        if !at_a_terminal() {
+            println!("{secret}");
+        } else if self.show {
+            println!("Application Name: {}", printable(name));
+            println!("Password: {}", printable(secret));
+        } else {
+            copy_secret(secret, self.clear_after)?;
+            println!(
+                "Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
+                printable(name),
+                self.clear_after
+            );
+        }
+        Ok(())
+    }
+
+    /// Reports that a password was created or replaced (`done` says which) and hands it over.
+    /// The password is already saved, so a missing clipboard is a note, not a failure.
+    pub(super) fn produced(&self, secret: &str, done: &str) {
+        if !at_a_terminal() {
+            if self.show {
+                // The program reading the output asked for the password: it gets only that.
+                eprintln!("{done}");
+                println!("{secret}");
+            } else {
+                println!("{done}");
+            }
+        } else if self.show {
+            println!("{done}");
+            println!("Password: {}", printable(secret));
+        } else {
+            println!("{done}");
+            copy_and_report(secret, self.clear_after);
+        }
+    }
+}
+
+/// Copies `secret` and says so. Without a clipboard it says how to see the password instead.
+pub(super) fn copy_and_report(secret: &str, clear_after: u64) {
+    match copy_secret(secret, clear_after) {
+        Ok(()) => println!("It is on the clipboard, which will be cleared in {clear_after} seconds."),
+        Err(error) => eprintln!("Note: {error}"),
+    }
+}
+
+/// Reads a password chosen by the user without it ever being visible: at a hidden prompt
+/// (asked twice, because a typing mistake cannot be seen), or from standard input when that
+/// is not a terminal.
+pub(super) fn read_new_password(prompt: &str) -> AppResult<String> {
+    use std::io::{BufRead, IsTerminal};
+    let terminal_error = |error: std::io::Error| AppError::file("the terminal", error);
+
+    if std::io::stdin().is_terminal() {
+        let first = rpassword::prompt_password(format!("{prompt}: ")).map_err(terminal_error)?;
+        let second = rpassword::prompt_password("Type it again: ").map_err(terminal_error)?;
+        if first != second {
+            return Err(AppError::InvalidInput("the two passwords are different; nothing was changed".to_string()));
+        }
+        Ok(first)
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).map_err(|error| AppError::file("standard input", error))?;
+        // Only the line break is removed: spaces are part of the password.
+        let password = line.strip_suffix('\n').unwrap_or(&line);
+        Ok(password.strip_suffix('\r').unwrap_or(password).to_string())
+    }
+}
+
+/// The words used for each kind of password when listing.
+pub(super) fn describe_kind(record: &Record) -> String {
+    match (record.kind, record.expires_at) {
+        (Kind::Auto, _) => "generated".to_string(),
+        (Kind::Custom, _) => "custom".to_string(),
+        (Kind::Temporary, Some(expires_at)) => {
+            format!("temporary, expires in {} seconds", expires_at.saturating_sub(crate::app::keyring::now()))
+        }
+        (Kind::Temporary, None) => "temporary".to_string(),
+    }
+}
+
+/// Shown after every export that wrote a file. It says who can read the file, which depends on
+/// the platform: only Unix lets the file be created private regardless of where it is.
+#[cfg(unix)]
+pub(super) const PLAIN_TEXT_WARNING: &str =
+    "Warning: the exported file holds your passwords in plain text. It was created \
+                                  readable only by you; keep it that way and delete it when you no longer need it.";
+
+#[cfg(not(unix))]
+pub(super) const PLAIN_TEXT_WARNING: &str =
+    "Warning: the exported file holds your passwords in plain text. It has the \
+                                  permissions of the folder it was written to, so everyone who can read that folder \
+                                  can read your passwords. Keep it in a folder only you can open and delete it when \
+                                  you no longer need it.";
+
+/// Says what an export did, including when it wrote no file.
+pub(super) fn describe_export(path: &str, summary: &ExportSummary) -> String {
+    let left_out = match summary.temporary_left_out {
+        0 => String::new(),
+        n => format!(" ({n} temporary left out)"),
+    };
+    if summary.exported == 0 {
+        format!("Nothing to export{left_out}: no file was written.")
+    } else {
+        format!("{} passwords exported to '{}'{left_out}.", summary.exported, printable(path))
+    }
+}
+
+/// "2 created, 1 replaced, 0 skipped"
+pub(super) fn describe_import(summary: &ImportSummary) -> String {
+    format!("{} created, {} replaced, {} skipped", summary.created, summary.replaced, summary.skipped)
+}

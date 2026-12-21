@@ -1,0 +1,4 @@
+# The style the code was already written in: lines up to 120 columns, and short expressions
+# kept on one line instead of being broken up. `cargo fmt --check` is part of CI.
+max_width = 120
+use_small_heuristics = "Max"

@@ -19,10 +19,7 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "apppass-it-{}-{}-{}",
             std::process::id(),
@@ -928,8 +925,13 @@ fn a_hostile_name_already_in_the_vault_is_printed_harmlessly() {
 fn hostile_text_in_an_error_message_is_printed_harmlessly() {
     let sandbox = Sandbox::new();
 
-    for args in [vec!["--get", HOSTILE_NAME], vec!["--app", HOSTILE_NAME], vec!["--import", HOSTILE_NAME],
-                 vec!["--app", "ok", "--length", HOSTILE_NAME], vec!["--otp", "ok", "--ttl", HOSTILE_NAME]] {
+    for args in [
+        vec!["--get", HOSTILE_NAME],
+        vec!["--app", HOSTILE_NAME],
+        vec!["--import", HOSTILE_NAME],
+        vec!["--app", "ok", "--length", HOSTILE_NAME],
+        vec!["--otp", "ok", "--ttl", HOSTILE_NAME],
+    ] {
         let output = sandbox.run(&args);
         assert!(!output.status.success(), "{args:?} should fail");
         let stderr = stderr_of(&output);
@@ -1034,7 +1036,9 @@ fn without_a_clipboard_getting_at_a_terminal_fails_and_points_to_show() {
 fn creating_and_regenerating_do_not_print_the_password_unless_asked() {
     let sandbox = Sandbox::new();
 
-    for args in [vec!["--app", "one"], vec!["--memorizable", "two"], vec!["--temporary", "three"], vec!["--update", "one"]] {
+    for args in
+        [vec!["--app", "one"], vec!["--memorizable", "two"], vec!["--temporary", "three"], vec!["--update", "one"]]
+    {
         let name = args[1];
         let output = sandbox.run(&args);
         assert!(output.status.success(), "{args:?}: {}", stderr_of(&output));
@@ -1255,10 +1259,13 @@ fn release_builds_unwind_so_that_secrets_are_wiped_and_the_terminal_restored() {
 
 #[test]
 fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
-    assert!(
-        project_file("src/main.rs").lines().any(|line| line.trim() == "#![deny(unsafe_code)]"),
-        "the crate must deny unsafe code"
-    );
+    // The library holds all of the code and the binary is its entry point: both are crates.
+    for root in ["src/lib.rs", "src/main.rs"] {
+        assert!(
+            project_file(root).lines().any(|line| line.trim() == "#![deny(unsafe_code)]"),
+            "{root} must deny unsafe code"
+        );
+    }
 
     // The compiler enforces the denial but not how many exemptions are granted.
     let exemptions: Vec<String> = project_files_under("src")
@@ -1273,6 +1280,7 @@ fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
         .collect();
     assert_eq!(exemptions, ["src/app/clipboard.rs"], "every new exemption needs a review");
 
-    let mutable_statics = project_files_under("src").into_iter().filter(|(_, text)| text.contains("static mut ")).count();
+    let mutable_statics =
+        project_files_under("src").into_iter().filter(|(_, text)| text.contains("static mut ")).count();
     assert_eq!(mutable_statics, 0, "mutable statics are shared state without synchronisation");
 }

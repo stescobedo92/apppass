@@ -6,12 +6,12 @@ pub mod index;
 pub mod keyring;
 pub mod limits;
 pub mod names;
+pub mod otp;
+pub mod passphrase;
+pub mod password;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
-pub mod password;
-pub mod otp;
-pub mod passphrase;
 pub mod transfer;
 
 /// Namespace of the credential store that holds the passwords. The user name of each entry

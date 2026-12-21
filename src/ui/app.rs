@@ -63,10 +63,7 @@ pub struct InputField {
 
 impl InputField {
     pub fn new() -> Self {
-        Self {
-            value: String::new(),
-            cursor_position: 0,
-        }
+        Self { value: String::new(), cursor_position: 0 }
     }
 
     /// Replaces the text and puts the cursor at its end.
@@ -386,7 +383,8 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if self.selected_menu < 12 {  // Updated for 13 menu items (0-12)
+                if self.selected_menu < 12 {
+                    // Updated for 13 menu items (0-12)
                     self.selected_menu += 1;
                 }
             }
@@ -395,7 +393,7 @@ impl App {
                 let has_passwords = self.has_passwords();
                 let has_auto = has_auto_passwords();
                 let has_custom = has_custom_passwords();
-                
+
                 match self.selected_menu {
                     0 => {
                         // Create New Password (auto-generated)
@@ -430,7 +428,7 @@ impl App {
                         self.mode = Mode::UpdateAuto;
                         self.app_name_input.clear();
                         self.is_editing = false;
-                        self.load_passwords_of(Kind::Auto);  // Load only auto passwords
+                        self.load_passwords_of(Kind::Auto); // Load only auto passwords
                         self.selected_list_item = 0;
                     }
                     4 => {
@@ -443,7 +441,7 @@ impl App {
                         self.app_name_input.clear();
                         self.password_input.clear();
                         self.is_editing = false;
-                        self.load_passwords_of(Kind::Custom);  // Load only custom passwords
+                        self.load_passwords_of(Kind::Custom); // Load only custom passwords
                         self.selected_list_item = 0;
                         self.active_input = 0;
                     }
@@ -455,14 +453,14 @@ impl App {
                         }
                         self.mode = Mode::Delete;
                         self.app_name_input.clear();
-                        self.load_passwords();  // Load passwords for selection
+                        self.load_passwords(); // Load passwords for selection
                         self.selected_list_item = 0;
                     }
                     6 => {
                         // Generate OTP: creates a new entry, so it never needs existing ones
                         self.mode = Mode::GenerateOTP;
                         self.app_name_input.clear();
-                        self.length_input.clear();  // Use for TTL
+                        self.length_input.clear(); // Use for TTL
                         self.active_input = 0;
                     }
                     7 => {
@@ -477,12 +475,12 @@ impl App {
                             return Ok(());
                         }
                         self.mode = Mode::Export;
-                        self.app_name_input.clear();  // Use for file path
+                        self.app_name_input.clear(); // Use for file path
                     }
                     9 => {
                         // Import Passwords
                         self.mode = Mode::Import;
-                        self.app_name_input.clear();  // Use for file path
+                        self.app_name_input.clear(); // Use for file path
                     }
                     10 => {
                         // Settings (Password Length)
@@ -570,16 +568,10 @@ impl App {
                 if !self.app_name_input.value.is_empty() && !self.password_input.value.is_empty() {
                     // Creating never replaces: an existing application is changed from
                     // "Update Custom Password".
-                    match create_password(
-                        &self.app_name_input.value,
-                        &self.password_input.value,
-                        Kind::Custom,
-                    ) {
+                    match create_password(&self.app_name_input.value, &self.password_input.value, Kind::Custom) {
                         Ok(_) => {
-                            self.status_message = format!(
-                                "✓ Custom password saved for '{}'",
-                                self.app_name_input.value
-                            );
+                            self.status_message =
+                                format!("✓ Custom password saved for '{}'", self.app_name_input.value);
                             self.reveal = false;
                             self.app_name_input.clear();
                             self.password_input.clear();
@@ -646,10 +638,8 @@ impl App {
             }
         };
         for record in listed.into_iter().filter(|record| wanted(record.kind)) {
-            self.password_list.push(PasswordEntry {
-                password_type: kind_label(record.kind).to_string(),
-                app_name: record.name,
-            });
+            self.password_list
+                .push(PasswordEntry { password_type: kind_label(record.kind).to_string(), app_name: record.name });
         }
     }
 
@@ -670,9 +660,7 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if !self.password_list.is_empty()
-                    && self.selected_list_item < self.password_list.len() - 1
-                {
+                if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() - 1 {
                     self.selected_list_item += 1;
                 }
             }
@@ -754,7 +742,7 @@ impl App {
             KeyCode::Enter => {
                 if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
                     let old_app_name = self.password_list[self.selected_list_item].app_name.clone();
-                    
+
                     if !self.is_editing {
                         // First Enter: start editing app name
                         self.is_editing = true;
@@ -763,12 +751,12 @@ impl App {
                     } else {
                         // Second Enter: save with new app name
                         let new_app_name = self.app_name_input.value.clone();
-                        
+
                         if new_app_name.is_empty() {
                             self.status_message = "✗ App name cannot be empty".to_string();
                             return Ok(());
                         }
-                        
+
                         // Regenerating destroys the current password: ask first.
                         self.ask(Pending::Regenerate { from: old_app_name, to: new_app_name });
                     }
@@ -868,12 +856,12 @@ impl App {
                         self.status_message = "✗ Password cannot be empty".to_string();
                         return Ok(());
                     }
-                    
+
                     // Save changes
                     let old_app_name = self.password_list[self.selected_list_item].app_name.clone();
                     let new_app_name = self.app_name_input.value.clone();
                     let new_password = Zeroizing::new(self.password_input.value.clone());
-                    
+
                     // Saved under the new name before anything of the old one is removed,
                     // and never over another application.
                     match rename_and_replace(&old_app_name, &new_app_name, &new_password, Kind::Custom) {
@@ -884,7 +872,7 @@ impl App {
                             self.app_name_input.clear();
                             self.password_input.clear();
                             self.active_input = 0;
-                            self.load_passwords_of(Kind::Custom);  // Reload only custom passwords
+                            self.load_passwords_of(Kind::Custom); // Reload only custom passwords
                             self.selected_list_item = 0;
                         }
                         Err(e) => {
@@ -1196,7 +1184,9 @@ impl App {
                     self.status_message = match (saved, seconds) {
                         (Err(e), _) => format!("✗ Failed to save setting: {}", e),
                         (Ok(()), 0) => "✓ Auto-lock is off".to_string(),
-                        (Ok(()), seconds) => format!("✓ The interface will close after {} seconds without input", seconds),
+                        (Ok(()), seconds) => {
+                            format!("✓ The interface will close after {} seconds without input", seconds)
+                        }
                     };
                     self.mode = Mode::Menu;
                 }
@@ -1236,7 +1226,8 @@ impl App {
                         if let Err(e) = Self::save_password_length_setting(length) {
                             self.status_message = format!("✗ Failed to save setting: {}", e);
                         } else {
-                            self.status_message = format!("✓ Default password length set to {} characters (saved)", length);
+                            self.status_message =
+                                format!("✓ Default password length set to {} characters (saved)", length);
                         }
                         self.mode = Mode::Menu;
                     }
@@ -1381,9 +1372,20 @@ mod tests {
     fn every_screen_can_be_drawn_on_large_and_tiny_terminals() {
         use ratatui::{backend::TestBackend, Terminal};
         let modes = [
-            Mode::Menu, Mode::Create, Mode::CreateCustom, Mode::List, Mode::UpdateAuto, Mode::UpdateCustom,
-            Mode::Delete, Mode::View, Mode::GenerateOTP, Mode::Memorizable, Mode::Export, Mode::Import,
-            Mode::Settings, Mode::AutoLock,
+            Mode::Menu,
+            Mode::Create,
+            Mode::CreateCustom,
+            Mode::List,
+            Mode::UpdateAuto,
+            Mode::UpdateCustom,
+            Mode::Delete,
+            Mode::View,
+            Mode::GenerateOTP,
+            Mode::Memorizable,
+            Mode::Export,
+            Mode::Import,
+            Mode::Settings,
+            Mode::AutoLock,
         ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
@@ -1393,7 +1395,8 @@ mod tests {
                     app.is_editing = editing;
                     app.viewed = Some(Zeroizing::new("viewed-password".to_string()));
                     app.password_input.set("contraseña 日本 🔒".to_string());
-                    app.status_message = "✓ a status message long enough to need wrapping on a narrow screen".to_string();
+                    app.status_message =
+                        "✓ a status message long enough to need wrapping on a narrow screen".to_string();
 
                     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                     terminal.draw(|frame| crate::ui::ui_render::render(frame, &app)).unwrap();
@@ -1727,7 +1730,12 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
 
-        assert_eq!(get_from_keyring("Mi contraseña del banco").unwrap(), "señal-única-🔒", "status: {}", app.status_message);
+        assert_eq!(
+            get_from_keyring("Mi contraseña del banco").unwrap(),
+            "señal-única-🔒",
+            "status: {}",
+            app.status_message
+        );
     }
 
     #[test]

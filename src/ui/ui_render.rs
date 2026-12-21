@@ -1,5 +1,5 @@
-use crate::ui::app::{App, Mode};
 use crate::app::keyring::{has_auto_passwords, has_custom_passwords};
+use crate::ui::app::{App, Mode};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -33,15 +33,11 @@ fn typed_password_cursor(app: &App) -> u16 {
 pub fn render(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Min(0), Constraint::Length(3)])
         .split(f.area());
 
     render_header(f, chunks[0]);
-    
+
     match app.mode {
         Mode::Menu => render_menu(f, chunks[1], app),
         Mode::Create => render_create(f, chunks[1], app),
@@ -65,11 +61,7 @@ pub fn render(f: &mut Frame, app: &App) {
 /// Renders the header
 fn render_header(f: &mut Frame, area: Rect) {
     let title = Paragraph::new("🔒 AppPass - Interactive Password Manager")
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
+        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::White)));
     f.render_widget(title, area);
@@ -105,22 +97,13 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
 fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(9),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(9), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let input = Paragraph::new(app.length_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("Seconds without input before closing (0 = never)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Seconds without input before closing (0 = never)").borders(Borders::ALL));
     f.render_widget(input, chunks[0]);
 
     let current = match app.auto_lock {
@@ -145,11 +128,7 @@ fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(info, chunks[1]);
 
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -165,23 +144,14 @@ fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
 fn render_settings(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(8),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     // Password length input
     let length_input = Paragraph::new(app.length_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("Default Password Length (8-128 characters)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Default Password Length (8-128 characters)").borders(Borders::ALL));
     f.render_widget(length_input, chunks[0]);
 
     // Info section
@@ -206,11 +176,7 @@ fn render_settings(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -228,7 +194,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
     let has_passwords = app.has_passwords();
     let has_auto = has_auto_passwords();
     let has_custom = has_custom_passwords();
-    
+
     let menu_items = vec![
         ("Create New Password (Auto-generated)", true),
         ("Create Custom Password", true),
@@ -254,27 +220,22 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 // Customize message based on menu item
                 let suffix = match i {
-                    2 => "(No passwords)",           // List All Passwords
-                    3 => "(No auto passwords)",      // Update Auto-generated Password
-                    4 => "(No custom passwords)",    // Update Custom Password
-                    5 => "(No passwords)",           // Delete Password
-                    8 => "(No passwords)",          // Export Passwords to CSV
+                    2 => "(No passwords)",        // List All Passwords
+                    3 => "(No auto passwords)",   // Update Auto-generated Password
+                    4 => "(No custom passwords)", // Update Custom Password
+                    5 => "(No passwords)",        // Delete Password
+                    8 => "(No passwords)",        // Export Passwords to CSV
                     _ => "(Unavailable)",
                 };
                 // Format disabled item text - keep it concise
                 format!("  {} {}  ", item, suffix)
             };
-            
+
             let style = if i == app.selected_menu {
                 if *enabled {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .bg(Color::Gray)
+                    Style::default().fg(Color::DarkGray).bg(Color::Gray)
                 }
             } else if *enabled {
                 Style::default().fg(Color::White)
@@ -286,12 +247,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     let menu = List::new(items)
-        .block(
-            Block::default()
-                .title("Main Menu")
-                .borders(Borders::ALL)
-                .style(Style::default().fg(Color::White)),
-        )
+        .block(Block::default().title("Main Menu").borders(Borders::ALL).style(Style::default().fg(Color::White)))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
     f.render_widget(menu, area);
@@ -301,23 +257,14 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
 fn render_create(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     // App name input
     let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("Application Name")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Application Name").borders(Borders::ALL));
     f.render_widget(app_name_input, chunks[0]);
 
     // Info section
@@ -335,11 +282,7 @@ fn render_create(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -372,14 +315,10 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::White)
     };
-    
+
     let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(app_name_style)
-        .block(
-            Block::default()
-                .title("Application Name")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Application Name").borders(Borders::ALL));
     f.render_widget(app_name_input, chunks[0]);
 
     // Password input
@@ -388,14 +327,10 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::White)
     };
-    
+
     let password_input = Paragraph::new(typed_password(app))
         .style(password_style)
-        .block(
-            Block::default()
-                .title("Custom Password (F2: show/hide)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Custom Password (F2: show/hide)").borders(Borders::ALL));
     f.render_widget(password_input, chunks[1]);
 
     // Info section
@@ -410,11 +345,7 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -439,11 +370,7 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
         let empty_msg = Paragraph::new("No passwords stored yet.\nCreate one from the main menu!")
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .title("Password List")
-                    .borders(Borders::ALL),
-            );
+            .block(Block::default().title("Password List").borders(Borders::ALL));
         f.render_widget(empty_msg, area);
         return;
     }
@@ -454,10 +381,7 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
         .enumerate()
         .map(|(i, entry)| {
             let style = if i == app.selected_list_item {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -489,21 +413,13 @@ fn render_view(f: &mut Frame, area: Rect, app: &App) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5),
-            Constraint::Length(5),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(5), Constraint::Length(5), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let app_name = Paragraph::new(entry.app_name.as_str())
         .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("Application Name")
-                .borders(Borders::ALL),
-        )
+        .block(Block::default().title("Application Name").borders(Borders::ALL))
         .wrap(Wrap { trim: false });
     f.render_widget(app_name, chunks[0]);
 
@@ -539,22 +455,14 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
         let empty_msg = Paragraph::new("No passwords stored yet.\nCreate some passwords first!")
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Update Auto-generated Password"),
-            );
+            .block(Block::default().borders(Borders::ALL).title("Update Auto-generated Password"));
         f.render_widget(empty_msg, area);
         return;
     }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(5),
-            Constraint::Length(5),
-            Constraint::Length(3),
-        ])
+        .constraints([Constraint::Min(5), Constraint::Length(5), Constraint::Length(3)])
         .margin(2)
         .split(area);
 
@@ -563,12 +471,10 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
         let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
             .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
             .block(
-                Block::default()
-                    .title("Edit Application Name (Enter to save, Esc to cancel)")
-                    .borders(Borders::ALL),
+                Block::default().title("Edit Application Name (Enter to save, Esc to cancel)").borders(Borders::ALL),
             );
         f.render_widget(app_name_input, chunks[0]);
-        
+
         let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
         let cursor_y = chunks[0].y + 1;
         f.set_cursor_position((cursor_x, cursor_y));
@@ -581,10 +487,7 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
             .map(|(i, entry)| {
                 let content = format!("  {}  ", entry.app_name);
                 let style = if i == app.selected_list_item {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -618,11 +521,7 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -636,11 +535,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         let empty_msg = Paragraph::new("No passwords stored yet.\nCreate some passwords first!")
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Update Custom Password"),
-            );
+            .block(Block::default().borders(Borders::ALL).title("Update Custom Password"));
         f.render_widget(empty_msg, area);
         return;
     }
@@ -649,12 +544,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
     if app.is_editing {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Length(3),
-                Constraint::Length(5),
-                Constraint::Length(3),
-            ])
+            .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Length(3)])
             .margin(2)
             .split(area);
 
@@ -664,14 +554,10 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(Color::White)
         };
-        
+
         let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
             .style(app_name_style)
-            .block(
-                Block::default()
-                    .title("Application Name")
-                    .borders(Borders::ALL),
-            );
+            .block(Block::default().title("Application Name").borders(Borders::ALL));
         f.render_widget(app_name_input, chunks[0]);
 
         // Password input
@@ -680,14 +566,10 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(Color::White)
         };
-        
+
         let password_input = Paragraph::new(typed_password(app))
             .style(password_style)
-            .block(
-                Block::default()
-                    .title("Password (F2: show/hide)")
-                    .borders(Borders::ALL),
-            );
+            .block(Block::default().title("Password (F2: show/hide)").borders(Borders::ALL));
         f.render_widget(password_input, chunks[1]);
 
         // Info section
@@ -702,11 +584,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
 
         // Status message
         if !app.status_message.is_empty() {
-            let status_color = if app.status_message.starts_with('✓') {
-                Color::Green
-            } else {
-                Color::Red
-            };
+            let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
             let status = Paragraph::new(app.status_message.as_str())
                 .style(Style::default().fg(status_color))
                 .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -727,11 +605,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         // Show list for selection
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(5),
-                Constraint::Length(5),
-                Constraint::Length(3),
-            ])
+            .constraints([Constraint::Min(5), Constraint::Length(5), Constraint::Length(3)])
             .margin(2)
             .split(area);
 
@@ -742,10 +616,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             .map(|(i, entry)| {
                 let content = format!("  {}  ", entry.app_name);
                 let style = if i == app.selected_list_item {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -775,11 +646,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
 
         // Status message
         if !app.status_message.is_empty() {
-            let status_color = if app.status_message.starts_with('✓') {
-                Color::Green
-            } else {
-                Color::Red
-            };
+            let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
             let status = Paragraph::new(app.status_message.as_str())
                 .style(Style::default().fg(status_color))
                 .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -794,22 +661,14 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
         let empty_msg = Paragraph::new("No passwords stored yet.\nNothing to delete!")
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Delete Password"),
-            );
+            .block(Block::default().borders(Borders::ALL).title("Delete Password"));
         f.render_widget(empty_msg, area);
         return;
     }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(8),
-            Constraint::Length(5),
-            Constraint::Length(3),
-        ])
+        .constraints([Constraint::Min(8), Constraint::Length(5), Constraint::Length(3)])
         .margin(2)
         .split(area);
 
@@ -820,10 +679,7 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
         .enumerate()
         .map(|(i, entry)| {
             let style = if i == app.selected_list_item {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -854,11 +710,7 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -886,14 +738,10 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::White)
     };
-    
+
     let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(app_name_style)
-        .block(
-            Block::default()
-                .title("Application Name")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Application Name").borders(Borders::ALL));
     f.render_widget(app_name_input, chunks[0]);
 
     // TTL input
@@ -902,14 +750,10 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::White)
     };
-    
+
     let ttl_input = Paragraph::new(app.length_input.value.as_str())
         .style(ttl_style)
-        .block(
-            Block::default()
-                .title("TTL in seconds (default: 300 seconds = 5 minutes)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("TTL in seconds (default: 300 seconds = 5 minutes)").borders(Borders::ALL));
     f.render_widget(ttl_input, chunks[1]);
 
     // Info section
@@ -928,11 +772,7 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -955,22 +795,13 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
 fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let app_name_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("Application Name")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("Application Name").borders(Borders::ALL));
     f.render_widget(app_name_input, chunks[0]);
 
     // Info section
@@ -985,11 +816,7 @@ fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -1006,22 +833,13 @@ fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
 fn render_export(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let file_path_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("File Path (e.g., passwords.csv)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("File Path (e.g., passwords.csv)").borders(Borders::ALL));
     f.render_widget(file_path_input, chunks[0]);
 
     // Info section
@@ -1036,11 +854,7 @@ fn render_export(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));
@@ -1057,22 +871,13 @@ fn render_export(f: &mut Frame, area: Rect, app: &App) {
 fn render_import(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let file_path_input = Paragraph::new(app.app_name_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(
-            Block::default()
-                .title("File Path (e.g., passwords.csv)")
-                .borders(Borders::ALL),
-        );
+        .block(Block::default().title("File Path (e.g., passwords.csv)").borders(Borders::ALL));
     f.render_widget(file_path_input, chunks[0]);
 
     // Info section
@@ -1087,11 +892,7 @@ fn render_import(f: &mut Frame, area: Rect, app: &App) {
 
     // Status message
     if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') {
-            Color::Green
-        } else {
-            Color::Red
-        };
+        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
         let status = Paragraph::new(app.status_message.as_str())
             .style(Style::default().fg(status_color))
             .block(Block::default().borders(Borders::ALL).title("Status"));

@@ -22,9 +22,7 @@ pub struct EventHandler {
 impl EventHandler {
     /// Creates a new EventHandler with the specified poll timeout
     pub fn new(poll_timeout_ms: u64) -> Self {
-        Self {
-            poll_timeout: Duration::from_millis(poll_timeout_ms),
-        }
+        Self { poll_timeout: Duration::from_millis(poll_timeout_ms) }
     }
 
     /// Polls for the next event, blocking until one is available or timeout.

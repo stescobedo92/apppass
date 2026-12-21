@@ -183,9 +183,9 @@ fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<(
 
     let target = Path::new(path);
     let directory = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = target.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path does not name a file")
-    })?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path does not name a file"))?;
     // An unpredictable name, created exclusively: nothing can be waiting at that path.
     let suffix = crate::app::password::random_alphanumeric(16);
     let temporary = directory.join(format!(".{}.{suffix}.tmp", name.to_string_lossy()));
@@ -260,11 +260,8 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
             problems.push(format!("line {line}: expected 2 fields (application,password), found {}", record.len()));
             continue;
         }
-        let (name, password) = if current_format {
-            (restore(&record[0]), restore(&record[1]))
-        } else {
-            (&record[0], &record[1])
-        };
+        let (name, password) =
+            if current_format { (restore(&record[0]), restore(&record[1])) } else { (&record[0], &record[1]) };
 
         if let Err(error) = names::validate(name) {
             problems.push(format!("line {line}: {error}"));
@@ -590,7 +587,9 @@ mod tests {
 
     #[test]
     fn an_invalid_name_or_an_empty_password_stops_the_import() {
-        for content in ["gmail,first\n,nameless\n", "gmail,first\nbank,\n", "gmail,first\n\"esc\x1b[2K\",x\n", " padded,x\n"] {
+        for content in
+            ["gmail,first\n,nameless\n", "gmail,first\nbank,\n", "gmail,first\n\"esc\x1b[2K\",x\n", " padded,x\n"]
+        {
             memory::fresh();
             let file = file_with(content);
 

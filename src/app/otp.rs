@@ -21,9 +21,9 @@ use crate::app::password::random_alphanumeric;
 pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
     let length = check_length(length)?;
     let ttl_seconds = check_ttl(ttl_seconds)?;
-    let expires_at = now().checked_add(ttl_seconds).ok_or_else(|| {
-        AppError::InvalidInput("the time-to-live is too far in the future".to_string())
-    })?;
+    let expires_at = now()
+        .checked_add(ttl_seconds)
+        .ok_or_else(|| AppError::InvalidInput("the time-to-live is too far in the future".to_string()))?;
 
     // A temporary password is deleted when it expires, so it must never take the place of a
     // permanent one: `create_temporary` refuses to. Replacing another temporary one is fine.

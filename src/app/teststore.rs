@@ -114,9 +114,7 @@ pub mod memory {
     /// The user names stored under `service`, sorted.
     #[allow(dead_code)] // hook for the regression tests that need this condition
     pub fn users_of(service: &str) -> Vec<String> {
-        SECRETS.with(|s| {
-            s.borrow().keys().filter(|(svc, _)| svc == service).map(|(_, user)| user.clone()).collect()
-        })
+        SECRETS.with(|s| s.borrow().keys().filter(|(svc, _)| svc == service).map(|(_, user)| user.clone()).collect())
     }
 
     pub struct MemoryCredential {
@@ -143,9 +141,9 @@ pub mod memory {
 
         fn get_secret(&self) -> Result<Vec<u8>> {
             let denied = DENY_READS_OF.with(|d| {
-                d.borrow().as_ref().is_some_and(|(service, except)| {
-                    *service == self.service && !except.contains(&self.user)
-                })
+                d.borrow()
+                    .as_ref()
+                    .is_some_and(|(service, except)| *service == self.service && !except.contains(&self.user))
             });
             if denied {
                 return Err(read_denied());
@@ -231,10 +229,8 @@ pub mod file {
             // Write to a temporary file and rename it into place, so that a concurrent reader
             // never sees a half-written credential. Each single operation is atomic, exactly
             // like in a real credential store; nothing spans several operations.
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+            let nanos =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let temp = self.dir.join(format!(".tmp-{}-{}", std::process::id(), nanos));
             std::fs::write(&temp, secret).map_err(platform_failure)?;
             let mut last_error = None;
@@ -307,11 +303,7 @@ pub mod file {
 
     impl CredentialBuilderApi for Builder {
         fn build(&self, _target: Option<&str>, service: &str, user: &str) -> Result<Box<Credential>> {
-            Ok(Box::new(FileCredential {
-                dir: self.dir.clone(),
-                service: service.to_string(),
-                user: user.to_string(),
-            }))
+            Ok(Box::new(FileCredential { dir: self.dir.clone(), service: service.to_string(), user: user.to_string() }))
         }
 
         fn as_any(&self) -> &dyn Any {

@@ -448,6 +448,16 @@ integration tests run a binary built with the test-only `test-store` feature aga
 directory. A `test-store` build refuses to start unless `APPPASS_TEST_STORE` points to a directory,
 so do not enable that feature for a binary you intend to use.
 
+Before sending a change, format and lint it the way CI does:
+
+```bash
+cargo fmt
+cargo clippy --all-targets --features test-store -- -D warnings
+```
+
+The code is a library with a thin program on top: `src/lib.rs` holds the vault (`src/app`), the
+command line (`src/cli`) and the interactive interface (`src/ui`), and `src/main.rs` only starts it.
+
 ---
 
 ## 🙌 **Contribute**

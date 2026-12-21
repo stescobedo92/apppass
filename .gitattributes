@@ -1,0 +1,4 @@
+# Rust sources and shell scripts are checked out with LF on every platform, so that
+# `cargo fmt --check` and the scripts behave the same on Windows as in CI.
+*.rs text eol=lf
+*.sh text eol=lf

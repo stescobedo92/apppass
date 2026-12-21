@@ -1,0 +1,312 @@
+//! The command line: parsing, running the requested actions and reporting the result.
+
+mod args;
+mod output;
+
+use crate::app::display::{printable, secret_for_output};
+use crate::app::error::{AppError, AppResult};
+use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
+use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
+use crate::app::otp::generate_otp;
+use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
+use crate::app::password::{
+    delete_password, generate_memorizable_password, generate_save_safety_password, get_password_for_specify_app,
+    update_password, update_password_regenerate,
+};
+use crate::app::transfer::{export_passwords, import_passwords, plan_import, OnConflict};
+use output::{
+    at_a_terminal, describe_export, describe_import, describe_kind, read_new_password, Delivery, PLAIN_TEXT_WARNING,
+};
+
+/// Parses the command line, runs what it asks for and returns the process exit code.
+pub fn run() -> i32 {
+    let apppass = args::command().get_matches();
+
+    // The command line is fully parsed before anything reaches the credential store:
+    // `--help`, `--version` and usage errors never read or modify it.
+
+    // If UI flag is set, launch the interactive TUI
+    #[cfg(feature = "tui")]
+    if *apppass.get_one::<bool>("ui").unwrap_or(&false) {
+        return match crate::ui::run_tui() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error running UI: {}", e);
+                1
+            }
+        };
+    }
+
+    match execute(&apppass) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            error.exit_code()
+        }
+    }
+}
+
+/// Arguments that read or modify the vault.
+const VAULT_ACTIONS: [&str; 12] = [
+    "app",
+    "list",
+    "get",
+    "delete",
+    "update",
+    "update-custom",
+    "export",
+    "import",
+    "otp",
+    "memorizable",
+    "doctor",
+    "adopt",
+];
+
+/// Housekeeping done once before a command works with the vault.
+fn prepare_vault() {
+    crate::app::keyring::purge_expired();
+}
+
+/// `--password VALUE` used to carry the new password. It is refused: by the time apppass
+/// sees it, the value is already in the shell history and was visible in the process list.
+fn refuse_password_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if arguments.get_one::<String>("password").is_none() {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "a password is no longer accepted on the command line, where other programs can see it and \
+         the shell history keeps it. Run `apppass --update-custom NAME` and type it at the prompt, \
+         or send it through standard input"
+            .to_string(),
+    ))
+}
+
+/// `--lock SECONDS` printed "Auto-lock set" and did nothing: a command ends as soon as it has
+/// answered, so there is nothing left to lock. It is refused rather than silently accepted.
+fn refuse_lock_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if arguments.get_one::<String>("lock").is_none() {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "--lock was removed because it never locked anything: a command ends as soon as it has answered. \
+         Auto-lock belongs to the interactive interface (`apppass --ui`), which closes itself after a \
+         time without input; set that time from its \"Auto-Lock\" menu entry"
+            .to_string(),
+    ))
+}
+
+/// `-i` / `--interactive` opened a numbered menu that did the same as the terminal interface
+/// with fewer safeguards. It was retired; the option is refused so that a script or a habit
+/// that still uses it gets an answer instead of an unknown-argument error.
+fn refuse_interactive_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if !*arguments.get_one::<bool>("interactive").unwrap_or(&false) {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "the console menu (-i, --interactive) was removed: it duplicated the terminal interface. \
+         Run `apppass --ui` for the interactive interface, or `apppass --help` for the commands"
+            .to_string(),
+    ))
+}
+
+/// Prints the applications in the vault. Their passwords are included only when asked for.
+fn print_applications(show: bool) -> AppResult<()> {
+    let applications = list_applications()?;
+    if applications.is_empty() {
+        // A program reading the list must get an empty list, not a sentence.
+        if at_a_terminal() {
+            println!("No applications stored.");
+        } else {
+            eprintln!("No applications stored.");
+        }
+        return Ok(());
+    }
+
+    for (record, password) in applications {
+        if show {
+            println!("Application Name: {}", printable(&record.name));
+            match password {
+                Some(password) => println!("Password: {}", secret_for_output(&password, at_a_terminal())),
+                None => println!("Password: (missing from the credential store; run `apppass --doctor`)"),
+            }
+            println!();
+        } else if at_a_terminal() {
+            let missing = if password.is_none() { ", MISSING: run `apppass --doctor`" } else { "" };
+            println!("  {}  ({}{})", printable(&record.name), describe_kind(&record), missing);
+        } else {
+            println!("{}", printable(&record.name));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the index against the credential store and reports every disagreement. Nothing is
+/// modified unless `repair_requested`, and even then only entries whose password is confirmed
+/// to be absent are removed from the index.
+fn run_doctor(repair_requested: bool) -> AppResult<()> {
+    if repair_requested {
+        for name in repair()? {
+            println!("Removed '{}' from the list: no password was stored for it.", printable(&name));
+        }
+    }
+
+    let report = diagnose()?;
+    if report.is_empty() {
+        println!("No applications stored.");
+        return Ok(());
+    }
+
+    let (mut missing, mut unreadable, mut weak) = (0, 0, 0);
+    for (name, health) in &report {
+        match health {
+            Health::Ok => println!("  ok          {}", printable(name)),
+            Health::Weak(reason) => {
+                weak += 1;
+                println!("  weak        {}  ({})", printable(name), reason);
+            }
+            Health::Missing => {
+                missing += 1;
+                println!("  missing     {}  (listed, but no password is stored)", printable(name));
+            }
+            Health::Unreadable(error) => {
+                unreadable += 1;
+                println!("  unreadable  {}  ({})", printable(name), error);
+            }
+        }
+    }
+    println!(
+        "{} applications: {} ok, {} weak, {} missing, {} unreadable.",
+        report.len(),
+        report.len() - weak - missing - unreadable,
+        weak,
+        missing,
+        unreadable
+    );
+    if weak > 0 {
+        println!("Replace each weak password with `apppass --update <name>` and change it on the site.");
+    }
+    if missing > 0 {
+        println!("Run `apppass --doctor --repair` to remove the missing ones from the list.");
+    }
+    if weak + missing + unreadable > 0 {
+        return Err(AppError::Inconsistent(format!(
+            "the vault needs attention: {weak} weak, {missing} missing, {unreadable} unreadable"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs the actions requested on the command line, stopping at the first one that fails.
+/// Results go to standard output; the caller reports the error on standard error.
+fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
+    let given = |id: &str| apppass.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    if VAULT_ACTIONS.iter().any(|id| given(id)) {
+        prepare_vault();
+    }
+
+    refuse_password_argument(apppass)?;
+    refuse_lock_argument(apppass)?;
+    refuse_interactive_argument(apppass)?;
+    let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
+    let delivery = Delivery::from(apppass)?;
+
+    if let Some(name) = apppass.get_one::<String>("app") {
+        let password = generate_save_safety_password(name, length)?;
+        delivery.produced(&password, &format!("Password saved securely for '{}'.", printable(name)));
+    }
+
+    if *apppass.get_one::<bool>("list").unwrap_or(&false) {
+        print_applications(delivery.show)?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("adopt") {
+        adopt(name)?;
+        println!("'{}' is now listed.", printable(name));
+    }
+
+    if *apppass.get_one::<bool>("doctor").unwrap_or(&false) {
+        run_doctor(*apppass.get_one::<bool>("repair").unwrap_or(&false))?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("get") {
+        let password = get_password_for_specify_app(name)?;
+        delivery.requested(name, &password)?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("delete") {
+        delete_password(name)?;
+        println!("Password for '{}' deleted successfully.", printable(name));
+    }
+
+    // Update command - regenerates a new secure password
+    if let Some(name) = apppass.get_one::<String>("update") {
+        let new_password = update_password_regenerate(name, length)?;
+        delivery.produced(&new_password, &format!("Password updated successfully for '{}'.", printable(name)));
+    }
+
+    // Update custom command - the new password is typed at a hidden prompt or piped in
+    if let Some(name) = apppass.get_one::<String>("update-custom") {
+        let new_password = read_new_password(&format!("New password for '{}'", printable(name)))?;
+        update_password(name, &new_password)?;
+        println!("Password updated successfully for '{}'.", printable(name));
+    }
+
+    if let Some(path) = apppass.get_one::<String>("export") {
+        let summary = export_passwords(path, *apppass.get_one::<bool>("force").unwrap_or(&false))?;
+        println!("{}", describe_export(path, &summary));
+        if summary.exported > 0 {
+            eprintln!("{}", PLAIN_TEXT_WARNING);
+        }
+    }
+
+    if let Some(path) = apppass.get_one::<String>("import") {
+        let on_conflict = match apppass.get_one::<String>("on-conflict") {
+            Some(policy) => OnConflict::parse(policy)?,
+            None => OnConflict::Fail,
+        };
+        if *apppass.get_one::<bool>("dry-run").unwrap_or(&false) {
+            let plan = plan_import(path)?;
+            let (new, conflicting) = (plan.new_names(), plan.conflicting_names());
+            println!("'{}' is valid. Nothing was changed.", printable(path));
+            println!("  {} new: {}", new.len(), new.join(", "));
+            println!("  {} already in the vault: {}", conflicting.len(), conflicting.join(", "));
+        } else {
+            let summary = import_passwords(path, on_conflict)?;
+            println!("Passwords imported from '{}': {}.", printable(path), describe_import(&summary));
+        }
+    }
+
+    if let Some(name) = apppass.get_one::<String>("otp") {
+        let ttl = match apppass.get_one::<String>("ttl") {
+            Some(ttl) => parse_ttl(ttl)?,
+            None => DEFAULT_TTL_SECONDS,
+        };
+
+        let otp = generate_otp(name, ttl, length.unwrap_or_else(configured_length))?;
+        delivery.produced(
+            &otp,
+            &format!(
+                "Temporary password saved for '{}'. It expires in {} seconds; after that apppass no longer \
+                 returns it, and removes it from the credential store the next time it runs.",
+                printable(name),
+                ttl
+            ),
+        );
+    }
+
+    if let Some(name) = apppass.get_one::<String>("memorizable") {
+        let words = apppass.get_one::<String>("words").map(|w| parse_words(w)).transpose()?;
+        let (password, bits) = generate_memorizable_password(name, words)?;
+        delivery.produced(
+            &password,
+            &format!(
+                "Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy).",
+                printable(name),
+                words.unwrap_or(DEFAULT_WORDS),
+                bits
+            ),
+        );
+    }
+
+    Ok(())
+}

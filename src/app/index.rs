@@ -195,9 +195,7 @@ const READ_ATTEMPTS: usize = 20;
 /// was written in between and what was read is one version. Otherwise the read starts over.
 ///
 /// `read` returns the value stored under a key.
-fn read_consistent(
-    read: &mut dyn FnMut(&str) -> AppResult<Option<String>>,
-) -> AppResult<Option<(Head, Index)>> {
+fn read_consistent(read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> AppResult<Option<(Head, Index)>> {
     for _ in 0..READ_ATTEMPTS {
         let Some(head) = read_head(read)? else {
             return Ok(None);
@@ -545,7 +543,11 @@ mod tests {
     #[test]
     fn a_failed_change_is_not_saved() {
         memory::fresh();
-        update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) }).unwrap();
+        update(|index| {
+            index.upsert(record("gmail", Kind::Auto));
+            Ok(())
+        })
+        .unwrap();
 
         let result: AppResult<()> = update(|index| {
             index.remove("gmail");
@@ -563,7 +565,10 @@ mod tests {
         raw_set(META_SERVICE, "index", newer);
 
         assert!(matches!(load(), Err(AppError::Inconsistent(_))));
-        let attempt = update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) });
+        let attempt = update(|index| {
+            index.upsert(record("gmail", Kind::Auto));
+            Ok(())
+        });
         assert!(attempt.is_err());
         assert_eq!(raw_get(META_SERVICE, "index").as_deref(), Some(newer));
     }
@@ -605,7 +610,8 @@ mod tests {
         // the units the store counts, not in characters.
         memory::fresh();
         memory::set_blob_limit(Some(WINDOWS_LIMIT));
-        let records: Vec<Record> = (0..60).map(|n| record(&format!("{}{n:03}", "🔐".repeat(40)), Kind::Custom)).collect();
+        let records: Vec<Record> =
+            (0..60).map(|n| record(&format!("{}{n:03}", "🔐".repeat(40)), Kind::Custom)).collect();
 
         store_all(&records);
 
@@ -627,7 +633,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(load().unwrap().records(), &records[..1]);
-        assert_eq!(memory::users_of(META_SERVICE).len(), 2, "the head and one piece: {:?}", memory::users_of(META_SERVICE));
+        assert_eq!(
+            memory::users_of(META_SERVICE).len(),
+            2,
+            "the head and one piece: {:?}",
+            memory::users_of(META_SERVICE)
+        );
     }
 
     #[test]
@@ -635,7 +646,13 @@ mod tests {
         memory::fresh();
         store_all(&many_records(3));
 
-        update(|index| { for record in many_records(3) { index.remove(&record.name); } Ok(()) }).unwrap();
+        update(|index| {
+            for record in many_records(3) {
+                index.remove(&record.name);
+            }
+            Ok(())
+        })
+        .unwrap();
 
         assert!(load().unwrap().records().is_empty());
         assert_eq!(memory::users_of(META_SERVICE), ["index"]);
@@ -649,7 +666,10 @@ mod tests {
         // after the store has already accepted nothing or only part of the new pieces.
         memory::set_blob_limit(Some(8));
 
-        let attempt = update(|index| { index.upsert(record("one-more", Kind::Auto)); Ok(()) });
+        let attempt = update(|index| {
+            index.upsert(record("one-more", Kind::Auto));
+            Ok(())
+        });
 
         assert!(matches!(attempt, Err(AppError::Store(_))), "got {attempt:?}");
         memory::set_blob_limit(None);
@@ -665,7 +685,11 @@ mod tests {
         store::entry(META_SERVICE, &piece).unwrap().delete_credential().unwrap();
 
         assert!(matches!(load(), Err(AppError::Inconsistent(_))));
-        assert!(update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) }).is_err());
+        assert!(update(|index| {
+            index.upsert(record("gmail", Kind::Auto));
+            Ok(())
+        })
+        .is_err());
     }
 
     #[test]
@@ -778,7 +802,8 @@ mod tests {
     #[test]
     fn a_piece_missing_from_a_stable_index_is_real_damage() {
         let mut store = ChangingStore {
-            entries: [("index".to_string(), head_json("a", 2, 1)), ("index.a.0".to_string(), piece_json(&["alpha"]))].into(),
+            entries: [("index".to_string(), head_json("a", 2, 1)), ("index.a.0".to_string(), piece_json(&["alpha"]))]
+                .into(),
             when_reading: String::new(),
             then: None,
         };
@@ -803,7 +828,11 @@ mod tests {
         raw_set(META_SERVICE, "index", "this is not json");
 
         assert!(matches!(load(), Err(AppError::Inconsistent(_))));
-        assert!(update(|index| { index.upsert(record("gmail", Kind::Auto)); Ok(()) }).is_err());
+        assert!(update(|index| {
+            index.upsert(record("gmail", Kind::Auto));
+            Ok(())
+        })
+        .is_err());
         assert_eq!(raw_get(META_SERVICE, "index").as_deref(), Some("this is not json"));
     }
 
@@ -914,7 +943,11 @@ mod tests {
         memory::fresh();
         legacy_vault();
         load().unwrap();
-        update(|index| { index.remove("github"); Ok(()) }).unwrap();
+        update(|index| {
+            index.remove("github");
+            Ok(())
+        })
+        .unwrap();
         raw_set(SECRET_SERVICE, "apppass_index", "github,gmail,vpn"); // an old binary ran again
 
         assert!(load().unwrap().get("github").is_none(), "the new index is the source of truth");

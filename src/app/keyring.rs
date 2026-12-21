@@ -17,10 +17,7 @@ pub const AUTO_LOCK_SETTING: &str = "auto_lock_seconds";
 
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
 }
 
 fn secret(name: &str) -> AppResult<keyring::Entry> {
@@ -302,11 +299,9 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
         .into_iter()
         .map(|record| {
             let health = match read_secret(&record.name) {
-                Ok(Some(password)) if crate::app::passphrase::is_from_the_old_generator(&password) => {
-                    Health::Weak(
-                        "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
-                    )
-                }
+                Ok(Some(password)) if crate::app::passphrase::is_from_the_old_generator(&password) => Health::Weak(
+                    "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
+                ),
                 Ok(Some(_)) => Health::Ok,
                 Ok(None) => Health::Missing,
                 Err(error) => Health::Unreadable(error),
@@ -319,11 +314,8 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
 /// Removes from the index the applications whose password is confirmed to be absent, and
 /// returns their names. Entries that merely could not be read are left untouched.
 pub fn repair() -> AppResult<Vec<String>> {
-    let missing: Vec<String> = diagnose()?
-        .into_iter()
-        .filter(|(_, health)| matches!(health, Health::Missing))
-        .map(|(name, _)| name)
-        .collect();
+    let missing: Vec<String> =
+        diagnose()?.into_iter().filter(|(_, health)| matches!(health, Health::Missing)).map(|(name, _)| name).collect();
     if !missing.is_empty() {
         index::update(|index| {
             for name in &missing {
@@ -508,7 +500,8 @@ mod tests {
 
         let listed = list_applications().unwrap();
 
-        let listed: Vec<(String, Option<String>)> = listed.into_iter().map(|(record, password)| (record.name, password)).collect();
+        let listed: Vec<(String, Option<String>)> =
+            listed.into_iter().map(|(record, password)| (record.name, password)).collect();
         assert_eq!(
             listed,
             [("github".to_string(), Some("pw-2".to_string())), ("gmail".to_string(), Some("pw-1".to_string()))]

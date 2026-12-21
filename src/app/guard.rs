@@ -162,7 +162,10 @@ mod tests {
 
     #[test]
     fn a_relative_directory_is_not_trusted() {
-        assert_eq!(user_dir(env(&[("LOCALAPPDATA", "relative"), ("HOME", "relative"), ("XDG_RUNTIME_DIR", ".")])), None);
+        assert_eq!(
+            user_dir(env(&[("LOCALAPPDATA", "relative"), ("HOME", "relative"), ("XDG_RUNTIME_DIR", ".")])),
+            None
+        );
     }
 
     #[cfg(windows)]

@@ -37,8 +37,18 @@ mod tests {
 
     #[test]
     fn ordinary_names_are_valid_including_those_the_old_format_reserved() {
-        for name in ["gmail", "My Bank", "aws,prod", "content_type", "account_otp_expiry", "apppass_index",
-                     "password_length", "index", "ñandú-✓", "a"] {
+        for name in [
+            "gmail",
+            "My Bank",
+            "aws,prod",
+            "content_type",
+            "account_otp_expiry",
+            "apppass_index",
+            "password_length",
+            "index",
+            "ñandú-✓",
+            "a",
+        ] {
             assert!(validate(name).is_ok(), "{name:?} should be valid");
         }
         assert!(validate(&"x".repeat(MAX_NAME_CHARS)).is_ok());
@@ -47,8 +57,19 @@ mod tests {
     #[test]
     fn empty_padded_overlong_and_control_character_names_are_rejected() {
         let too_long = "x".repeat(MAX_NAME_CHARS + 1);
-        for name in ["", " gmail", "gmail ", "\tgmail", "a\nb", "a\rb", "safe\x1b[2Kspoofed", "bell\x07", "c1\u{9b}2K",
-                     "gmail\u{202e}moc.live", too_long.as_str()] {
+        for name in [
+            "",
+            " gmail",
+            "gmail ",
+            "\tgmail",
+            "a\nb",
+            "a\rb",
+            "safe\x1b[2Kspoofed",
+            "bell\x07",
+            "c1\u{9b}2K",
+            "gmail\u{202e}moc.live",
+            too_long.as_str(),
+        ] {
             assert!(matches!(validate(name), Err(AppError::InvalidInput(_))), "{name:?} should be rejected");
         }
     }

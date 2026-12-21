@@ -106,13 +106,13 @@ mod tests {
         fresh_store();
         let app_name = "test_get_pw_app";
         cleanup_test_password(app_name);
-        
+
         save_to_keyring(app_name, "test_password").unwrap();
-        
+
         let result = get_password_for_specify_app(app_name);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "test_password");
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -127,15 +127,15 @@ mod tests {
         fresh_store();
         let app_name = "test_update_pw_app";
         cleanup_test_password(app_name);
-        
+
         save_to_keyring(app_name, "old_password").unwrap();
-        
+
         let result = update_password(app_name, "new_password");
         assert!(result.is_ok());
-        
+
         let retrieved = get_from_keyring(app_name).unwrap();
         assert_eq!(retrieved, "new_password");
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -150,13 +150,13 @@ mod tests {
         fresh_store();
         let app_name = "test_gen_pw_default";
         cleanup_test_password(app_name);
-        
+
         let result = generate_save_safety_password(app_name, None);
         assert!(result.is_ok());
-        
+
         let password = get_from_keyring(app_name).unwrap();
         assert_eq!(password.len(), 30); // Default length
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -165,13 +165,13 @@ mod tests {
         fresh_store();
         let app_name = "test_gen_pw_custom";
         cleanup_test_password(app_name);
-        
+
         let result = generate_save_safety_password(app_name, Some(15));
         assert!(result.is_ok());
-        
+
         let password = get_from_keyring(app_name).unwrap();
         assert_eq!(password.len(), 15);
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -180,14 +180,14 @@ mod tests {
         fresh_store();
         let app_name = "test_gen_pw_exists";
         cleanup_test_password(app_name);
-        
+
         // First save should succeed
         generate_save_safety_password(app_name, None).unwrap();
-        
+
         // Second save should fail (already exists)
         let result = generate_save_safety_password(app_name, None);
         assert!(result.is_err());
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -196,12 +196,12 @@ mod tests {
         fresh_store();
         let app_name = "test_delete_pw_app";
         cleanup_test_password(app_name);
-        
+
         save_to_keyring(app_name, "password").unwrap();
-        
+
         let result = delete_password(app_name);
         assert!(result.is_ok());
-        
+
         let retrieved = get_from_keyring(app_name);
         assert!(retrieved.is_err());
     }
@@ -217,16 +217,16 @@ mod tests {
         fresh_store();
         let app_name = "test_regen_pw_app";
         cleanup_test_password(app_name);
-        
+
         save_to_keyring(app_name, "old_password").unwrap();
-        
+
         let result = update_password_regenerate(app_name, Some(20));
         assert!(result.is_ok());
-        
+
         let new_password = result.unwrap();
         assert_eq!(new_password.len(), 20);
         assert_ne!(new_password, "old_password");
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -264,12 +264,12 @@ mod tests {
         fresh_store();
         let app_name = "test_memo_pw_exists";
         cleanup_test_password(app_name);
-        
+
         generate_memorizable_password(app_name, None).unwrap();
 
         let result = generate_memorizable_password(app_name, None);
         assert!(result.is_err());
-        
+
         cleanup_test_password(app_name);
     }
 
@@ -281,12 +281,12 @@ mod tests {
         fresh_store();
         let app_name = "test_alphanum_pw";
         cleanup_test_password(app_name);
-        
+
         generate_save_safety_password(app_name, Some(50)).unwrap();
-        
+
         let password = get_from_keyring(app_name).unwrap();
         assert!(password.chars().all(|c| c.is_alphanumeric()));
-        
+
         cleanup_test_password(app_name);
     }
 
