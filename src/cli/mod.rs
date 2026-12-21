@@ -1,6 +1,7 @@
 //! The command line: parsing, running the requested actions and reporting the result.
 
 mod args;
+mod json;
 mod output;
 
 use crate::app::details::{parse_tags, DetailsChange};
@@ -237,15 +238,49 @@ fn refuse_interactive_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
     ))
 }
 
-/// Prints the applications in the vault. Their passwords are included only when asked for.
-fn print_applications(show: bool) -> AppResult<()> {
-    let applications = list_applications()?;
+/// Commands that have a JSON form.
+const JSON_FORMS: [&str; 5] = ["list", "info", "history", "trash", "doctor"];
+
+/// Whether `--json` was given. It is an error without a command that has a JSON form: a
+/// program that asked for JSON must not be handed something else.
+fn json_requested(arguments: &clap::ArgMatches) -> AppResult<bool> {
+    if !*arguments.get_one::<bool>("json").unwrap_or(&false) {
+        return Ok(false);
+    }
+    let given = |id: &&str| arguments.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    if !JSON_FORMS.iter().any(given) {
+        return Err(AppError::InvalidInput(
+            "--json goes with a command that reports something: --list, --info, --history, --trash or --doctor"
+                .to_string(),
+        ));
+    }
+    Ok(true)
+}
+
+/// Prints the applications in the vault that `text` finds (all of them when it is empty).
+/// Their passwords are included only when asked for.
+fn print_applications(show: bool, text: &str, as_json: bool) -> AppResult<()> {
+    let mut applications = list_applications()?;
+    applications.retain(|(record, _)| crate::app::search::matches(record, text));
+
+    if as_json {
+        let entries: Vec<json::Entry> = applications
+            .iter()
+            .map(|(record, password)| json::Entry::listed(record, password.as_deref(), show))
+            .collect();
+        return json::print(&entries);
+    }
     if applications.is_empty() {
+        let nothing = if text.trim().is_empty() {
+            "No applications stored.".to_string()
+        } else {
+            format!("No application has '{}' in what is recorded about it.", printable(text))
+        };
         // A program reading the list must get an empty list, not a sentence.
         if at_a_terminal() {
-            println!("No applications stored.");
+            println!("{nothing}");
         } else {
-            eprintln!("No applications stored.");
+            eprintln!("{nothing}");
         }
         return Ok(());
     }
@@ -277,14 +312,28 @@ fn print_applications(show: bool) -> AppResult<()> {
 /// Checks the index against the credential store and reports every disagreement. Nothing is
 /// modified unless `repair_requested`, and even then only entries whose password is confirmed
 /// to be absent are removed from the index.
-fn run_doctor(repair_requested: bool) -> AppResult<()> {
+fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
     if repair_requested {
         for name in repair()? {
-            println!("Removed '{}' from the list: no password was stored for it.", printable(&name));
+            let removed = format!("Removed '{}' from the list: no password was stored for it.", printable(&name));
+            // Standard output is the report alone when a program reads it.
+            if as_json {
+                eprintln!("{removed}");
+            } else {
+                println!("{removed}");
+            }
         }
     }
 
     let report = diagnose()?;
+    if as_json {
+        json::print(&json::report(&report))?;
+        let needs_attention = report.iter().filter(|(_, health)| !matches!(health, Health::Ok)).count();
+        return match needs_attention {
+            0 => Ok(()),
+            entries => Err(AppError::Inconsistent(format!("the vault needs attention: {entries} of its entries"))),
+        };
+    }
     if report.is_empty() {
         println!("No applications stored.");
         return Ok(());
@@ -360,6 +409,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     // Checked before anything is created, so that a detail that is not valid creates nothing.
     let details = details_requested(apppass)?;
     let previous = previous_requested(apppass)?;
+    let as_json = json_requested(apppass)?;
 
     if let Some(name) = apppass.get_one::<String>("app") {
         let password = generate_save_safety_password(name, length)?;
@@ -373,11 +423,16 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("info") {
-        println!("{}", describe_record(&record_for(name)?));
+        let record = record_for(name)?;
+        if as_json {
+            json::print(&json::Entry::of(&record))?;
+        } else {
+            println!("{}", describe_record(&record));
+        }
     }
 
-    if *apppass.get_one::<bool>("list").unwrap_or(&false) {
-        print_applications(delivery.show)?;
+    if let Some(text) = apppass.get_one::<String>("list") {
+        print_applications(delivery.show, text, as_json)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("adopt") {
@@ -386,7 +441,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if *apppass.get_one::<bool>("doctor").unwrap_or(&false) {
-        run_doctor(*apppass.get_one::<bool>("repair").unwrap_or(&false))?;
+        run_doctor(*apppass.get_one::<bool>("repair").unwrap_or(&false), as_json)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("get") {
@@ -398,7 +453,12 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("history") {
-        println!("{}", describe_history(name, &history_of(name)?));
+        let versions = history_of(name)?;
+        if as_json {
+            json::print(&json::history(&versions))?;
+        } else {
+            println!("{}", describe_history(name, &versions));
+        }
     }
 
     if let Some(name) = apppass.get_one::<String>("rollback") {
@@ -421,7 +481,12 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if *apppass.get_one::<bool>("trash").unwrap_or(&false) {
-        println!("{}", describe_trash(&trash()?));
+        let deleted = trash()?;
+        if as_json {
+            json::print(&json::trash(&deleted))?;
+        } else {
+            println!("{}", describe_trash(&deleted));
+        }
     }
 
     if *apppass.get_one::<bool>("empty-trash").unwrap_or(&false) {

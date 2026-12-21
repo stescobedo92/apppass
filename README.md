@@ -144,6 +144,43 @@ $ ./apppass --list
 `--list --show` includes the passwords. When the output is captured, `--list` prints just the
 names, one per line.
 
+Give `--list` a text to see only the entries that have it in their name, user name, address, tags
+or notes. Upper and lower case are the same, and every word must be found:
+
+```bash
+$ ./apppass --list work
+  github  (generated)  octocat  [work, code]
+$ ./apppass --list "example.com personal"
+```
+
+#### For programs
+
+`--json` prints the result as JSON instead of text, for `--list`, `--info`, `--history`, `--trash`
+and `--doctor`. Every key is always present, dates are seconds since the Unix epoch, and a password
+appears only if you also pass `--show`:
+
+```bash
+$ ./apppass --list --json
+[
+  {
+    "name": "github",
+    "kind": "generated",
+    "username": "octocat",
+    "url": "https://github.com/login",
+    "tags": ["work", "code"],
+    "notes": "",
+    "created_at": 1797882557,
+    "changed_at": 1797882557,
+    "expires_at": null,
+    "previous_passwords": 0,
+    "password_stored": true
+  }
+]
+$ ./apppass --list --json | jq -r '.[] | select(.tags | index("work")) | .name'
+```
+
+Errors are still text on standard error, and the exit code says what happened.
+
 ---
 
 ### 📝 **Record Who Signs In and Where**

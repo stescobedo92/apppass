@@ -924,10 +924,16 @@ fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
 // --- Nothing printed can drive the terminal -----------------------------------------------------
 
 /// A name that clears the line, rewrites it and changes the window title when printed raw.
-const HOSTILE_NAME: &str = "safe\u{1b}[2K\u{1b}[1Gspoofed-line\u{1b}]0;pwned-title\u{7}";
+/// Escape sequences, and the characters that the JSON encoder does not escape by itself: the
+/// eight-bit form of "escape [" (U+009B), delete (U+007F) and a text-direction override.
+const HOSTILE_NAME: &str = "safe\u{1b}[2K\u{1b}[1Gspoofed-line\u{1b}]0;pwned-title\u{7}\u{9b}31m\u{7f}\u{202e}txt.exe";
 
+/// Whether `text` has anything that makes a terminal do something, or show the text around
+/// it in another order.
 fn has_control_characters(text: &str) -> bool {
-    text.chars().any(|c| c.is_control() && c != '\n' && c != '\r')
+    let reorders =
+        |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().any(|c| (c.is_control() && c != '\n' && c != '\r') || reorders(c))
 }
 
 #[test]
@@ -937,8 +943,16 @@ fn a_hostile_name_already_in_the_vault_is_printed_harmlessly() {
     sandbox.store_directly("apppass", HOSTILE_NAME, "pw1");
     assert!(sandbox.run(&["--adopt", HOSTILE_NAME]).status.success());
 
-    for args in [vec!["--list"], vec!["--doctor"], vec!["--get", HOSTILE_NAME], vec!["--delete", HOSTILE_NAME, "--yes"]]
-    {
+    let harmless = [
+        vec!["--list"],
+        vec!["--list", "--json"],
+        vec!["--doctor"],
+        vec!["--doctor", "--json"],
+        vec!["--info", HOSTILE_NAME, "--json"],
+        vec!["--get", HOSTILE_NAME],
+        vec!["--delete", HOSTILE_NAME, "--yes"],
+    ];
+    for args in harmless {
         let output = sandbox.run(&args);
         let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
         assert!(!has_control_characters(&stdout), "{args:?} printed control characters: {stdout:?}");
@@ -962,6 +976,18 @@ fn hostile_text_in_an_error_message_is_printed_harmlessly() {
         let stderr = stderr_of(&output);
         assert!(!has_control_characters(&stderr), "{args:?} printed control characters: {stderr:?}");
     }
+}
+
+#[test]
+fn hostile_text_in_json_is_escaped_and_still_decodes_to_the_exact_value() {
+    let sandbox = Sandbox::new();
+    sandbox.store_directly("apppass", HOSTILE_NAME, "pw1");
+    assert!(sandbox.run(&["--adopt", HOSTILE_NAME]).status.success());
+
+    let output = sandbox.run(&["--list", "--json"]);
+
+    assert!(!has_control_characters(&stdout_of(&output)), "{:?}", stdout_of(&output));
+    assert_eq!(json_of(&output)[0]["name"], HOSTILE_NAME, "a program still gets the name as it is");
 }
 
 // --- Secrets are not shown unless asked for ---------------------------------------------------
@@ -1424,6 +1450,153 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--rollback", "gmail"]).status.success());
     assert_eq!(sandbox.password_of("gmail").as_deref(), Some(first.as_str()));
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
+}
+
+// --- Finding entries, and output that a program can read -----------------------------------
+
+/// "github", "gmail" and "bank", the first two with details.
+fn vault_with_three_entries() -> Sandbox {
+    let sandbox = Sandbox::new();
+    let github =
+        ["--app", "github", "--username", "octocat", "--url", "https://github.com/login", "--tags", "work, code"];
+    let gmail = ["--app", "gmail", "--username", "me@example.com", "--tags", "personal", "--notes", "Recovery codes"];
+    assert!(sandbox.run(&github).status.success());
+    assert!(sandbox.run(&gmail).status.success());
+    assert!(sandbox.run(&["--app", "bank"]).status.success());
+    sandbox
+}
+
+/// The names printed by `apppass --list TEXT` when a program reads them.
+fn found(sandbox: &Sandbox, text: &str) -> Vec<String> {
+    let output = sandbox.run(&["--list", text]);
+    assert!(output.status.success(), "{text}: stderr={}", stderr_of(&output));
+    stdout_of(&output).lines().map(String::from).collect()
+}
+
+fn json_of(output: &Output) -> serde_json::Value {
+    assert!(output.status.success() || output.status.code() == Some(1), "stderr={}", stderr_of(output));
+    serde_json::from_str(&stdout_of(output))
+        .unwrap_or_else(|error| panic!("not JSON ({error}):\n{}", stdout_of(output)))
+}
+
+#[test]
+fn listing_with_a_text_shows_the_entries_that_have_it_anywhere() {
+    let sandbox = vault_with_three_entries();
+
+    assert_eq!(found(&sandbox, "git"), ["github"], "in the name");
+    assert_eq!(found(&sandbox, "EXAMPLE.com"), ["gmail"], "in the user name, whatever the case");
+    assert_eq!(found(&sandbox, "login"), ["github"], "in the address");
+    assert_eq!(found(&sandbox, "work"), ["github"], "in a tag");
+    assert_eq!(found(&sandbox, "recovery"), ["gmail"], "in the notes");
+    assert_eq!(found(&sandbox, "g"), ["github", "gmail"]);
+    assert!(found(&sandbox, "nothing-like-this").is_empty());
+}
+
+#[test]
+fn every_word_of_the_text_must_be_found() {
+    let sandbox = vault_with_three_entries();
+
+    assert_eq!(found(&sandbox, "personal me@"), ["gmail"]);
+    assert!(found(&sandbox, "personal octocat").is_empty(), "no entry has both");
+}
+
+#[test]
+fn a_list_without_a_text_is_still_everything() {
+    let sandbox = vault_with_three_entries();
+
+    assert_eq!(sandbox.stdout(&["--list"]).lines().collect::<Vec<_>>(), ["bank", "github", "gmail"]);
+    assert_eq!(sandbox.stdout(&["-l"]).lines().count(), 3);
+    assert_eq!(sandbox.stdout(&["--list", "--show"]).matches("Password:").count(), 3, "--show is not a text");
+}
+
+#[test]
+fn listing_as_json_gives_what_is_recorded_and_no_password() {
+    let sandbox = vault_with_three_entries();
+    let password = sandbox.password_of("github").unwrap();
+
+    let output = sandbox.run(&["--list", "--json"]);
+    let listed = json_of(&output);
+
+    let entries = listed.as_array().expect("an array");
+    let names: Vec<&str> = entries.iter().map(|entry| entry["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["bank", "github", "gmail"]);
+    let github = &entries[1];
+    assert_eq!(github["kind"], "generated");
+    assert_eq!(github["username"], "octocat");
+    assert_eq!(github["url"], "https://github.com/login");
+    assert_eq!(github["tags"], serde_json::json!(["work", "code"]));
+    assert!(github["created_at"].is_u64() && github["changed_at"].is_u64(), "{github}");
+    assert_eq!(github["previous_passwords"], 0);
+    assert_eq!(github["password_stored"], true);
+    assert!(github.get("password").is_none(), "{github}");
+    assert_eq!(entries[0]["username"], "", "a field with nothing recorded is there, and empty");
+    assert!(!stdout_of(&output).contains(&password));
+}
+
+#[test]
+fn listing_as_json_includes_the_passwords_only_with_show() {
+    let sandbox = vault_with_three_entries();
+    let password = sandbox.password_of("bank").unwrap();
+
+    let listed = json_of(&sandbox.run(&["--list", "bank", "--json", "--show"]));
+
+    assert_eq!(listed.as_array().unwrap().len(), 1, "the text narrows the JSON list too");
+    assert_eq!(listed[0]["password"], password.as_str());
+}
+
+#[test]
+fn an_empty_vault_lists_as_an_empty_json_array() {
+    let output = Sandbox::new().run(&["--list", "--json"]);
+
+    assert_eq!(json_of(&output), serde_json::json!([]));
+    assert_eq!(stderr_of(&output), "", "nothing else is said to a program");
+}
+
+#[test]
+fn info_history_and_trash_have_json_forms() {
+    let sandbox = vault_with_three_entries();
+    assert!(sandbox.run(&["--update", "github"]).status.success());
+    assert!(sandbox.run(&["--delete", "bank", "--yes"]).status.success());
+
+    let info = json_of(&sandbox.run(&["--info", "github", "--json"]));
+    assert_eq!((info["name"].as_str(), info["username"].as_str()), (Some("github"), Some("octocat")));
+    assert_eq!(info["previous_passwords"], 1);
+    assert!(info.get("password").is_none());
+
+    let history = json_of(&sandbox.run(&["--history", "github", "--json"]));
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!((history[0]["number"].as_u64(), history[0]["kind"].as_str()), (Some(1), Some("generated")));
+    assert!(history[0]["replaced_at"].is_u64());
+
+    let trash = json_of(&sandbox.run(&["--trash", "--json"]));
+    assert_eq!(trash[0]["name"], "bank");
+    assert!(trash[0]["deleted_at"].as_u64() < trash[0]["kept_until"].as_u64());
+}
+
+#[test]
+fn the_doctor_reports_as_json_and_keeps_its_exit_code() {
+    let sandbox = vault_with_three_entries();
+    sandbox.remove_directly("apppass", "bank");
+
+    let output = sandbox.run(&["--doctor", "--json"]);
+    let report = json_of(&output);
+
+    assert_eq!(output.status.code(), Some(1), "a vault that needs attention is still an error");
+    assert_eq!((report["ok"].as_u64(), report["missing"].as_u64()), (Some(2), Some(1)));
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!((entries[0]["name"].as_str(), entries[0]["status"].as_str()), (Some("bank"), Some("missing")));
+    assert_eq!(entries[1]["status"], "ok");
+}
+
+#[test]
+fn json_is_refused_by_a_command_that_has_no_json_form() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--app", "gmail", "--json"]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.password_of("gmail"), None, "nothing was created");
 }
 
 // --- Deleting: a confirmation first, and a trash to restore from ---------------------------

@@ -62,6 +62,9 @@ changes how passwords are entered and shown, which is why it is a new major vers
   (`application,password,username,url,notes,tags`); files with only the first two columns are
   still imported.
 - Every entry records when it was created and when its password was last set.
+- `--list TEXT` lists only the entries that have the text in their name, user name, address, tags
+  or notes.
+- `--json` prints `--list`, `--info`, `--history`, `--trash` and `--doctor` as JSON for programs.
 - A deleted entry goes to the trash for 30 days: `--trash` lists it, `--restore` brings it back as
   it was, `--empty-trash` destroys what is there and `--delete <app> --permanent` skips the trash.
   The interactive interface has a "Trash" entry in its menu.

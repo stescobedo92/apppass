@@ -37,8 +37,17 @@ pub fn command() -> Command {
             Arg::new("list")
                 .short('l')
                 .long("list")
+                .action(ArgAction::Set)
+                .num_args(0..=1)
+                .default_missing_value("")
+                .value_name("TEXT")
+                .help("List the applications, or only those with TEXT in their name, user name, address, tags or notes (names only; add --show to include the passwords)"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
                 .action(ArgAction::SetTrue)
-                .help("List all applications (names only; add --show to include the passwords)"),
+                .help("Print the result as JSON, for programs (with --list, --info, --history, --trash and --doctor)"),
         )
         .arg(
             Arg::new("get")

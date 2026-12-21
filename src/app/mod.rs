@@ -10,6 +10,7 @@ pub mod names;
 pub mod otp;
 pub mod passphrase;
 pub mod password;
+pub mod search;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
