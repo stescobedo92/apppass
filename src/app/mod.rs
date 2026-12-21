@@ -10,6 +10,7 @@ pub mod guard;
 pub mod index;
 pub mod keyring;
 pub mod limits;
+pub mod lock;
 pub mod names;
 pub mod otp;
 pub mod passphrase;

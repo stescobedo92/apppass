@@ -10,6 +10,18 @@ use keyring::{Entry, Error as KeyringError};
 ///
 /// In test builds (unit tests, or binaries built with the `test-store` feature) the entry is
 /// backed by a store private to the test-suite instead of the operating-system keyring.
+/// The most UTF-16 code units that the credential store takes for one value, where it is
+/// known to take few. `None` where no such limit is known.
+///
+/// The Windows credential store takes 2560 bytes for a value and measures them in UTF-16.
+pub fn most_units() -> Option<usize> {
+    #[cfg(any(test, feature = "test-store"))]
+    if let Some(bytes) = crate::app::teststore::blob_limit() {
+        return Some(bytes / 2);
+    }
+    cfg!(windows).then_some(1280)
+}
+
 pub fn entry(service: &str, user: &str) -> Result<Entry, KeyringError> {
     #[cfg(any(test, feature = "test-store"))]
     crate::app::teststore::ensure_installed();

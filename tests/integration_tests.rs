@@ -1503,6 +1503,365 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
 }
 
+// --- A master password: the vault encrypted, and locked until it is given ------------------
+
+const MASTER: &str = "correct horse battery staple";
+
+impl Sandbox {
+    /// Runs `apppass` with the master password where a script puts it.
+    fn unlocked(&self, args: &[&str]) -> Output {
+        self.run_with_env(&[("APPPASS_MASTER_PASSWORD", MASTER)], args)
+    }
+
+    /// The file in which the test store keeps what is stored for `user` under `service`:
+    /// what a program with access to the credential store could read and overwrite.
+    fn stored_file(&self, service: &str, user: &str) -> std::path::PathBuf {
+        let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        self.dir.join("store").join(format!("{}.{}", hex(service), hex(user)))
+    }
+
+    /// Everything the credential store holds, as it is stored.
+    fn everything_stored(&self) -> String {
+        std::fs::read_dir(self.dir.join("store"))
+            .unwrap()
+            .map(|file| String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap()).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// A vault with "gmail" in it and a master password. Returns it and the password of gmail.
+fn protected_vault() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "me@example.com"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+    let set = sandbox.run_with_input(&["--master-password", "set"], &format!("{MASTER}\n"));
+    assert!(set.status.success(), "stderr={}", stderr_of(&set));
+    (sandbox, password)
+}
+
+#[test]
+fn with_a_master_password_nothing_in_the_credential_store_can_be_read() {
+    let (sandbox, password) = protected_vault();
+
+    let stored = sandbox.everything_stored();
+
+    for private in [password.as_str(), "gmail", "me@example.com"] {
+        assert!(!stored.contains(private), "'{private}' can be read in the credential store");
+    }
+}
+
+#[test]
+fn a_protected_vault_is_locked_until_its_master_password_is_given() {
+    let (sandbox, password) = protected_vault();
+
+    let locked = sandbox.run(&["--get", "gmail"]);
+    assert_eq!(locked.status.code(), Some(7), "stderr={}", stderr_of(&locked));
+    assert!(stderr_of(&locked).contains("APPPASS_MASTER_PASSWORD"), "it says how a script gives it");
+    assert_eq!(stdout_of(&locked), "");
+
+    let wrong =
+        sandbox.run_with_env(&[("APPPASS_MASTER_PASSWORD", "correct horse battery stapl3")], &["--get", "gmail"]);
+    assert_eq!(wrong.status.code(), Some(7), "stderr={}", stderr_of(&wrong));
+
+    let unlocked = sandbox.unlocked(&["--get", "gmail"]);
+    assert_eq!(stdout_of(&unlocked).trim_end(), password);
+}
+
+#[test]
+fn a_locked_vault_takes_nothing_new_and_shows_nothing() {
+    let (sandbox, _) = protected_vault();
+    let before = sandbox.everything_stored();
+
+    for arguments in [vec!["--app", "planted"], vec!["--list"], vec!["--delete", "gmail", "--yes"], vec!["--doctor"]] {
+        let output = sandbox.run(&arguments);
+        assert_eq!(output.status.code(), Some(7), "{arguments:?}: stderr={}", stderr_of(&output));
+        assert_eq!(stdout_of(&output), "", "{arguments:?}");
+    }
+    assert_eq!(sandbox.everything_stored(), before);
+}
+
+#[test]
+fn a_protected_vault_works_as_any_other_once_unlocked() {
+    let (sandbox, _) = protected_vault();
+
+    assert!(sandbox.unlocked(&["--app", "github", "--tags", "work"]).status.success());
+    assert!(sandbox.unlocked(&["--update", "github"]).status.success());
+    assert_eq!(stdout_of(&sandbox.unlocked(&["--list", "work"])).trim_end(), "github");
+    assert!(sandbox.unlocked(&["--delete", "github", "--yes"]).status.success());
+    assert!(sandbox.unlocked(&["--restore", "github"]).status.success());
+    assert!(stdout_of(&sandbox.unlocked(&["--history", "github"])).contains("  1  "));
+    assert!(sandbox.unlocked(&["--doctor"]).status.success());
+
+    let stored = sandbox.everything_stored();
+    assert!(!stored.contains("github") && !stored.contains("work"), "what was added is encrypted too");
+}
+
+#[test]
+fn what_does_not_touch_the_vault_does_not_ask_for_the_master_password() {
+    let (sandbox, _) = protected_vault();
+
+    for arguments in [vec!["--help"], vec!["--version"], vec!["--master-password", "status"]] {
+        let output = sandbox.run(&arguments);
+        assert!(output.status.success(), "{arguments:?}: stderr={}", stderr_of(&output));
+    }
+    assert!(stdout_of(&sandbox.run(&["--master-password", "status"])).contains("has a master password"));
+    assert!(stdout_of(&Sandbox::new().run(&["--master-password", "status"])).contains("no master password"));
+}
+
+#[test]
+fn a_script_that_gives_a_master_password_is_not_served_by_a_vault_that_has_none() {
+    // Giving it says that the vault is protected. A vault that says it is not had what the
+    // credential store kept about its master password taken away, and going on would read
+    // and write things unencrypted without anybody there to notice.
+    let (sandbox, _) = protected_vault();
+    std::fs::remove_file(sandbox.stored_file("apppass-meta", "lock")).unwrap();
+    std::fs::remove_file(sandbox.stored_file("apppass-meta", "index")).unwrap();
+
+    for arguments in [vec!["--app", "new"], vec!["--list"], vec!["--config"], vec!["--generate"]] {
+        let output = sandbox.unlocked(&arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: stdout={}", stdout_of(&output));
+        assert!(stderr_of(&output).contains("APPPASS_MASTER_PASSWORD"), "stderr={}", stderr_of(&output));
+    }
+    assert!(!sandbox.stored_file("apppass", "new").exists(), "a password was stored unencrypted");
+
+    // What does not open the vault is not concerned.
+    assert!(sandbox.unlocked(&["--master-password", "status"]).status.success());
+}
+
+#[cfg(feature = "tui")]
+#[test]
+fn the_interface_is_not_opened_either_on_a_vault_that_lost_its_master_password() {
+    let (sandbox, _) = protected_vault();
+    std::fs::remove_file(sandbox.stored_file("apppass-meta", "lock")).unwrap();
+    std::fs::remove_file(sandbox.stored_file("apppass-meta", "index")).unwrap();
+
+    let output = sandbox.unlocked(&["--ui"]);
+
+    assert_eq!(output.status.code(), Some(1), "stdout={}", stdout_of(&output));
+    assert!(stderr_of(&output).contains("APPPASS_MASTER_PASSWORD"), "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn the_settings_of_a_protected_vault_are_part_of_what_it_protects() {
+    // They decide how long a generated password is and when the interface locks: whoever
+    // can write to the credential store must not be able to change them.
+    let (sandbox, _) = protected_vault();
+
+    for arguments in [vec!["--config"], vec!["--config", "length=40"], vec!["--generate"]] {
+        let locked = sandbox.run(&arguments);
+        assert_eq!(locked.status.code(), Some(7), "{arguments:?}: stderr={}", stderr_of(&locked));
+    }
+
+    assert!(sandbox.unlocked(&["--config", "symbols=%+?"]).status.success());
+    assert!(sandbox.unlocked(&["--config", "length=40"]).status.success());
+    assert!(!sandbox.everything_stored().contains("%+?"), "the setting is stored as it was typed");
+    let generated = sandbox.unlocked(&["--generate"]);
+    assert_eq!(stdout_of(&generated).trim_end().chars().count(), 40, "stderr={}", stderr_of(&generated));
+
+    // Written by someone who has no key: it is not a setting of this vault.
+    std::fs::write(sandbox.stored_file("apppass-meta", "password_length"), "8").unwrap();
+    let length = sandbox.unlocked(&["--config", "length"]);
+    assert!(!stdout_of(&length).contains('8'), "stdout={}", stdout_of(&length));
+    assert_ne!(stdout_of(&sandbox.unlocked(&["--generate"])).trim_end().chars().count(), 8);
+}
+
+#[test]
+fn every_process_that_apppass_starts_is_started_without_the_master_password() {
+    // A script gives the master password in an environment variable, which a child process
+    // inherits unless it is taken out. Each place that starts one must take it out.
+    let mut started = 0;
+    for (name, text) in project_files_under("src") {
+        if name.ends_with("cli/args.rs") {
+            continue; // `Command` there is the description of the command line
+        }
+        let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let starts = code.matches("Command::new(").count();
+        let kept = code.matches("lock::keep_from(&mut command)").count();
+        assert_eq!(starts, kept, "{name} starts {starts} processes and keeps the master password from {kept}");
+        started += starts;
+    }
+    assert!(started >= 2, "the clipboard helper and icacls are started somewhere");
+}
+
+#[test]
+fn the_master_password_can_be_changed() {
+    let (sandbox, password) = protected_vault();
+    let new = "another horse entirely";
+
+    let changed = Command::new(env!("CARGO_BIN_EXE_apppass"))
+        .args(["--master-password", "change"])
+        .env("APPPASS_TEST_STORE", sandbox.dir.join("store"))
+        .env("APPPASS_MASTER_PASSWORD", MASTER)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(format!("{new}\n").as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(changed.status.success(), "stderr={}", stderr_of(&changed));
+    assert!(stderr_of(&changed).contains("same key"), "it says what a change does not do: {}", stderr_of(&changed));
+
+    assert_eq!(sandbox.unlocked(&["--get", "gmail"]).status.code(), Some(7), "the old one no longer opens it");
+    let with_the_new = sandbox.run_with_env(&[("APPPASS_MASTER_PASSWORD", new)], &["--get", "gmail"]);
+    assert_eq!(stdout_of(&with_the_new).trim_end(), password);
+}
+
+#[test]
+fn removing_the_master_password_leaves_the_vault_as_it_was_before_it_had_one() {
+    let (sandbox, password) = protected_vault();
+
+    let unconfirmed = sandbox.unlocked(&["--master-password", "remove"]);
+    assert_eq!(unconfirmed.status.code(), Some(5), "it asks first, and a script must say --yes");
+
+    let removed = sandbox.unlocked(&["--master-password", "remove", "--yes"]);
+    assert!(removed.status.success(), "stderr={}", stderr_of(&removed));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(password.as_str()), "no master password is asked for");
+    assert!(sandbox.everything_stored().contains("gmail"));
+}
+
+#[test]
+fn nothing_written_in_the_credential_store_makes_apppass_decrypt_the_vault() {
+    // What the store keeps about the master password is not encrypted, so a program with
+    // access to the store can add to it. Whatever it adds, giving the master password only
+    // reads the vault.
+    let (sandbox, password) = protected_vault();
+    let descriptor = sandbox.stored_file("apppass-meta", "lock");
+    let mut tampered: serde_json::Value = serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+    tampered["pending"] = "unseal".into();
+    std::fs::write(&descriptor, tampered.to_string()).unwrap();
+
+    let read = sandbox.unlocked(&["--get", "gmail"]);
+
+    assert!(read.status.success(), "stderr={}", stderr_of(&read));
+    assert_eq!(stdout_of(&read).trim_end(), password);
+    assert!(stdout_of(&sandbox.run(&["--master-password", "status"])).contains("has a master password"));
+    let stored = sandbox.everything_stored();
+    for private in [password.as_str(), "gmail", "me@example.com"] {
+        assert!(!stored.contains(private), "'{private}' was decrypted into the credential store");
+    }
+}
+
+#[test]
+fn a_password_planted_in_a_protected_vault_is_refused() {
+    let (sandbox, password) = protected_vault();
+    std::fs::write(sandbox.stored_file("apppass", "gmail"), "chosen-by-someone-else").unwrap();
+
+    let read = sandbox.unlocked(&["--get", "gmail"]);
+
+    assert_eq!(read.status.code(), Some(1), "stderr={}", stderr_of(&read));
+    assert!(!stdout_of(&read).contains("chosen-by-someone-else") && !stdout_of(&read).contains(&password));
+    assert!(stderr_of(&read).contains("not encrypted"), "stderr={}", stderr_of(&read));
+}
+
+#[test]
+fn an_interrupted_protection_is_finished_by_repair_and_only_when_asked() {
+    // As if `--master-password set` had died before it reached gmail: the vault has its
+    // master password and that password is still stored as it was.
+    let (sandbox, password) = protected_vault();
+    let secret = sandbox.stored_file("apppass", "gmail");
+    std::fs::write(&secret, &password).unwrap();
+
+    let refused = sandbox.unlocked(&["--get", "gmail"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr_of(&refused).contains("--master-password repair"), "stderr={}", stderr_of(&refused));
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), password, "reading did not convert anything");
+
+    let unconfirmed = sandbox.unlocked(&["--master-password", "repair"]);
+    assert_eq!(unconfirmed.status.code(), Some(5), "it asks first, and a script must say --yes");
+    assert_eq!(sandbox.run(&["--master-password", "repair", "--yes"]).status.code(), Some(7), "and it is locked");
+
+    let repaired = sandbox.unlocked(&["--master-password", "repair", "--yes"]);
+    assert!(repaired.status.success(), "stderr={}", stderr_of(&repaired));
+    assert!(stdout_of(&repaired).contains("1 value"), "stdout={}", stdout_of(&repaired));
+    assert!(!sandbox.everything_stored().contains(&password));
+    assert_eq!(stdout_of(&sandbox.unlocked(&["--get", "gmail"])).trim_end(), password);
+
+    let again = sandbox.unlocked(&["--master-password", "repair", "--yes"]);
+    assert!(stdout_of(&again).contains("already encrypted"), "stdout={}", stdout_of(&again));
+}
+
+#[test]
+fn a_protected_vault_whose_list_was_deleted_says_so_and_keeps_its_key() {
+    // The list is the only thing that says what the vault holds. A program with access to
+    // the credential store cannot read it, but it can delete it.
+    let (sandbox, password) = protected_vault();
+    std::fs::remove_file(sandbox.stored_file("apppass-meta", "index")).unwrap();
+
+    let listed = sandbox.unlocked(&["--list"]);
+    assert_eq!(listed.status.code(), Some(1), "it is not an empty vault: stdout={}", stdout_of(&listed));
+    assert!(stderr_of(&listed).contains("its list is gone"), "stderr={}", stderr_of(&listed));
+    assert_ne!(sandbox.unlocked(&["--app", "new"]).status.code(), Some(0), "and nothing is added to it");
+
+    // Removing the master password would throw away the key of entries nothing names.
+    let removed = sandbox.unlocked(&["--master-password", "remove", "--yes"]);
+    assert_eq!(removed.status.code(), Some(1), "stderr={}", stderr_of(&removed));
+    assert!(stdout_of(&sandbox.run(&["--master-password", "status"])).contains("has a master password"));
+
+    // The way out that the message gives: an empty list, and the entries listed again.
+    let repaired = sandbox.unlocked(&["--master-password", "repair", "--yes"]);
+    assert!(repaired.status.success(), "stderr={}", stderr_of(&repaired));
+    assert!(stderr_of(&repaired).contains("--adopt"), "it says that nothing lists what the vault held");
+    let adopted = sandbox.unlocked(&["--adopt", "gmail"]);
+    assert!(adopted.status.success(), "stderr={}", stderr_of(&adopted));
+    assert_eq!(stdout_of(&sandbox.unlocked(&["--get", "gmail"])).trim_end(), password);
+}
+
+#[test]
+fn a_vault_emptied_by_its_owner_is_still_an_encrypted_vault() {
+    let (sandbox, _) = protected_vault();
+    assert!(sandbox.unlocked(&["--delete", "gmail", "--permanent", "--yes"]).status.success());
+
+    let listed = sandbox.unlocked(&["--list"]);
+
+    assert!(listed.status.success(), "stderr={}", stderr_of(&listed));
+    assert!(!stdout_of(&listed).contains("gmail"));
+    assert!(sandbox.everything_stored().contains("apppass-sealed:1:"), "the empty list is stored encrypted");
+    assert!(sandbox.unlocked(&["--app", "bank"]).status.success());
+    assert!(stdout_of(&sandbox.unlocked(&["--list"])).contains("bank"));
+}
+
+#[test]
+fn repair_has_nothing_to_do_in_a_vault_without_a_master_password() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let repair = sandbox.run(&["--master-password", "repair", "--yes"]);
+
+    assert_eq!(repair.status.code(), Some(5), "stderr={}", stderr_of(&repair));
+    assert!(sandbox.password_of("gmail").is_some());
+}
+
+#[test]
+fn a_master_password_is_not_set_twice_or_too_short_or_to_something_unknown() {
+    let (sandbox, _) = protected_vault();
+
+    let twice = sandbox.run_with_input(&["--master-password", "set"], "another horse entirely\n");
+    assert_eq!(twice.status.code(), Some(5), "stderr={}", stderr_of(&twice));
+
+    let fresh = Sandbox::new();
+    assert_eq!(fresh.run_with_input(&["--master-password", "set"], "short\n").status.code(), Some(5));
+    assert!(stdout_of(&fresh.run(&["--master-password", "status"])).contains("no master password"));
+    assert_eq!(fresh.run(&["--master-password", "forget"]).status.code(), Some(5));
+}
+
+#[test]
+fn an_export_of_a_protected_vault_needs_the_master_password_and_imports_elsewhere() {
+    let (sandbox, password) = protected_vault();
+    let file = sandbox.file("vault.csv");
+
+    assert_eq!(sandbox.run(&["--export", &file]).status.code(), Some(7));
+    assert!(sandbox.unlocked(&["--export", &file]).status.success());
+
+    let destination = Sandbox::new();
+    assert!(destination.run(&["--import", &file]).status.success());
+    assert_eq!(destination.password_of("gmail").as_deref(), Some(password.as_str()));
+}
+
 // --- Encrypted exports ---------------------------------------------------------------------
 
 const PASSPHRASE: &str = "correct horse battery\n";

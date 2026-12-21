@@ -60,6 +60,7 @@ pub fn copy_secret(secret: &str, clear_after: u64) -> AppResult<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    crate::app::lock::keep_from(&mut command);
     detach(&mut command);
     #[cfg(windows)]
     keep_standard_streams_out_of_children();

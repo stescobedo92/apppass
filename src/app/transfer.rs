@@ -334,6 +334,7 @@ mod owner_only {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let mut command = Command::new(system_root.join("System32").join("icacls.exe"));
         command.arg(path).stdin(Stdio::null()).stderr(Stdio::null());
+        crate::app::lock::keep_from(&mut command);
         command
     }
 

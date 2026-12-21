@@ -46,7 +46,8 @@ changes how passwords are entered and shown, which is why it is a new major vers
   passwords out, and writes a header row. `--import` checks the whole file before changing
   anything and does not replace existing passwords unless `--on-conflict overwrite` is given.
 - `--lock` is removed: it printed a message and locked nothing. The interactive interface now
-  closes itself after five minutes without input.
+  locks itself after five minutes without input if the vault has a master password, and closes
+  itself if it has none.
 - The console menu (`-i`, `--interactive`) is removed: it did the same as the interactive
   interface (`--ui`) with fewer safeguards. The option is refused with a pointer to `--ui`.
 - Exit codes are defined and listed in `--help`. Errors are written to standard error.
@@ -55,6 +56,14 @@ changes how passwords are entered and shown, which is why it is a new major vers
 
 ### Added
 
+- An optional master password (`--master-password set`) encrypts what the vault holds before it
+  reaches the credential store: passwords, previous passwords, the trash, what is recorded about
+  each entry, and the settings. The names of the applications stay readable, as the labels of
+  the entries in the store. Commands ask for it (or read `APPPASS_MASTER_PASSWORD`), and the interactive
+  interface locks when idle instead of closing. Exit code 7 means that the vault is locked or the
+  master password is wrong. There is no recovery if it is forgotten. `--master-password repair`
+  finishes encrypting a vault where setting it was interrupted, and starts its list again if the
+  list was deleted.
 - An entry can record more than its password: `--username`, `--url`, `--notes` and `--tags` when
   creating or replacing a password, `--edit` to change them later without touching the password,
   and `--info` to read them. The interactive interface shows them when an entry is opened and

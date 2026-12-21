@@ -7,6 +7,7 @@
 use crate::app::details::{Details, DetailsChange};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{self, Kind, Record, Trashed, Version};
+use crate::app::lock;
 use crate::app::{names, store, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE, TRASH_SERVICE};
 use keyring::Error as KeyringError;
 use std::cell::RefCell;
@@ -35,7 +36,8 @@ fn secret(name: &str) -> AppResult<keyring::Entry> {
 /// The password stored under `name`, whether or not it is listed. `None` if there is none.
 fn read_secret(name: &str) -> AppResult<Option<String>> {
     match secret(name)?.get_password() {
-        Ok(password) => Ok(Some(password)),
+        // Decrypted, when the vault has a master password.
+        Ok(stored) => lock::opened(&lock::secret_context(name), &stored).map(Some),
         Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(AppError::Store(error)),
     }
@@ -100,7 +102,9 @@ fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>, detai
 /// Writes the password itself. Called once its record is in the index (see
 /// [`index::update_then`]).
 fn write_secret(name: &str, password: &str) -> AppResult<()> {
-    secret(name)?.set_password(password).map_err(AppError::Store)
+    // Encrypted, when the vault has a master password.
+    let stored = lock::sealed(&lock::secret_context(name), password)?;
+    secret(name)?.set_password(&stored).map_err(AppError::Store)
 }
 
 /// Replaces the password of an application that already has one, making it a permanent
@@ -242,14 +246,15 @@ fn previous(id: &str) -> AppResult<keyring::Entry> {
 /// The previous password kept under `id`. `None` if the store has nothing there.
 fn read_previous(id: &str) -> AppResult<Option<String>> {
     match previous(id)?.get_password() {
-        Ok(password) => Ok(Some(password)),
+        Ok(stored) => lock::opened(&lock::previous_context(id), &stored).map(Some),
         Err(KeyringError::NoEntry) => Ok(None),
         Err(error) => Err(AppError::Store(error)),
     }
 }
 
 fn write_previous(id: &str, password: &str) -> AppResult<()> {
-    previous(id)?.set_password(password).map_err(AppError::Store)
+    let stored = lock::sealed(&lock::previous_context(id), password)?;
+    previous(id)?.set_password(&stored).map_err(AppError::Store)
 }
 
 fn delete_previous(id: &str) -> AppResult<()> {
@@ -376,6 +381,13 @@ fn check(name: &str, password: &str) -> AppResult<()> {
     names::validate(name)?;
     if password.is_empty() {
         return Err(AppError::InvalidInput("the password cannot be empty".to_string()));
+    }
+    // What an encrypted value starts with is how one is told from a password stored as it
+    // is. A password that started the same way could not be read back for what it is.
+    if lock::is_sealed(password) {
+        return Err(AppError::InvalidInput(
+            "the password starts with the mark apppass gives to encrypted values, so it cannot be stored".to_string(),
+        ));
     }
     Ok(())
 }
@@ -575,7 +587,9 @@ pub fn move_to_trash(name: &str) -> AppResult<Disposal> {
         };
 
         vault.save(|index| index.trash_add(Trashed { id: id.clone(), deleted_at: now(), record }))?;
-        if let Err(error) = trashed(&id)?.set_password(&password).map_err(AppError::Store) {
+        let copied = lock::sealed(&lock::trashed_context(&id), &password)
+            .and_then(|stored| trashed(&id)?.set_password(&stored).map_err(AppError::Store));
+        if let Err(error) = copied {
             // Nothing was copied: the trash stops listing it. If even that cannot be saved,
             // it stays listed without a password, which emptying the trash clears.
             let _ = vault.save(|index| drop(index.trash_take(&id)));
@@ -637,7 +651,7 @@ fn restore_the_one(wanted: impl Fn(&Trashed) -> bool, described: &str) -> AppRes
             _ => {}
         }
         let password = match trashed(&deleted.id)?.get_password() {
-            Ok(password) => Zeroizing::new(password),
+            Ok(stored) => Zeroizing::new(lock::opened(&lock::trashed_context(&deleted.id), &stored)?),
             Err(KeyringError::NoEntry) => {
                 return Err(AppError::Inconsistent(format!(
                     "'{}' is in the trash, but its password is no longer in the credential store",
@@ -876,17 +890,67 @@ pub fn has_custom_passwords() -> bool {
 
 /// The stored value of a setting, if there is one.
 pub fn setting(key: &str) -> Option<String> {
-    store::entry(META_SERVICE, key).ok()?.get_password().ok()
+    match stored_setting(key) {
+        StoredSetting::Is(value) => Some(value),
+        StoredSetting::Unset | StoredSetting::NotReadable => None,
+    }
+}
+
+/// What the store holds for a setting.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredSetting {
+    /// Nothing: its default applies.
+    Unset,
+    Is(String),
+    /// Something that cannot be read, or that cannot be trusted: the store did not answer,
+    /// the vault is locked, or, in a vault with a master password, the value is not
+    /// encrypted or does not decrypt, so it was not stored by its owner.
+    ///
+    /// For most settings this is as good as not set. Not for the ones that say how much is
+    /// kept: the default could be less than what the user chose, and what is kept less is
+    /// destroyed.
+    NotReadable,
+}
+
+/// What the store holds for a setting. In a vault with a master password the settings are
+/// encrypted with the rest.
+pub fn stored_setting(key: &str) -> StoredSetting {
+    let Ok(entry) = store::entry(META_SERVICE, key) else {
+        return StoredSetting::NotReadable;
+    };
+    match entry.get_password() {
+        Ok(stored) => match lock::opened(&lock::setting_context(key), &stored) {
+            Ok(value) => StoredSetting::Is(value),
+            Err(_) => StoredSetting::NotReadable,
+        },
+        Err(KeyringError::NoEntry) => StoredSetting::Unset,
+        Err(_) => StoredSetting::NotReadable,
+    }
 }
 
 /// Stores the value of a setting.
+///
+/// # Errors
+///
+/// [`AppError::Locked`] if the vault has a master password and is locked.
 pub fn set_setting(key: &str, value: &str) -> AppResult<()> {
+    // Another process may have given the vault a master password meanwhile.
+    lock::resync()?;
+    let stored = lock::sealed(&lock::setting_context(key), value)?;
     let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
-    entry.set_password(value).map_err(AppError::Store)
+    entry.set_password(&stored).map_err(AppError::Store)
 }
 
 /// Removes the stored value of a setting, so that its default applies again.
+///
+/// # Errors
+///
+/// [`AppError::Locked`] if the vault has a master password and is locked.
 pub fn unset_setting(key: &str) -> AppResult<()> {
+    lock::resync()?;
+    if lock::is_locked()? {
+        return Err(AppError::Locked);
+    }
     match store::entry(META_SERVICE, key).map_err(AppError::Store)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
         Err(error) => Err(AppError::Store(error)),

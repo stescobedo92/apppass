@@ -67,7 +67,8 @@ $ cargo install apppass --no-default-features --features tui
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
 - 📝 **More Than a Password**: Record the user name, the address, tags and notes of each entry.
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
-- 🕗 **Auto-Lock**: The interactive interface forgets every password and closes after a period of inactivity.
+- 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
+- 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
 
 ---
@@ -454,8 +455,13 @@ from 5 to 12 words.
 ### 🕗 **Auto-Lock**
 
 Auto-lock belongs to the interactive interface (`--ui`), the only part of `apppass` that stays
-running. When no key is pressed for five minutes it forgets every password it is holding and
-closes, so that nothing is left on an unattended screen:
+running. When no key is pressed for five minutes it forgets every password it is holding, so that
+nothing is left on an unattended screen. What happens next depends on the vault:
+
+- **With a [master password](#master-password)** the vault is locked: the key that reads it is
+  dropped and the interface shows the unlock screen, waiting for the master password. `l` in the
+  menu does the same at once.
+- **Without one** there is nothing to unlock, so the interface closes:
 
 ```
 apppass closed after 300 seconds without input (auto-lock).
@@ -464,12 +470,87 @@ apppass closed after 300 seconds without input (auto-lock).
 Change the idle time, or turn it off with `0`, from the **Auto-Lock** entry of the menu or with
 `apppass --config auto-lock=120`. The value is remembered.
 
-Two things it is not:
+It does not apply to single commands such as `apppass --get gmail`, which end as soon as they
+have answered: with a master password, each of them asks for it. The old `--lock` option printed
+a message and did nothing; it has been removed.
 
-- It is not a lock with a password. `apppass` has no master password, so there is nothing to
-  unlock: the interface closes, and you start it again.
-- It does not apply to single commands such as `apppass --get gmail`, which end as soon as they
-  have answered. The old `--lock` option printed a message and did nothing; it has been removed.
+---
+
+<a id="master-password"></a>
+### 🔑 **Master Password**
+
+By default `apppass` relies on the credential store of your system, which hands your passwords to
+any program that runs as you. A master password changes that: what the vault holds is encrypted
+before it is stored, with a key that only the master password gives.
+
+```bash
+$ ./apppass --master-password set
+New master password:
+Type it again:
+The vault has a master password now, and everything in it is stored encrypted.
+
+$ ./apppass --get gmail
+Master password:
+Password for 'gmail' copied to the clipboard. It will be cleared in 45 seconds.
+
+$ ./apppass --master-password change     # replace it; the data is not rewritten
+$ ./apppass --master-password remove     # back to the credential store alone
+$ ./apppass --master-password status     # says whether the vault has one, without asking for it
+$ ./apppass --master-password repair     # finish encrypting after a `set` that was interrupted
+```
+
+What it means in practice:
+
+- **Every command that reads or changes the vault asks for it**, at a hidden prompt. A script
+  gives it in the `APPPASS_MASTER_PASSWORD` environment variable instead. Without either, the
+  command fails with exit code 7 and does nothing. `--help`, `--version` and
+  `--master-password status` do not ask. `--config` and `--generate` do: the settings are part
+  of what is protected, so that nobody else can turn the auto-lock off or make your next
+  generated password a short one.
+- **What is encrypted**: passwords, previous passwords, what is in the trash, what is recorded
+  about each entry (user name, address, notes, tags, dates) and the settings.
+- **What is not: the names.** Each password is an entry of the credential store labelled with the
+  name of its application, as it always was. Whatever can list the store sees those labels, and
+  with them which applications you keep passwords for and how many. It does not see anything
+  stored under them.
+- **The interface asks for it again** before it changes or removes it, so that whoever finds the
+  interface unlocked cannot lock you out of your own vault.
+- **On Windows a very long password does not fit encrypted.** The Windows credential store takes
+  2560 bytes for a value, and an encrypted value takes about a third more room than the value: a
+  password over roughly 900 bytes cannot be stored encrypted there. `set` says which entry is too
+  long before it changes anything.
+- **There is no recovery.** Nobody can read the vault without the master password, you included.
+  Keep an export somewhere safe (`--export --encrypt` has a passphrase of its own).
+- **Choose a long one.** A program that copies the credential store can try master passwords
+  against the copy for as long as it likes. Each try costs it 64 MiB of memory and a fraction of
+  a second, which makes a long passphrase out of reach and a short one not.
+- **If it stops asking, stop.** A program with access to the credential store cannot read a
+  protected vault, but it can delete it, and a deleted vault looks like one that never had a
+  master password. If `apppass` no longer asks for yours and your entries are gone, do not store
+  anything new until you know why. A script cannot notice, so `apppass` does it for the script:
+  when `APPPASS_MASTER_PASSWORD` is set and the vault has no master password, the command stops
+  without reading or writing anything.
+- **Changing it does not make a new key.** `change` wraps the same data key with the new master
+  password, which is why it is instant. Someone who knew the old one and kept a copy of your
+  credential store from then still has that key. If that may have happened, changing it is not
+  enough: `remove` it and `set` a new one, which makes a new key (your passwords are stored
+  unencrypted in between), and then change the passwords themselves.
+- **An interrupted `set` leaves the vault part encrypted.** `apppass` then refuses what is not
+  encrypted instead of trusting it, and says so. `--master-password repair` encrypts the rest; it
+  asks first, because it takes whatever it finds unencrypted as yours.
+- **A list that was deleted is not an empty vault.** The list of a protected vault is stored
+  encrypted even when there is nothing in it. If it is missing, `apppass` says so and stops,
+  and it will not remove the master password, which would throw away the key of entries that
+  nothing names any more. `--master-password repair` starts an empty list, and `--adopt NAME`
+  lists again an entry whose name you remember.
+
+The data is encrypted with a random 256-bit key and XChaCha20-Poly1305. That key is stored wrapped
+with a key derived from the master password by Argon2id (64 MiB, three passes), so changing the
+master password does not rewrite the vault. Each value is tied to the entry it belongs to, and a
+value that is not encrypted is refused in a vault that has a master password: a program that can
+write to the store cannot swap passwords between entries or plant one of its own. Nothing that is
+stored unencrypted decides what happens to the vault either: giving the master password only ever
+reads it, and the vault is decrypted only when you remove the master password yourself.
 
 ---
 
@@ -514,6 +595,7 @@ The TUI provides a menu-driven interface with keyboard navigation:
 - **Tab**: Switch between input fields
 - **Esc**: Go back / Cancel (in a list, it clears the search first)
 - **q**: Quit
+- **l**: Lock the vault now, if it has a master password
 - **c**: Copy the selected password to the clipboard (in the list and in the view screen)
 - **s**: Show or hide the password in the view screen
 - **e**, **h**: Edit the details of an open entry, or see its previous passwords
@@ -535,16 +617,17 @@ Features available in TUI:
 - Export (plain or encrypted) and import passwords
 - Configure default password length
 - Configure the auto-lock idle time
+- Set, change or remove the master password; with one, the interface starts locked
 
 ---
 
 <a id="security-model"></a>
 ## 🛡️ **Security Model**
 
-`apppass` does not encrypt anything itself and has no master password. It stores each password in
-the credential store of your operating system and relies on that store to protect it. Knowing
-exactly what that gives you, and what it does not, is the difference between using it well and
-trusting it with the wrong thing.
+`apppass` stores each password in the credential store of your operating system. By default it
+relies on that store alone to protect it. With a [master password](#master-password) it also
+encrypts everything itself before storing it. Knowing exactly what each of the two gives you, and
+what it does not, is the difference between using it well and trusting it with the wrong thing.
 
 ### Where your passwords are
 
@@ -554,10 +637,11 @@ trusting it with the wrong thing.
 | macOS | Your login keychain | Your login password; unlocked while you are logged in |
 | Linux | The Secret Service (GNOME Keyring, KWallet, KeePassXC…) | Your login password; unlocked while you are logged in |
 
-Each password is one entry under the service `apppass`, named after the application. A second
-service, `apppass-meta`, holds the list of applications, the kind and expiry of each password and
-your settings. Nothing is written anywhere else: there is no database file, no configuration file
-and no log. `apppass` has no network code, no telemetry and no update check.
+Each password is one entry under the service `apppass`, named after the application. Previous
+passwords and deleted entries are under `apppass-history` and `apppass-trash`, and
+`apppass-meta` holds the list of applications with what is recorded about each, and your settings.
+Nothing is written anywhere else: there is no database file, no configuration file and no log.
+`apppass` has no network code, no telemetry and no update check.
 
 ### What this protects you from
 
@@ -572,14 +656,17 @@ and no log. `apppass` has no network code, no telemetry and no update check.
 
 ### What it does not protect you from
 
-- **Programs running as you.** This is the important one. Any program you run under your own
-  account can ask the credential store for the same entries, without a prompt on Windows and
-  Linux. On macOS the keychain may ask before a different program reads an entry, but do not
-  treat that as a barrier against software you chose to run. `apppass` keeps your passwords out
-  of files, screens and shell histories; it cannot keep them from malware in your own session.
-- **Someone at your unlocked session.** With no master password, whoever can type in your terminal
-  can run `apppass --get <app> --show`. Lock your screen. The auto-lock of the interactive
-  interface closes it when idle; it does not lock the store.
+- **Programs running as you, unless you set a master password.** This is the important one. Any
+  program you run under your own account can ask the credential store for the same entries,
+  without a prompt on Windows and Linux. On macOS the keychain may ask before a different program
+  reads an entry, but do not treat that as a barrier against software you chose to run. With a
+  master password such a program gets the names of your applications and, stored under
+  them, only encrypted data. It can still delete that data, or put
+  back an older copy of it, and if it watches you type the master password, or reads the memory
+  of `apppass` while the vault is unlocked, the master password does not help.
+- **Someone at your unlocked session.** Without a master password, whoever can type in your
+  terminal can run `apppass --get <app> --show`. With one they are asked for it. Either way, lock
+  your screen.
 - **Administrators** (`root`, or a Windows administrator), who can act as you.
 - **A roaming profile on Windows.** Credentials are saved with enterprise persistence, the only
   mode the underlying library offers, so in a domain with roaming profiles they follow you to
@@ -604,8 +691,9 @@ and no log. `apppass` has no network code, no telemetry and no update check.
 - **Replaced passwords are kept.** The last five passwords of each entry stay in the credential
   store, under keys of their own, until newer ones push them out or the entry is deleted. If a
   password must be gone for good, delete the entry.
-- **Names are not secret in the same way.** The list of applications is kept in the same store as
-  the passwords, but it is what `apppass --list` prints.
+- **Names are never hidden.** The list of applications and what is recorded about each (user
+  name, address, notes) is kept in the same store. A master password encrypts what is recorded;
+  the names stay readable as the labels of the entries.
 - **On Linux the passwords travel encrypted** between `apppass` and the Secret Service. A Secret
   Service must be running: on a server without one, `apppass` reports an error instead of
   falling back to a file.

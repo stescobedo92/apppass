@@ -33,6 +33,10 @@ pub enum AppError {
     /// Another apppass process kept the vault locked for too long.
     #[cfg_attr(test, allow(dead_code))] // unit tests never wait for the lock
     Busy,
+    /// The vault has a master password and it has not been given.
+    Locked,
+    /// The password given is not the master password of the vault.
+    WrongMasterPassword,
 }
 
 /// Result of an apppass operation.
@@ -48,6 +52,7 @@ impl AppError {
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
+            AppError::Locked | AppError::WrongMasterPassword => 7,
         }
     }
 
@@ -86,6 +91,12 @@ impl fmt::Display for AppError {
                 printable(reason)
             ),
             AppError::Busy => write!(f, "another apppass process is using the vault; try again in a moment"),
+            AppError::Locked => write!(
+                f,
+                "the vault is locked: its master password is needed. Run the command at a terminal to be asked \
+                 for it, or put it in the APPPASS_MASTER_PASSWORD environment variable for a script"
+            ),
+            AppError::WrongMasterPassword => write!(f, "that is not the master password of the vault"),
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{}': {source}", printable(path)),
         }

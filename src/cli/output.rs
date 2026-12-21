@@ -314,6 +314,29 @@ pub(super) fn export_warning(summary: &ExportSummary) -> &'static str {
     }
 }
 
+/// Where a script puts the master password of the vault.
+pub(super) use crate::app::lock::MASTER_PASSWORD_VARIABLE;
+
+/// The master password of the vault: from the environment if a script put it there, else
+/// asked for at a hidden prompt when there is a terminal to ask at.
+///
+/// # Errors
+///
+/// [`AppError::Locked`] when there is neither: the command must not sit waiting for an
+/// answer that nobody can give.
+pub(super) fn read_master_password() -> AppResult<zeroize::Zeroizing<String>> {
+    use std::io::IsTerminal;
+    if let Ok(from_the_environment) = std::env::var(MASTER_PASSWORD_VARIABLE) {
+        return Ok(zeroize::Zeroizing::new(from_the_environment));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(AppError::Locked);
+    }
+    rpassword::prompt_password("Master password: ")
+        .map(zeroize::Zeroizing::new)
+        .map_err(|error| AppError::file("the terminal", error))
+}
+
 /// Reads the passphrase of a file that is being imported: at a hidden prompt, or from
 /// standard input when that is not a terminal.
 pub(super) fn read_passphrase(prompt: &str) -> AppResult<String> {

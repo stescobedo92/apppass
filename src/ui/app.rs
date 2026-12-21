@@ -52,6 +52,10 @@ pub enum Mode {
     History,
     /// The deleted entries that can still be restored
     Trash,
+    /// The vault is locked: its master password is asked for
+    Unlock,
+    /// Set, change or remove the master password
+    MasterPassword,
 }
 
 /// The fields of the details form, in the order they are walked.
@@ -70,6 +74,8 @@ pub enum Pending {
     RollBack { name: String, number: usize },
     /// Destroy everything in the trash
     EmptyTrash,
+    /// Remove the master password: everything is stored unencrypted again
+    RemoveMasterPassword,
 }
 
 /// Input field for forms. It may hold a password, so its text is wiped when it is cleared or
@@ -265,6 +271,8 @@ pub struct App {
     pub selected_trash: usize,
     /// Whether the password on screen (viewed or being typed) is shown instead of masked
     pub reveal: bool,
+    /// The current master password, typed again before it is changed or removed
+    pub current_master_input: InputField,
 }
 
 impl App {
@@ -276,8 +284,16 @@ impl App {
         // Load default password length from keyring (persistent setting)
         let default_password_length = crate::app::limits::configured_length();
 
+        // A vault with a master password starts locked: nothing else can be done first. If
+        // it cannot be found out whether it has one, it is not opened as if it had none.
+        let (mode, status_message) = match crate::app::lock::is_locked() {
+            Ok(false) => (Mode::Menu, String::new()),
+            Ok(true) => (Mode::Unlock, String::new()),
+            Err(e) => (Mode::Unlock, format!("✗ Error: {}", e)),
+        };
+
         Self {
-            mode: Mode::Menu,
+            mode,
             should_quit: false,
             selected_menu: 0,
             app_name_input: InputField::new(),
@@ -290,7 +306,7 @@ impl App {
             list_offset: std::cell::Cell::new(0),
             selected_list_item: 0,
             default_password_length,
-            status_message: String::new(),
+            status_message,
             active_input: 0,
             is_editing: false,
             next_sweep: Instant::now(),
@@ -308,6 +324,7 @@ impl App {
             trash_list: Vec::new(),
             selected_trash: 0,
             reveal: false,
+            current_master_input: InputField::new(),
         }
     }
 
@@ -319,13 +336,27 @@ impl App {
 
     /// [`App::tick`] at a given moment.
     pub fn tick_at(&mut self, now: Instant) {
-        // Auto-lock. There is no master password to ask for again, so an unattended
-        // interface is closed: nothing stays on the screen and nothing stays in memory.
+        // Auto-lock: nothing stays on the screen of an unattended interface, and nothing
+        // stays in memory.
         if let Some(limit) = self.auto_lock {
-            if now.saturating_duration_since(self.last_activity) >= limit {
-                self.forget_secrets();
-                self.closed_for_inactivity = true;
-                self.should_quit = true;
+            let idle = now.saturating_duration_since(self.last_activity) >= limit;
+            if idle && self.mode == Mode::Unlock {
+                // Already locked. What was typed there and left is not kept, in memory or
+                // on the screen.
+                self.password_input.clear();
+                self.reveal = false;
+            } else if idle {
+                if crate::app::lock::is_protected().unwrap_or(false) {
+                    // With a master password there is something to ask for again: the
+                    // vault is locked, and the interface waits for it.
+                    self.lock_now();
+                    self.status_message = format!("Locked after {} seconds without input", limit.as_secs());
+                } else {
+                    // Without one there is nothing to unlock, so the interface closes.
+                    self.forget_secrets();
+                    self.closed_for_inactivity = true;
+                    self.should_quit = true;
+                }
                 return;
             }
         }
@@ -357,6 +388,25 @@ impl App {
         self.trash_list.clear();
         self.reveal = false;
         self.pending = None;
+        self.current_master_input.clear();
+    }
+
+    /// Reads the settings again. In a vault with a master password they are encrypted with
+    /// the rest, so what was read before it was unlocked were the defaults.
+    fn load_settings(&mut self) {
+        self.default_password_length = crate::app::limits::configured_length();
+        self.auto_lock = crate::app::limits::configured_auto_lock();
+        self.with_symbols = configured_symbols().is_some();
+        self.symbol_set = configured_symbols().unwrap_or_else(|| DEFAULT_SYMBOLS.to_string());
+        self.no_ambiguous = configured_no_ambiguous();
+    }
+
+    /// Locks the vault and shows the unlock screen: every secret the interface holds is
+    /// dropped, and so is the key that reads the vault.
+    fn lock_now(&mut self) {
+        self.forget_secrets();
+        crate::app::lock::lock();
+        self.mode = Mode::Unlock;
     }
 
     /// What the passwords generated from this interface are made of.
@@ -458,6 +508,8 @@ impl App {
             Mode::Details => self.handle_details_key(key),
             Mode::History => self.handle_history_key(key),
             Mode::Trash => self.handle_trash_key(key),
+            Mode::Unlock => self.handle_unlock_key(key),
+            Mode::MasterPassword => self.handle_master_password_key(key),
         }
     }
 
@@ -523,6 +575,9 @@ impl App {
             Pending::EmptyTrash => {
                 "Destroy everything in the trash? This cannot be undone. Press y to confirm".to_string()
             }
+            Pending::RemoveMasterPassword => "Remove the master password? Everything will be stored unencrypted, \
+                                              protected by the credential store alone. Press y to confirm"
+                .to_string(),
             Pending::Regenerate { from, .. } => {
                 format!(
                     "Generate a new password for '{}'? The current one is kept as a previous password. \
@@ -554,6 +609,13 @@ impl App {
                 }
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
             },
+            Pending::RemoveMasterPassword => {
+                self.current_master_input.clear();
+                self.status_message = match crate::app::lock::unprotect() {
+                    Ok(()) => "✓ The vault has no master password any more".to_string(),
+                    Err(e) => format!("✗ Error: {}", e),
+                };
+            }
             Pending::EmptyTrash => {
                 self.status_message = match empty_trash() {
                     Ok(1) => "✓ 1 entry destroyed".to_string(),
@@ -602,14 +664,20 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
             }
+            // Lock now, for a vault that has a master password to unlock it with.
+            KeyCode::Char('l') => {
+                if crate::app::lock::is_protected().unwrap_or(false) {
+                    self.lock_now();
+                }
+            }
             KeyCode::Up => {
                 if self.selected_menu > 0 {
                     self.selected_menu -= 1;
                 }
             }
             KeyCode::Down => {
-                if self.selected_menu < 13 {
-                    // 14 menu items (0-13)
+                if self.selected_menu < 14 {
+                    // 15 menu items (0-14)
                     self.selected_menu += 1;
                 }
             }
@@ -726,6 +794,11 @@ impl App {
                         self.load_trash();
                     }
                     13 => {
+                        // Master Password: set, change or remove it
+                        self.mode = Mode::MasterPassword;
+                        self.leave_file_form_fields(); // the same two fields, emptied
+                    }
+                    14 => {
                         // Exit
                         self.should_quit = true;
                     }
@@ -974,6 +1047,118 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Handles keys in the unlock screen
+    fn handle_unlock_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        match key.code {
+            KeyCode::Esc => self.should_quit = true,
+            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::Enter => {
+                let unlocked = crate::app::lock::unlock(&self.password_input.value);
+                self.password_input.clear();
+                self.reveal = false;
+                match unlocked {
+                    Ok(()) => {
+                        // What a start with an open vault does, now that it can be read.
+                        self.load_settings();
+                        crate::app::keyring::purge_old_trash();
+                        self.status_message.clear();
+                        self.selected_menu = 0;
+                        self.mode = Mode::Menu;
+                    }
+                    Err(e) => self.status_message = format!("✗ {}", e),
+                }
+            }
+            KeyCode::Char(c) => self.password_input.insert_char(c),
+            KeyCode::Backspace => self.password_input.delete_char(),
+            KeyCode::Left => self.password_input.move_cursor_left(),
+            KeyCode::Right => self.password_input.move_cursor_right(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Handles keys in the master password screen: a new password typed twice sets it, or
+    /// changes it if the vault has one, and F8 removes it.
+    fn handle_master_password_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        // The fields are the new password and the same again. In a vault that has a master
+        // password the current one comes first: whoever finds the interface unlocked must
+        // not be able to change it, which would lock its owner out, or to remove it. All of
+        // them are masked.
+        let protected = crate::app::lock::is_protected().unwrap_or(false);
+        let fields = if protected { 3 } else { 2 };
+        let field = match (protected, self.active_input) {
+            (true, 0) => &mut self.current_master_input,
+            (true, 1) | (false, 0) => &mut self.password_input,
+            _ => &mut self.app_name_input,
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.current_master_input.clear();
+                self.leave_file_form_fields();
+                self.mode = Mode::Menu;
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.active_input = (self.active_input + 1) % fields,
+            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::F(8) => {
+                if !protected {
+                    self.status_message = "The vault has no master password to remove".to_string();
+                } else if self.current_master_is_right() {
+                    self.ask(Pending::RemoveMasterPassword);
+                }
+            }
+            KeyCode::Enter => {
+                if protected && !self.current_master_is_right() {
+                    return Ok(());
+                }
+                if self.password_input.value != self.app_name_input.value {
+                    self.status_message = "✗ The two fields are different: nothing was changed".to_string();
+                    return Ok(());
+                }
+                let done = if protected {
+                    crate::app::lock::change_master_password(&self.password_input.value)
+                } else {
+                    crate::app::lock::protect(&self.password_input.value)
+                };
+                match done {
+                    Ok(()) => {
+                        self.current_master_input.clear();
+                        self.leave_file_form_fields();
+                        self.status_message = if protected {
+                            "✓ The master password was changed".to_string()
+                        } else {
+                            "✓ The vault has a master password now, and everything in it is stored encrypted. Do \
+                             not lose it: there is no way to recover it"
+                                .to_string()
+                        };
+                    }
+                    Err(e) => self.status_message = format!("✗ Error: {}", e),
+                }
+            }
+            KeyCode::Char(c) => field.insert_char(c),
+            KeyCode::Backspace => field.delete_char(),
+            KeyCode::Left => field.move_cursor_left(),
+            KeyCode::Right => field.move_cursor_right(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the current master password was typed in its field. Says so if it was not.
+    fn current_master_is_right(&mut self) -> bool {
+        match crate::app::lock::verify(&self.current_master_input.value) {
+            Ok(()) => true,
+            Err(crate::app::error::AppError::WrongMasterPassword) => {
+                self.status_message =
+                    "✗ Type the current master password in the first field: nothing was changed".to_string();
+                false
+            }
+            Err(e) => {
+                self.status_message = format!("✗ Error: {}", e);
+                false
+            }
+        }
     }
 
     /// Loads what is in the trash
@@ -1795,6 +1980,8 @@ mod tests {
             Mode::Details,
             Mode::History,
             Mode::Trash,
+            Mode::Unlock,
+            Mode::MasterPassword,
         ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
@@ -2857,7 +3044,7 @@ mod tests {
     #[test]
     fn the_menu_keeps_its_selection_on_the_screen_of_a_short_terminal() {
         let mut app = fresh_app();
-        for _ in 0..13 {
+        for _ in 0..14 {
             press(&mut app, KeyCode::Down);
             screen_of(&app, 80, 12);
         }
@@ -3012,6 +3199,298 @@ mod tests {
 
         assert_eq!(app.mode, Mode::Menu);
         assert!(shows(&app, "No passwords to list"));
+    }
+
+    // --- A master password: the interface locks, and asks for it ------------------------------
+
+    use crate::app::lock;
+
+    const MASTER: &str = "correct horse battery staple";
+
+    /// The interface as it starts on a vault that has "bank" in it and a master password.
+    fn app_on_a_protected_vault() -> App {
+        crate::app::teststore::memory::fresh();
+        crate::app::keyring::save_password("bank", "Sup3rS3cretBank", Kind::Custom).unwrap();
+        lock::protect(MASTER).unwrap();
+        lock::lock(); // as a new process finds it
+        App::new()
+    }
+
+    fn unlocked_app() -> App {
+        let mut app = app_on_a_protected_vault();
+        type_text(&mut app, MASTER);
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn a_protected_vault_opens_on_the_unlock_screen() {
+        let app = app_on_a_protected_vault();
+
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(shows(&app, "master password"));
+    }
+
+    #[test]
+    fn the_master_password_opens_the_vault_and_another_does_not() {
+        let mut app = app_on_a_protected_vault();
+
+        type_text(&mut app, "correct horse battery stapl3");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        assert!(app.password_input.value.is_empty(), "what was typed is not kept");
+
+        type_text(&mut app, MASTER);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Menu);
+        app.selected_menu = 2;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(listed_names(&app), ["bank"]);
+    }
+
+    #[test]
+    fn the_master_password_is_masked_as_it_is_typed() {
+        let mut app = app_on_a_protected_vault();
+
+        type_text(&mut app, MASTER);
+
+        assert!(!shows(&app, MASTER));
+        press(&mut app, KeyCode::F(2));
+        assert!(shows(&app, MASTER), "F2 shows it");
+    }
+
+    #[test]
+    fn esc_on_the_unlock_screen_closes_the_interface() {
+        let mut app = app_on_a_protected_vault();
+
+        press(&mut app, KeyCode::Esc);
+
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn a_protected_vault_locks_itself_when_idle_instead_of_closing() {
+        let mut app = unlocked_app();
+        app.selected_menu = 2;
+        press(&mut app, KeyCode::Enter); // the list
+        press(&mut app, KeyCode::Enter); // view "bank"
+        assert!(app.viewed.is_some());
+
+        idle_for(&mut app, 300);
+
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(!app.should_quit && !app.closed_for_inactivity, "it locks: there is something to unlock now");
+        assert!(lock::is_locked().unwrap(), "the key is forgotten, not just the screen changed");
+        assert!(app.viewed.is_none() && app.password_list.is_empty(), "and so is everything that was on it");
+        assert!(matches!(get_from_keyring("bank"), Err(crate::app::error::AppError::Locked)));
+    }
+
+    #[test]
+    fn after_locking_itself_it_opens_again_with_the_master_password() {
+        let mut app = unlocked_app();
+        idle_for(&mut app, 300);
+
+        type_text(&mut app, MASTER);
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::Menu);
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+    }
+
+    #[test]
+    fn a_master_password_left_half_typed_is_forgotten_when_the_interface_is_left_alone() {
+        let mut app = app_on_a_protected_vault();
+        type_text(&mut app, "correct horse");
+        press(&mut app, KeyCode::F(2));
+        assert!(shows(&app, "correct horse"));
+
+        idle_for(&mut app, 3600);
+
+        assert!(app.password_input.value.is_empty(), "what was typed is still in memory");
+        assert!(!app.reveal && !shows(&app, "correct horse"), "and on the screen");
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn the_interface_does_not_open_a_vault_whose_protection_it_could_not_find_out() {
+        crate::app::teststore::memory::fresh();
+        crate::app::teststore::memory::deny_reads_of(crate::app::META_SERVICE, &[]);
+
+        let app = App::new();
+        crate::app::teststore::memory::allow_reads();
+
+        assert_eq!(app.mode, Mode::Unlock, "it went on as if the vault had no master password");
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+    }
+
+    #[test]
+    fn a_locked_interface_stays_open_however_long_it_waits() {
+        let mut app = app_on_a_protected_vault();
+
+        idle_for(&mut app, 3600);
+
+        assert!(!app.should_quit);
+        assert_eq!(app.mode, Mode::Unlock);
+    }
+
+    #[test]
+    fn the_vault_can_be_locked_from_the_menu() {
+        let mut app = unlocked_app();
+
+        press(&mut app, KeyCode::Char('l'));
+
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(lock::is_locked().unwrap());
+    }
+
+    #[test]
+    fn a_vault_without_a_master_password_has_nothing_to_lock_from_the_menu() {
+        let mut app = fresh_app();
+
+        press(&mut app, KeyCode::Char('l'));
+
+        assert_eq!(app.mode, Mode::Menu);
+    }
+
+    /// Opens the master password screen and types `new` and `again` in its two fields.
+    fn typing_a_master_password(app: &mut App, new: &str, again: &str) {
+        app.selected_menu = 13; // Master Password
+        press(app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::MasterPassword);
+        type_text(app, new);
+        press(app, KeyCode::Tab);
+        type_text(app, again);
+        press(app, KeyCode::Enter);
+    }
+
+    #[test]
+    fn a_master_password_is_set_from_the_menu() {
+        let mut app = app_with_bank_password(0);
+        press(&mut app, KeyCode::Esc); // back to the menu
+
+        typing_a_master_password(&mut app, MASTER, MASTER);
+
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+        assert!(lock::is_protected().unwrap());
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank", "and the vault is left unlocked");
+        assert!(!shows(&app, MASTER));
+    }
+
+    #[test]
+    fn the_two_fields_of_a_new_master_password_must_agree() {
+        let mut app = fresh_app();
+
+        typing_a_master_password(&mut app, MASTER, "correct horse battery stable");
+
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        assert!(!lock::is_protected().unwrap());
+        assert_eq!(app.mode, Mode::MasterPassword);
+    }
+
+    /// On the master password screen of a vault that has one: the current one, then a new
+    /// one twice.
+    fn changing_the_master_password(app: &mut App, current: &str, new: &str) {
+        app.selected_menu = 13; // Master Password
+        press(app, KeyCode::Enter);
+        type_text(app, current);
+        for _ in 0..2 {
+            press(app, KeyCode::Tab);
+            type_text(app, new);
+        }
+        press(app, KeyCode::Enter);
+    }
+
+    #[test]
+    fn a_master_password_is_changed_from_the_menu() {
+        let mut app = unlocked_app();
+
+        changing_the_master_password(&mut app, MASTER, "another horse entirely");
+
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+        assert!(app.current_master_input.value.is_empty(), "what was typed is not kept");
+        lock::lock();
+        assert!(lock::unlock(MASTER).is_err());
+        assert!(lock::unlock("another horse entirely").is_ok());
+    }
+
+    #[test]
+    fn the_master_password_is_not_changed_by_whoever_finds_the_interface_unlocked() {
+        // Changing it would lock the owner out of their own vault, for good.
+        for current in ["", "correct horse battery stapl3"] {
+            let mut app = unlocked_app();
+
+            changing_the_master_password(&mut app, current, "another horse entirely");
+
+            assert!(app.status_message.starts_with('✗'), "{current:?}: {}", app.status_message);
+            lock::lock();
+            assert!(lock::unlock("another horse entirely").is_err(), "{current:?}: it was changed");
+            assert!(lock::unlock(MASTER).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_master_password_is_not_removed_by_whoever_finds_the_interface_unlocked() {
+        let mut app = unlocked_app();
+        app.selected_menu = 13;
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::F(8));
+
+        assert!(app.pending.is_none(), "it went on to ask for a confirmation");
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        press(&mut app, KeyCode::Char('y'));
+        assert!(lock::is_protected().unwrap());
+    }
+
+    #[test]
+    fn the_master_password_screen_asks_for_the_current_one_only_when_there_is_one() {
+        let mut app = unlocked_app();
+        app.selected_menu = 13;
+        press(&mut app, KeyCode::Enter);
+        assert!(shows(&app, "Current master password"));
+
+        let mut app = fresh_app();
+        app.selected_menu = 13;
+        press(&mut app, KeyCode::Enter);
+        assert!(!shows(&app, "Current master password"));
+    }
+
+    #[test]
+    fn the_settings_of_a_protected_vault_are_read_once_it_is_unlocked() {
+        crate::app::teststore::memory::fresh();
+        lock::protect(MASTER).unwrap();
+        crate::app::settings::Setting::Length.set("40").unwrap();
+        crate::app::settings::Setting::AutoLock.set("120").unwrap();
+        lock::lock();
+
+        let mut app = App::new();
+        assert_ne!(app.default_password_length, 40, "they cannot be read while it is locked");
+        type_text(&mut app, MASTER);
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.default_password_length, 40);
+        assert_eq!(app.auto_lock, Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn the_master_password_is_removed_from_the_menu_after_a_confirmation() {
+        let mut app = unlocked_app();
+        app.selected_menu = 13;
+        press(&mut app, KeyCode::Enter);
+
+        type_text(&mut app, MASTER); // the current one, in the first field
+        press(&mut app, KeyCode::F(8));
+        assert!(app.pending.is_some(), "it waits for a confirmation");
+        press(&mut app, KeyCode::Char('n'));
+        assert!(lock::is_protected().unwrap());
+
+        press(&mut app, KeyCode::F(8));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(!lock::is_protected().unwrap());
+        assert!(app.current_master_input.value.is_empty(), "what was typed is not kept");
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
     }
 
     #[test]

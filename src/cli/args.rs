@@ -10,7 +10,8 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     3  no password is stored for that application\n  \
     4  a password already exists for that application\n  \
     5  invalid value\n  \
-    6  a file could not be read or written";
+    6  a file could not be read or written\n  \
+    7  the vault is locked, or the master password is wrong";
 
 /// Every option of the command line. Parsing it never reaches the credential store.
 pub fn command() -> Command {
@@ -70,6 +71,13 @@ pub fn command() -> Command {
                 .default_missing_value("")
                 .value_name("NAME[=VALUE]")
                 .help("Show the settings, show one (NAME), change one (NAME=VALUE) or put its default back (NAME=)"),
+        )
+        .arg(
+            Arg::new("master-password")
+                .long("master-password")
+                .action(ArgAction::Set)
+                .value_name("set|change|remove|status|repair")
+                .help("Protect the vault with a master password that encrypts everything in it (set), replace it (change), go back to no master password (remove), say whether it has one (status), or finish encrypting after an interrupted set (repair)"),
         )
         .arg(
             Arg::new("generate")

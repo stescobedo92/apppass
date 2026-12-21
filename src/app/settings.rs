@@ -70,6 +70,16 @@ impl Setting {
     }
 
     /// The key under which it is stored.
+    /// Whether something is stored for this setting that cannot be read or trusted.
+    fn cannot_be_read(self) -> bool {
+        crate::app::keyring::stored_setting(self.key()) == crate::app::keyring::StoredSetting::NotReadable
+    }
+
+    /// The keys under which the settings are stored.
+    pub fn stored_keys() -> [&'static str; 7] {
+        Self::ALL.map(Setting::key)
+    }
+
     fn key(self) -> &'static str {
         match self {
             Setting::Length => PASSWORD_LENGTH_SETTING,
@@ -224,12 +234,22 @@ pub fn configured_clear_after() -> u64 {
 }
 
 /// How many previous passwords are kept for each entry.
+///
+/// If something is stored for it that cannot be read or trusted, the most that can be kept:
+/// the default could be less than what the user chose, and the rest would be destroyed.
 pub fn history_limit() -> usize {
+    if Setting::History.cannot_be_read() {
+        return MAX_HISTORY;
+    }
     Setting::History.value().parse().unwrap_or(HISTORY_LIMIT)
 }
 
-/// How many days a deleted entry stays in the trash.
+/// How many days a deleted entry stays in the trash. As with [`history_limit`], the longest
+/// that it can stay if what is stored for it cannot be read or trusted.
 pub fn trash_days() -> u64 {
+    if Setting::TrashDays.cannot_be_read() {
+        return MAX_TRASH_DAYS;
+    }
     Setting::TrashDays.value().parse().unwrap_or(TRASH_RETENTION_SECONDS / SECONDS_IN_A_DAY)
 }
 

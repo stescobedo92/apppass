@@ -44,6 +44,10 @@ fn restore_terminal_on_panic() {
 
 /// Runs the interactive TUI application
 pub fn run_tui() -> io::Result<()> {
+    // As for a command: a master password given in the environment says that the vault has
+    // one, and the interface does not open on a vault that says it has none.
+    crate::app::lock::check_what_the_environment_says().map_err(|error| io::Error::other(error.to_string()))?;
+
     restore_terminal_on_panic();
 
     // Setup terminal. From here on the guard restores it on every way out.

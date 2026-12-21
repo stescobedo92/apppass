@@ -32,13 +32,23 @@ do something that section says it does, for example:
 - an import or export file handled unsafely (wrong permissions on Unix, overwriting without
   `--force`, formulas executed by a spreadsheet);
 - text from an application name or an imported file changing what the terminal displays;
-- a weakness in how passwords and passphrases are generated.
+- a weakness in how passwords and passphrases are generated;
+- with a master password: something it encrypts being readable without it, a value that was not
+  stored with it being accepted, or the vault being decrypted, or its key replaced or thrown
+  away, without the user asking for it.
 
 These are known limits of the design, documented in the same section, and not vulnerabilities:
 
-- another program running under your own user account can read the same credential store;
-- there is no master password;
-- an exported CSV file contains the passwords in plain text;
+- another program running under your own user account can read the same credential store, and
+  without a master password it reads your passwords there;
+- the master password is optional, and with one the names of your applications are still
+  readable as the labels of the entries in the credential store;
+- a program that can write to the credential store can delete a vault, or put back an older copy
+  of it, and one that watches you type the master password, or reads the memory of `apppass`
+  while the vault is unlocked, is not stopped by it;
+- changing the master password does not make a new encryption key;
+- an exported CSV file contains the passwords in plain text, unless it was exported with
+  `--encrypt`;
 - on Windows, credentials follow a roaming profile.
 
 ## Verifying what you run

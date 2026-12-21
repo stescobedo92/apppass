@@ -117,6 +117,8 @@ pub fn render(f: &mut Frame, app: &App) {
         Mode::Details => render_details(f, chunks[1], app),
         Mode::History => render_history(f, chunks[1], app),
         Mode::Trash => render_trash(f, chunks[1], app),
+        Mode::Unlock => render_unlock(f, chunks[1], app),
+        Mode::MasterPassword => render_master_password(f, chunks[1], app),
     }
 
     render_footer(f, chunks[2], app);
@@ -134,7 +136,7 @@ fn render_header(f: &mut Frame, area: Rect) {
 /// Renders the footer with help text
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let help_text = match app.mode {
-        Mode::Menu => "↑↓: Navigate | Enter: Select | q/Esc: Quit",
+        Mode::Menu => "↑↓: Navigate | Enter: Select | l: Lock | q/Esc: Quit",
         Mode::Create => "Enter: Create | F3: Symbols | F4: Look-alikes | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List if app.searching => "Type to search | Enter: Done | Esc: Clear the search",
@@ -157,6 +159,8 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
         Mode::History => "↑↓: Navigate | c/Enter: Copy | r: Roll back | Esc: Back",
         Mode::Trash => "↑↓: Navigate | Enter: Restore | x: Empty the trash | Esc: Back",
+        Mode::Unlock => "Enter: Unlock | F2: Show/Hide | Esc: Quit",
+        Mode::MasterPassword => "Tab: Switch Field | F2: Show/Hide | Enter: Save | F8: Remove it | Esc: Back",
     };
 
     let footer = Paragraph::new(help_text)
@@ -282,6 +286,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         ("Settings (Password Length)", true),
         ("Auto-Lock (close when idle)", true),
         ("Trash (restore deleted passwords)", true),
+        ("Master Password (encrypt the vault)", true),
         ("Exit", true),
     ];
 
@@ -566,6 +571,98 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
         lines.push(format!("Previous passwords: {}   (h: open the history)", record.history.len()));
     }
     lines.join("\n")
+}
+
+/// A text that is being typed and must not be read over a shoulder: one dot per character
+/// unless the user asked to see it.
+fn masked(text: &str, reveal: bool) -> String {
+    if reveal {
+        text.to_string()
+    } else {
+        "•".repeat(text.chars().count())
+    }
+}
+
+/// Renders the unlock screen: the vault has a master password and nothing can be done
+/// before it is given.
+fn render_unlock(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(5), Constraint::Length(3), Constraint::Length(4), Constraint::Min(0)])
+        .margin(2)
+        .split(area);
+
+    let info = Paragraph::new(
+        "🔒 The vault is locked.\n\
+         Everything in it is encrypted with its master password. Type it to open the vault.",
+    )
+    .style(Style::default().fg(Color::Cyan))
+    .block(Block::default().borders(Borders::ALL).title("Locked"))
+    .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[0]);
+
+    let input = Paragraph::new(typed_password(app))
+        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .block(Block::default().title("Master password (F2: show/hide)").borders(Borders::ALL));
+    f.render_widget(input, chunks[1]);
+    render_status(f, chunks[2], app);
+
+    let column = typed_password_cursor(app).min(chunks[1].width.saturating_sub(2));
+    f.set_cursor_position((chunks[1].x + column + 1, chunks[1].y + 1));
+}
+
+/// Renders the master password screen: a new one typed twice, and what it does.
+fn render_master_password(f: &mut Frame, area: Rect, app: &App) {
+    let protected = crate::app::lock::is_protected().unwrap_or(false);
+    // With a master password, the current one is asked for first.
+    let mut fields: Vec<(&crate::ui::app::InputField, &str)> = Vec::new();
+    if protected {
+        fields.push((&app.current_master_input, "Current master password"));
+    }
+    fields.push((&app.password_input, "New master password (F2: show/hide)"));
+    fields.push((&app.app_name_input, "The same again"));
+
+    let mut constraints = vec![Constraint::Length(3); fields.len()];
+    constraints.extend([Constraint::Length(8), Constraint::Length(4), Constraint::Min(0)]);
+    let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).margin(1).split(area);
+    let style_of = |field: usize| {
+        if app.active_input == field {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
+    for (number, (input, title)) in fields.iter().enumerate() {
+        let field = Paragraph::new(masked(&input.value, app.reveal))
+            .style(style_of(number))
+            .block(Block::default().title(*title).borders(Borders::ALL));
+        f.render_widget(field, chunks[number]);
+    }
+
+    let info_text = if protected {
+        "ℹ️  Master Password\n\
+         The vault has a master password: everything in it is stored encrypted.\n\
+         Type the current one, and a new one twice to change it. F8 removes it, and\n\
+         everything is then stored unencrypted again, protected by the credential store\n\
+         of your system alone."
+    } else {
+        "ℹ️  Master Password\n\
+         The vault has no master password: whatever runs as you can read it.\n\
+         With one, every password, name and note is encrypted before it is stored, and\n\
+         this interface asks for it when it starts and after it has been idle.\n\
+         At least 8 characters. There is NO way to recover it if you forget it."
+    };
+    let info = Paragraph::new(info_text)
+        .style(Style::default().fg(Color::Cyan))
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[fields.len()]);
+    render_status(f, chunks[fields.len() + 1], app);
+
+    let active = app.active_input.min(fields.len() - 1);
+    let (field, input) = (chunks[active], fields[active].0);
+    let column = if app.reveal { input.cursor_column() } else { input.cursor_position.min(u16::MAX as usize) as u16 };
+    f.set_cursor_position((field.x + column.min(field.width.saturating_sub(2)) + 1, field.y + 1));
 }
 
 /// Renders the trash: the deleted entries that can still be restored, never their passwords.

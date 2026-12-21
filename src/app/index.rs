@@ -255,6 +255,9 @@ pub fn load() -> AppResult<Index> {
         // the store, so it happens with the lock held.
         None => {
             let _lock = guard::acquire()?;
+            // What this process knows about the protection of the vault may be old, and a
+            // migration writes: the store is looked at again first, as before any write.
+            crate::app::lock::resync()?;
             Ok(load_locked()?.1)
         }
     }
@@ -320,13 +323,16 @@ fn read_pieces(head: &Head, read: &mut dyn FnMut(&str) -> AppResult<Option<Strin
         };
         pieces.push(piece);
     }
-    Ok(document_in(head.version, &pieces))
+    Ok(document_in(head, &pieces))
 }
 
-/// What is stored in `pieces`, which were written in the given format.
-fn document_in(version: u32, pieces: &[String]) -> AppResult<Document> {
+/// What is stored in `pieces`, which `head` describes.
+fn document_in(head: &Head, pieces: &[String]) -> AppResult<Document> {
     let only_entries = |entries| Document { entries, trash: Vec::new() };
-    if version <= FORMAT_OF_WHOLE_RECORDS {
+    if head.version <= FORMAT_OF_WHOLE_RECORDS {
+        // This format was never encrypted. The head that announces it is not encrypted
+        // either, so in a vault with a master password it is not believed.
+        crate::app::lock::accept_plain_index()?;
         let mut entries = Vec::new();
         for piece in pieces {
             entries.extend(serde_json::from_str::<Vec<Record>>(piece).map_err(damaged)?);
@@ -334,9 +340,15 @@ fn document_in(version: u32, pieces: &[String]) -> AppResult<Document> {
         return Ok(only_entries(entries));
     }
     if pieces.is_empty() {
+        // Written before every index had a document, by a vault with nothing in it. In a
+        // vault with a master password it is as good as no list at all: the head is not
+        // encrypted, so anyone can write one that says there is nothing.
+        crate::app::lock::accept_missing_index()?;
         return Ok(only_entries(Vec::new()));
     }
-    let text = pieces.concat();
+    // Decrypted, when the vault has a master password: with the format and the generation
+    // that the head gives, so that the pieces of another version of the index do not pass.
+    let text = crate::app::lock::opened_index(&pieces.concat(), head.version, head.generation)?;
     // Before the trash was part of it, the document was just the list of records.
     if text.trim_start().starts_with('[') {
         return serde_json::from_str(&text).map(only_entries).map_err(damaged);
@@ -349,20 +361,33 @@ fn document_in(version: u32, pieces: &[String]) -> AppResult<Document> {
 fn load_locked() -> AppResult<(Option<Head>, Index)> {
     match read_stored()? {
         Some((head, index)) => Ok((Some(head), index)),
-        None => legacy::migrate(),
+        None => {
+            // A vault with a master password always has a list. Without one stored, its
+            // list was taken away, and the vault is not an empty one.
+            crate::app::lock::accept_missing_index()?;
+            if crate::app::lock::is_protected()? {
+                // The user asked to start the list again. The 1.x layout was plain text:
+                // a list in that layout is not this vault's, and it is left alone.
+                Ok((None, Index::default()))
+            } else {
+                legacy::migrate()
+            }
+        }
     }
 }
 
-/// The index as one JSON document, cut into pieces of at most [`MAX_PIECE_UNITS`]. An index
-/// with nothing in it takes no pieces.
-fn pieces_of(index: &Index) -> AppResult<Vec<String>> {
-    if index.entries.is_empty() && index.trash.is_empty() {
-        return Ok(Vec::new());
-    }
+/// The index as one JSON document, cut into pieces of at most [`MAX_PIECE_UNITS`].
+///
+/// An index with nothing in it is a document too. With a master password that document is
+/// encrypted, which is what tells a vault that was emptied by its owner from one whose list
+/// was replaced by someone else.
+fn pieces_of(index: &Index, generation: u64) -> AppResult<Vec<String>> {
     let document = Document { entries: index.entries.clone(), trash: index.trash.clone() };
     let text = serde_json::to_string(&document)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
-    Ok(split(&text, MAX_PIECE_UNITS))
+    // Encrypted, when the vault has a master password: the names and the details are as much
+    // the user's business as the passwords.
+    Ok(split(&crate::app::lock::sealed_index(&text, FORMAT_VERSION, generation)?, MAX_PIECE_UNITS))
 }
 
 /// Cuts `text` into pieces of at most `max_units` UTF-16 code units, never inside a
@@ -391,8 +416,17 @@ pub fn split(text: &str, max_units: usize) -> Vec<String> {
 /// The pieces go to the slot that is not in use and the head is replaced last. If anything
 /// fails before that, the head still points to the previous, untouched version.
 fn save(index: &Index, current: Option<Head>) -> AppResult<Head> {
+    // Pieces of the previous version that could not be removed are not a reason to report
+    // a change that was made as one that was not.
+    Ok(save_and_clean(index, current)?.0)
+}
+
+/// Like [`save`], and also says whether the pieces of the version that it replaces were all
+/// removed. That matters when they are not encrypted and what replaces them is.
+fn save_and_clean(index: &Index, current: Option<Head>) -> AppResult<(Head, bool)> {
     let slot = current.map_or(Slot::A, |head| head.slot.other());
-    let pieces = pieces_of(index)?;
+    let generation = current.map_or(1, |head| head.generation + 1);
+    let pieces = pieces_of(index, generation)?;
 
     for (number, piece) in pieces.iter().enumerate() {
         write(&slot.piece_key(number), piece)?;
@@ -403,19 +437,25 @@ fn save(index: &Index, current: Option<Head>) -> AppResult<Head> {
         stale += 1;
     }
 
-    let generation = current.map_or(1, |head| head.generation + 1);
     let head = Head { version: FORMAT_VERSION, slot, pieces: pieces.len(), generation };
     let text = serde_json::to_string(&head)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
     write(HEAD_KEY, &text)?;
 
     // The new version is in effect. The old pieces are no longer referenced by anything.
+    // They are removed from the last to the first, stopping if the store stops answering:
+    // what is left is then the beginning, which is where the next version written to that
+    // slot starts, so it writes over it and removes what follows.
+    let mut clean = true;
     if let Some(old) = current {
-        for number in 0..old.pieces {
-            let _ = delete(&old.slot.piece_key(number));
+        for number in (0..old.pieces).rev() {
+            if delete(&old.slot.piece_key(number)).is_err() {
+                clean = false;
+                break;
+            }
         }
     }
-    Ok(head)
+    Ok((head, clean))
 }
 
 /// Loads the index, applies `change` and saves the result if it is different. If `change`
@@ -427,6 +467,9 @@ fn save(index: &Index, current: Option<Head>) -> AppResult<Head> {
 /// call back into this module: the lock is not re-entrant.
 pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T> {
     let _lock = guard::acquire()?;
+    // Another process may have changed how the vault is protected: found out now, with the
+    // lock held, and before anything is written.
+    crate::app::lock::resync()?;
     let (head, before) = load_locked()?;
     let mut index = before.clone();
     let outcome = change(&mut index)?;
@@ -446,6 +489,22 @@ impl Transaction {
     /// The index as it was last saved.
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// Whether nothing is stored for the index: no head, or one without pieces.
+    pub fn had_no_list(&self) -> bool {
+        self.head.is_none_or(|head| head.pieces == 0)
+    }
+
+    /// Writes the index again as it is. What it holds does not change; how it is stored
+    /// may, which is the point: plain or encrypted, according to the vault's protection.
+    ///
+    /// Returns whether the copy that this one replaces was removed from the store. If it
+    /// was not, writing the index once more writes over it.
+    pub fn rewrite(&mut self) -> AppResult<bool> {
+        let (head, clean) = save_and_clean(&self.index, self.head)?;
+        self.head = Some(head);
+        Ok(clean)
     }
 
     /// Applies `change` to the index and saves it before returning. If `change` fails, or
@@ -471,6 +530,7 @@ impl Transaction {
 /// not call back into this module.
 pub fn transaction<T>(steps: impl FnOnce(&mut Transaction) -> AppResult<T>) -> AppResult<T> {
     let _lock = guard::acquire()?;
+    crate::app::lock::resync()?;
     let (head, index) = load_locked()?;
     steps(&mut Transaction { head, index })
 }
@@ -487,6 +547,7 @@ pub fn update_then<T>(
     then: impl FnOnce() -> AppResult<T>,
 ) -> AppResult<T> {
     let _lock = guard::acquire()?;
+    crate::app::lock::resync()?;
     let (head, before) = load_locked()?;
     let mut index = before.clone();
     change(&mut index)?;
@@ -918,6 +979,39 @@ mod tests {
     }
 
     #[test]
+    fn pieces_that_the_store_did_not_remove_are_removed_by_a_later_save() {
+        // The store stops removing things half way through the pieces of the version that
+        // was replaced. Whatever is left must be where the next version written to that
+        // slot finds it, or it would stay in the store for good.
+        memory::fresh();
+        store_all(&many_records(120));
+        let head: Head = serde_json::from_str(&raw_get(META_SERVICE, "index").unwrap()).unwrap();
+        assert!(head.pieces >= 4, "the test needs an index of several pieces, not {}", head.pieces);
+        memory::deny_deleting(META_SERVICE, &head.slot.piece_key(2));
+
+        // A much shorter version replaces it, and then another one, which goes back to the
+        // slot where the pieces were left.
+        let keep_one = |index: &mut Index| {
+            for record in many_records(120).into_iter().skip(1) {
+                index.remove(&record.name);
+            }
+            Ok(())
+        };
+        update(keep_one).unwrap();
+        memory::allow_deletes();
+        update(|index| {
+            index.upsert(record("another", Kind::Custom));
+            Ok(())
+        })
+        .unwrap();
+
+        let head: Head = serde_json::from_str(&raw_get(META_SERVICE, "index").unwrap()).unwrap();
+        let mut expected = vec!["index".to_string()];
+        expected.extend((0..head.pieces).map(|number| head.slot.piece_key(number)));
+        assert_eq!(memory::users_of(META_SERVICE), expected, "pieces of an old version are still in the store");
+    }
+
+    #[test]
     fn an_empty_index_after_deleting_everything_is_still_an_index() {
         memory::fresh();
         store_all(&many_records(3));
@@ -931,7 +1025,17 @@ mod tests {
         .unwrap();
 
         assert!(load().unwrap().records().is_empty());
-        assert_eq!(memory::users_of(META_SERVICE), ["index"]);
+        // The head and a document with nothing in it: an emptied list is still a list.
+        assert_eq!(memory::users_of(META_SERVICE), ["index", "index.b.0"]);
+        assert_eq!(raw_get(META_SERVICE, "index.b.0").as_deref(), Some(r#"{"entries":[]}"#));
+    }
+
+    #[test]
+    fn a_head_without_pieces_from_before_every_index_had_a_document_reads_as_empty() {
+        memory::fresh();
+        raw_set(META_SERVICE, "index", r#"{"version":3,"slot":"a","pieces":0,"generation":4}"#);
+
+        assert!(load().unwrap().records().is_empty());
     }
 
     #[test]

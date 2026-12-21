@@ -13,6 +13,7 @@ use crate::app::keyring::{
     previous_password, record_for, repair, restore, roll_back, trash, Disposal, Health,
 };
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
+use crate::app::lock;
 use crate::app::otp::generate_temporary;
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
 use crate::app::password::{
@@ -23,8 +24,8 @@ use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_da
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
-    describe_kind, describe_record, describe_trash, export_warning, read_new_password, read_passphrase, strength,
-    Delivery,
+    describe_kind, describe_record, describe_trash, export_warning, read_master_password, read_new_password,
+    read_passphrase, strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -143,6 +144,102 @@ fn record_details(name: &str, details: &DetailsChange) -> AppResult<()> {
 fn prepare_vault() {
     crate::app::keyring::purge_expired();
     crate::app::keyring::purge_old_trash();
+}
+
+/// Unlocks the vault if it has a master password and this process has not unlocked it yet.
+///
+/// A script that gives a master password says that the vault has one. If the vault says
+/// that it has none, what the credential store kept about it is gone: the command stops
+/// rather than read and write things unencrypted with nobody there to notice.
+fn unlock_vault() -> AppResult<()> {
+    if lock::is_locked()? {
+        lock::unlock(&read_master_password()?)?;
+    }
+    lock::check_what_the_environment_says()
+}
+
+/// `--master-password`: sets, changes or removes the master password, says whether the vault
+/// has one, or finishes encrypting a vault where setting it was interrupted.
+fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
+    match action {
+        "status" => {
+            if lock::is_protected()? {
+                println!("The vault has a master password: everything in it is stored encrypted.");
+            } else {
+                println!(
+                    "The vault has no master password: it is protected by the credential store of your system \
+                     alone. `apppass --master-password set` gives it one."
+                );
+            }
+        }
+        "set" => {
+            if lock::is_protected()? {
+                return Err(AppError::InvalidInput(
+                    "the vault already has a master password: use `--master-password change` to replace it".to_string(),
+                ));
+            }
+            let new = zeroize::Zeroizing::new(read_new_password("New master password")?);
+            lock::protect(&new)?;
+            println!("The vault has a master password now, and everything in it is stored encrypted.");
+            eprintln!(
+                "Do not lose it: there is no way to recover it, and without it nothing in the vault can be read. \
+                 An export (`apppass --export`) is the only copy that does not depend on it."
+            );
+        }
+        "change" => {
+            unlock_vault()?;
+            let new = zeroize::Zeroizing::new(read_new_password("New master password")?);
+            lock::change_master_password(&new)?;
+            println!("The master password was changed. The old one no longer opens the vault.");
+            eprintln!(
+                "The vault is still encrypted with the same key. If someone may have had the old master \
+                 password together with a copy of your credential store, changing it is not enough: see \
+                 \"Master Password\" in the README."
+            );
+        }
+        "remove" => {
+            unlock_vault()?;
+            let question = "Remove the master password? Everything in the vault will be stored unencrypted, \
+                            protected by the credential store of your system alone.";
+            if !confirmed(question, assume_yes)? {
+                println!("Nothing was changed.");
+                return Ok(());
+            }
+            lock::unprotect()?;
+            println!("The vault has no master password any more.");
+        }
+        "repair" => {
+            unlock_vault()?;
+            let question = "Encrypt whatever in the vault is not encrypted? Do it only if setting the master \
+                            password was interrupted: what is found unencrypted is taken as yours, and apppass \
+                            cannot tell whether it is.";
+            if !confirmed(question, assume_yes)? {
+                println!("Nothing was changed.");
+                return Ok(());
+            }
+            let repaired = lock::finish_protecting()?;
+            match repaired.encrypted {
+                0 => println!("Everything in the vault was already encrypted."),
+                1 => println!("1 value that was not encrypted is encrypted now."),
+                n => println!("{n} values that were not encrypted are encrypted now."),
+            }
+            if repaired.list_started_again {
+                eprintln!(
+                    "The vault had no list, and an empty one was started. What it held is still in the \
+                     credential store, encrypted, and nothing lists it: `apppass --adopt NAME` lists an entry \
+                     again. Do that before you ever remove the master password, which throws away the key \
+                     of whatever is not listed."
+                );
+            }
+        }
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "'{}' is not something to do with the master password: use set, change, remove, status or repair",
+                printable(other)
+            )))
+        }
+    }
+    Ok(())
 }
 
 /// Deletes `name` after the user has confirmed it: into the trash, or for good when
@@ -484,9 +581,6 @@ fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
 /// Results go to standard output; the caller reports the error on standard error.
 fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     let given = |id: &str| apppass.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
-    if VAULT_ACTIONS.iter().any(|id| given(id)) {
-        prepare_vault();
-    }
 
     refuse_password_argument(apppass)?;
     refuse_lock_argument(apppass)?;
@@ -497,6 +591,23 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     let details = details_requested(apppass)?;
     let previous = previous_requested(apppass)?;
     let as_json = json_requested(apppass)?;
+
+    let assume_yes = *apppass.get_one::<bool>("yes").unwrap_or(&false);
+    if let Some(action) = apppass.get_one::<String>("master-password") {
+        manage_master_password(action, assume_yes)?;
+    }
+
+    // Everything the command says has been checked. Now, and only for a command that works
+    // with the vault, the vault is unlocked if it has a master password. The settings are
+    // part of what it protects: a command that shows them, or that reads them to generate a
+    // password, needs it open too.
+    let works_with_the_vault = VAULT_ACTIONS.iter().any(|id| given(id));
+    if works_with_the_vault || given("config") || given("generate") {
+        unlock_vault()?;
+    }
+    if works_with_the_vault {
+        prepare_vault();
+    }
     let recipe = recipe_requested(apppass)?;
 
     if let Some(request) = apppass.get_one::<String>("config") {
@@ -575,7 +686,6 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         );
     }
 
-    let assume_yes = *apppass.get_one::<bool>("yes").unwrap_or(&false);
     if let Some(name) = apppass.get_one::<String>("delete") {
         delete(name, *apppass.get_one::<bool>("permanent").unwrap_or(&false), assume_yes)?;
     }
