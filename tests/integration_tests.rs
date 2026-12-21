@@ -1105,6 +1105,29 @@ fn the_lock_option_that_did_nothing_is_refused_with_an_explanation() {
     assert_eq!(stdout_of(&output), "", "it must not claim that anything was locked");
 }
 
+// --- The console menu duplicated the terminal interface and was retired --------------------
+
+#[test]
+fn the_console_menu_is_retired_and_points_to_the_terminal_interface() {
+    let sandbox = Sandbox::new();
+
+    for flag in ["-i", "--interactive"] {
+        // "0" is what used to leave the menu: if it were still there, the run would succeed.
+        let output = sandbox.run_with_input(&[flag], "0\n");
+
+        assert_eq!(output.status.code(), Some(5), "{flag}: stderr={}", stderr_of(&output));
+        assert!(stderr_of(&output).contains("--ui"), "{flag}: it says what to use instead: {}", stderr_of(&output));
+        assert_eq!(stdout_of(&output), "", "{flag}: no menu is drawn");
+    }
+}
+
+#[test]
+fn the_console_menu_is_not_offered_in_the_help() {
+    let help = Sandbox::new().stdout(&["--help"]);
+
+    assert!(!help.contains("--interactive"), "{help}");
+}
+
 // ---------------------------------------------------------------------------------------
 // The project agrees with itself: one licence, one version, no template leftovers.
 // ---------------------------------------------------------------------------------------

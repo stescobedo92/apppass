@@ -1,5 +1,4 @@
-//! Limits for the values a user can choose, defined once for the command line, the
-//! interactive menu and the TUI.
+//! Limits for the values a user can choose, defined once for the command line and the TUI.
 
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};

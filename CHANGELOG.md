@@ -47,6 +47,8 @@ changes how passwords are entered and shown, which is why it is a new major vers
   anything and does not replace existing passwords unless `--on-conflict overwrite` is given.
 - `--lock` is removed: it printed a message and locked nothing. The interactive interface now
   closes itself after five minutes without input.
+- The console menu (`-i`, `--interactive`) is removed: it did the same as the interactive
+  interface (`--ui`) with fewer safeguards. The option is refused with a pointer to `--ui`.
 - Exit codes are defined and listed in `--help`. Errors are written to standard error.
 
 ### Added

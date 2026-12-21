@@ -248,11 +248,9 @@ fn run_cli() -> i32 {
                 .help("List a password that is in the credential store but that apppass does not list"),
         )
         .arg(
-            Arg::new("interactive")
-                .short('i')
-                .long("interactive")
-                .action(ArgAction::SetTrue)
-                .help("Launch interactive console menu mode"),
+            // Removed: see `refuse_interactive_argument`. Still parsed so that the refusal can
+            // say what to use instead.
+            Arg::new("interactive").short('i').long("interactive").action(ArgAction::SetTrue).hide(true),
         );
     
     #[cfg(feature = "tui")]
@@ -267,13 +265,6 @@ fn run_cli() -> i32 {
 
     // The command line is fully parsed before anything reaches the credential store:
     // `--help`, `--version` and usage errors never read or modify it.
-
-    // If interactive flag is set, launch the interactive console menu
-    if *apppass.get_one::<bool>("interactive").unwrap_or(&false) {
-        prepare_vault();
-        run_interactive_console();
-        return 0;
-    }
 
     // If UI flag is set, launch the interactive TUI
     #[cfg(feature = "tui")]
@@ -448,6 +439,21 @@ fn refuse_lock_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
     ))
 }
 
+/// `-i` / `--interactive` opened a numbered menu that did the same as the terminal interface
+/// with fewer safeguards. It was retired; the option is refused so that a script or a habit
+/// that still uses it gets an answer instead of an unknown-argument error.
+#[cfg(feature = "console")]
+fn refuse_interactive_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
+    if !*arguments.get_one::<bool>("interactive").unwrap_or(&false) {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "the console menu (-i, --interactive) was removed: it duplicated the terminal interface. \
+         Run `apppass --ui` for the interactive interface, or `apppass --help` for the commands"
+            .to_string(),
+    ))
+}
+
 /// The words used for each kind of password when listing.
 #[cfg(feature = "console")]
 fn describe_kind(record: &Record) -> String {
@@ -561,6 +567,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
 
     refuse_password_argument(apppass)?;
     refuse_lock_argument(apppass)?;
+    refuse_interactive_argument(apppass)?;
     let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
     let delivery = Delivery::from(apppass)?;
 
@@ -665,30 +672,6 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     Ok(())
 }
 
-/// Helper function to read a line from stdin
-#[cfg(feature = "console")]
-fn read_line() -> String {
-    use std::io::{self, BufRead, Write};
-    io::stdout().flush().ok();
-    
-    let stdin = io::stdin();
-    let mut line = String::new();
-    
-    match stdin.lock().read_line(&mut line) {
-        Ok(_) => line.trim().to_string(),
-        Err(_) => String::new(),
-    }
-}
-
-/// Helper function to prompt and read input
-#[cfg(feature = "console")]
-fn prompt(message: &str) -> String {
-    use std::io::{self, Write};
-    print!("{}", message);
-    io::stdout().flush().ok();
-    read_line()
-}
-
 /// Shown after every export that wrote a file. It says who can read the file, which depends on
 /// the platform: only Unix lets the file be created private regardless of where it is.
 #[cfg(all(feature = "console", unix))]
@@ -718,261 +701,4 @@ fn describe_export(path: &str, summary: &ExportSummary) -> String {
 #[cfg(feature = "console")]
 fn describe_import(summary: &ImportSummary) -> String {
     format!("{} created, {} replaced, {} skipped", summary.created, summary.replaced, summary.skipped)
-}
-
-/// Parses an answer that may be left empty to accept the default.
-#[cfg(feature = "console")]
-fn read_optional<T>(answer: &str, parse: fn(&str) -> AppResult<T>) -> AppResult<Option<T>> {
-    if answer.is_empty() {
-        Ok(None)
-    } else {
-        parse(answer).map(Some)
-    }
-}
-
-/// Interactive console menu mode
-#[cfg(feature = "console")]
-fn run_interactive_console() {
-    println!("\n╔══════════════════════════════════════════╗");
-    println!("║         APPPASS - Password Manager       ║");
-    println!("║         Interactive Console Mode         ║");
-    println!("╚══════════════════════════════════════════╝");
-    
-    loop {
-        // Check password availability for menu display
-        let has_passwords = crate::app::keyring::has_any_passwords();
-        let has_auto = crate::app::keyring::has_auto_passwords();
-        let has_custom = crate::app::keyring::has_custom_passwords();
-        
-        println!("\n┌──────────────────────────────────────────┐");
-        println!("│              MAIN MENU                   │");
-        println!("├──────────────────────────────────────────┤");
-        println!("│  1. Create Password (Auto-generated)     │");
-        println!("│  2. Create Password (Custom)             │");
-        if has_passwords {
-            println!("│  3. List All Passwords                   │");
-        } else {
-            println!("│  3. List All Passwords (No passwords)    │");
-        }
-        if has_passwords {
-            println!("│  4. Get Password                         │");
-        } else {
-            println!("│  4. Get Password (No passwords)          │");
-        }
-        if has_auto {
-            println!("│  5. Update Password (Regenerate)         │");
-        } else {
-            println!("│  5. Update Password (Regenerate) (No auto)│");
-        }
-        if has_custom {
-            println!("│  6. Update Password (Custom)             │");
-        } else {
-            println!("│  6. Update Password (Custom) (No custom) │");
-        }
-        if has_passwords {
-            println!("│  7. Delete Password                      │");
-        } else {
-            println!("│  7. Delete Password (No passwords)       │");
-        }
-        println!("│  8. Generate Temporary Password          │");
-        println!("│  9. Generate Memorizable Password        │");
-        if has_passwords {
-            println!("│ 10. Export to CSV                        │");
-        } else {
-            println!("│ 10. Export to CSV (No passwords)        │");
-        }
-        println!("│ 11. Import from CSV                      │");
-        println!("│  0. Exit                                 │");
-        println!("└──────────────────────────────────────────┘");
-        
-        let choice = prompt("\nSelect option: ");
-        
-        match choice.as_str() {
-            "1" => {
-                let app_name = prompt("Application name: ");
-                if app_name.is_empty() {
-                    println!("✗ Application name cannot be empty");
-                    continue;
-                }
-                
-                let length_str = prompt(&format!("Password length [{}]: ", configured_length()));
-                let length = match read_optional(&length_str, parse_length) {
-                    Ok(length) => length,
-                    Err(e) => {
-                        println!("✗ Error: {}", e);
-                        continue;
-                    }
-                };
-
-                match generate_save_safety_password(&app_name, length) {
-                    Ok(password) => {
-                        println!("✓ Password saved for '{}'", printable(&app_name));
-                        copy_and_report(&password, DEFAULT_CLEAR_AFTER);
-                    }
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "2" => {
-                let app_name = prompt("Application name: ");
-                if app_name.is_empty() {
-                    println!("✗ Application name cannot be empty");
-                    continue;
-                }
-                
-                // Typed without echo, and never over an existing application.
-                let saved = read_new_password("Custom password")
-                    .and_then(|password| crate::app::keyring::create_password(&app_name, &password, Kind::Custom));
-                match saved {
-                    Ok(_) => println!("✓ Custom password saved for '{}'", printable(&app_name)),
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "3" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to list");
-                    continue;
-                }
-                println!("\n--- Stored Applications ---");
-                if let Err(e) = print_applications(false) {
-                    println!("✗ Error: {}", e);
-                }
-            }
-            "4" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to get");
-                    continue;
-                }
-                let app_name = prompt("Application name: ");
-                match get_password_for_specify_app(&app_name) {
-                    Ok(password) => match copy_secret(&password, DEFAULT_CLEAR_AFTER) {
-                        Ok(()) => println!(
-                            "✓ Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
-                            printable(&app_name),
-                            DEFAULT_CLEAR_AFTER
-                        ),
-                        Err(e) => println!("✗ Error: {}", e),
-                    },
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "5" => {
-                if !crate::app::keyring::has_auto_passwords() {
-                    println!("✗ No auto-generated passwords to update");
-                    continue;
-                }
-                let app_name = prompt("Application name: ");
-                let length_str = prompt(&format!("New password length [{}]: ", configured_length()));
-                let length = match read_optional(&length_str, parse_length) {
-                    Ok(length) => length,
-                    Err(e) => {
-                        println!("✗ Error: {}", e);
-                        continue;
-                    }
-                };
-
-                match update_password_regenerate(&app_name, length) {
-                    Ok(new_password) => {
-                        println!("✓ Password updated for '{}'", printable(&app_name));
-                        copy_and_report(&new_password, DEFAULT_CLEAR_AFTER);
-                    }
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "6" => {
-                if !crate::app::keyring::has_custom_passwords() {
-                    println!("✗ No custom passwords to update");
-                    continue;
-                }
-                let app_name = prompt("Application name: ");
-                let updated =
-                    read_new_password("New password").and_then(|password| update_password(&app_name, &password));
-                match updated {
-                    Ok(_) => println!("✓ Password updated for '{}'", printable(&app_name)),
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "7" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to delete");
-                    continue;
-                }
-                let app_name = prompt("Application name to delete: ");
-                let confirm = prompt(&format!("Delete '{}'? (y/N): ", printable(&app_name)));
-                
-                if confirm.to_lowercase() == "y" {
-                    match delete_password(&app_name) {
-                        Ok(_) => println!("✓ Password deleted for '{}'", printable(&app_name)),
-                        Err(e) => println!("✗ Error: {}", e),
-                    }
-                } else {
-                    println!("Cancelled.");
-                }
-            }
-            "8" => {
-                let app_name = prompt("Application name for the temporary password: ");
-                let ttl_str = prompt(&format!("TTL in seconds [{}]: ", DEFAULT_TTL_SECONDS));
-                let ttl = match read_optional(&ttl_str, parse_ttl) {
-                    Ok(ttl) => ttl.unwrap_or(DEFAULT_TTL_SECONDS),
-                    Err(e) => {
-                        println!("✗ Error: {}", e);
-                        continue;
-                    }
-                };
-
-                match generate_otp(&app_name, ttl, configured_length()) {
-                    Ok(otp) => {
-                        println!("✓ Temporary password saved for '{}'. It expires in {} seconds.", printable(&app_name), ttl);
-                        copy_and_report(&otp, DEFAULT_CLEAR_AFTER);
-                    }
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "9" => {
-                let app_name = prompt("Application name: ");
-                match generate_memorizable_password(&app_name, None) {
-                    Ok((password, bits)) => {
-                        println!(
-                            "✓ Memorizable password saved for '{}' ({} words, about {:.0} bits of entropy)",
-                            printable(&app_name), DEFAULT_WORDS, bits
-                        );
-                        copy_and_report(&password, DEFAULT_CLEAR_AFTER);
-                    }
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "10" => {
-                if !crate::app::keyring::has_any_passwords() {
-                    println!("✗ No passwords to export");
-                    continue;
-                }
-                let path = prompt("Export file path: ");
-                match export_passwords(&path, false) {
-                    Ok(summary) => {
-                        println!("✓ {}", describe_export(&path, &summary));
-                        if summary.exported > 0 {
-                            println!("{}", PLAIN_TEXT_WARNING);
-                        }
-                    }
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "11" => {
-                let path = prompt("Import file path: ");
-                match import_passwords(&path, OnConflict::Fail) {
-                    Ok(summary) => println!("✓ Imported from '{}': {}", printable(&path), describe_import(&summary)),
-                    Err(e) => println!("✗ Error: {}", e),
-                }
-            }
-            "0" | "q" | "exit" => {
-                println!("Goodbye!");
-                break;
-            }
-            "" => {
-                // Empty input, just show menu again
-                continue;
-            }
-            _ => {
-                println!("Invalid option");
-            }
-        }    }
 }
