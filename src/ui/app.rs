@@ -1,4 +1,5 @@
 use crate::app::details::{parse_tags, DetailsChange};
+use crate::app::generator::{Recipe, DEFAULT_SYMBOLS};
 use crate::app::index::{Kind, Record, Trashed};
 use crate::app::keyring::{
     change_details, create_password, empty_trash, get_from_keyring, has_any_passwords, has_auto_passwords,
@@ -221,6 +222,10 @@ pub struct App {
     pub detail_inputs: [InputField; 4],
     /// Selected previous password in the history screen: 0 is the most recent
     pub selected_version: usize,
+    /// Whether generated passwords have symbols (F3 in the create screen)
+    pub with_symbols: bool,
+    /// Whether generated passwords leave out the characters that look alike (F4)
+    pub no_ambiguous: bool,
     /// The deleted entries shown in the trash screen, the most recently deleted first
     pub trash_list: Vec<Trashed>,
     /// Selected entry in the trash screen
@@ -260,6 +265,8 @@ impl App {
             viewed_record: None,
             detail_inputs: std::array::from_fn(|_| InputField::new()),
             selected_version: 0,
+            with_symbols: false,
+            no_ambiguous: false,
             trash_list: Vec::new(),
             selected_trash: 0,
             reveal: false,
@@ -309,6 +316,12 @@ impl App {
         self.trash_list.clear();
         self.reveal = false;
         self.pending = None;
+    }
+
+    /// What the passwords generated from this interface are made of.
+    pub fn recipe(&self) -> Recipe {
+        // The default symbols survive leaving out the ambiguous ones, so this cannot fail.
+        Recipe::new(self.with_symbols.then_some(DEFAULT_SYMBOLS), self.no_ambiguous).unwrap_or_default()
     }
 
     /// Copies `secret` to the clipboard and returns what to tell the user about it.
@@ -427,8 +440,7 @@ impl App {
                 self.load_trash();
             }
             Pending::Regenerate { from, to } => {
-                let new_password =
-                    Zeroizing::new(crate::app::password::random_alphanumeric(self.default_password_length));
+                let new_password = Zeroizing::new(self.recipe().generate(self.default_password_length));
                 match rename_and_replace(&from, &to, &new_password, Kind::Auto) {
                     Ok(_) => {
                         self.status_message = format!(
@@ -608,15 +620,17 @@ impl App {
             KeyCode::Enter => {
                 if !self.app_name_input.value.is_empty() {
                     // Auto-generate password with configured default length
-                    match crate::app::password::generate_save_safety_password(
+                    match crate::app::password::create_generated(
                         &self.app_name_input.value,
                         Some(self.default_password_length),
+                        &self.recipe(),
                     ) {
-                        Ok(password) => {
+                        Ok((password, bits)) => {
                             let password = Zeroizing::new(password);
                             self.status_message = format!(
-                                "✓ Password auto-generated ({} chars) for '{}'. {}",
+                                "✓ Password auto-generated ({} chars, about {} bits) for '{}'. {}",
                                 self.default_password_length,
+                                bits.floor(),
                                 self.app_name_input.value,
                                 self.copy(&password)
                             );
@@ -627,6 +641,12 @@ impl App {
                         }
                     }
                 }
+            }
+            KeyCode::F(3) => {
+                self.with_symbols = !self.with_symbols;
+            }
+            KeyCode::F(4) => {
+                self.no_ambiguous = !self.no_ambiguous;
             }
             KeyCode::Char(c) => {
                 self.app_name_input.insert_char(c);
@@ -1244,7 +1264,12 @@ impl App {
                     };
 
                     // Use the configured default password length for OTP
-                    match crate::app::otp::generate_otp(&self.app_name_input.value, ttl, self.default_password_length) {
+                    match crate::app::otp::generate_temporary(
+                        &self.app_name_input.value,
+                        ttl,
+                        self.default_password_length,
+                        &self.recipe(),
+                    ) {
                         Ok(otp) => {
                             let otp = Zeroizing::new(otp);
                             self.status_message = format!(
@@ -2430,6 +2455,66 @@ mod tests {
         press(&mut app, KeyCode::Esc);
 
         assert_eq!(app.mode, Mode::Menu);
+    }
+
+    // --- What generated passwords are made of ------------------------------------------------
+
+    /// The create screen, with passwords long enough for any character to show up.
+    fn app_in_the_create_screen() -> App {
+        let mut app = fresh_app();
+        app.default_password_length = 128;
+        press(&mut app, KeyCode::Enter); // Create New Password
+        app
+    }
+
+    #[test]
+    fn symbols_are_switched_on_in_the_create_screen() {
+        let mut app = app_in_the_create_screen();
+
+        press(&mut app, KeyCode::F(3));
+        type_text(&mut app, "gmail");
+        press(&mut app, KeyCode::Enter);
+
+        let password = get_from_keyring("gmail").unwrap();
+        assert!(password.chars().any(|c| c.is_ascii_punctuation()), "{password}");
+    }
+
+    #[test]
+    fn characters_that_look_alike_are_switched_off_in_the_create_screen() {
+        let mut app = app_in_the_create_screen();
+
+        press(&mut app, KeyCode::F(4));
+        type_text(&mut app, "gmail");
+        press(&mut app, KeyCode::Enter);
+
+        let password = get_from_keyring("gmail").unwrap();
+        assert!(!password.contains(|c| crate::app::generator::AMBIGUOUS.contains(c)), "{password}");
+    }
+
+    #[test]
+    fn the_create_screen_says_what_the_password_is_made_of_and_how_strong_it_is() {
+        let mut app = app_in_the_create_screen();
+        assert!(shows(&app, "letters and digits") && shows(&app, "bits"));
+
+        press(&mut app, KeyCode::F(3));
+        assert!(shows(&app, "symbols"));
+
+        press(&mut app, KeyCode::F(3));
+        assert!(shows(&app, "letters and digits"), "the same key switches them off again");
+    }
+
+    #[test]
+    fn what_was_chosen_also_shapes_a_regenerated_password() {
+        let mut app = app_with_three_entries(3); // Update Auto-generated Password
+        app.default_password_length = 128;
+        app.with_symbols = true;
+
+        press(&mut app, KeyCode::Enter); // select "generated"
+        press(&mut app, KeyCode::Enter); // save
+        press(&mut app, KeyCode::Char('y'));
+
+        let password = get_from_keyring("generated").unwrap();
+        assert!(password.chars().any(|c| c.is_ascii_punctuation()), "{password}");
     }
 
     #[test]

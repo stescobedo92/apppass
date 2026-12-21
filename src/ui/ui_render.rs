@@ -76,7 +76,7 @@ fn render_header(f: &mut Frame, area: Rect) {
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let help_text = match app.mode {
         Mode::Menu => "↑↓: Navigate | Enter: Select | q/Esc: Quit",
-        Mode::Create => "Enter: Create | Esc: Back",
+        Mode::Create => "Enter: Create | F3: Symbols | F4: Look-alikes | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List => "↑↓: Navigate | Enter: View | c: Copy | r: Refresh | Esc: Back",
         Mode::View => "s: Show/Hide | c: Copy | e: Edit details | h: History | Enter/Esc: Back",
@@ -266,7 +266,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
 fn render_create(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(7), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -276,12 +276,19 @@ fn render_create(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().title("Application Name").borders(Borders::ALL));
     f.render_widget(app_name_input, chunks[0]);
 
-    // Info section
+    // Info section: what the password will be made of, and how strong that is
+    let recipe = app.recipe();
     let info_text = format!(
         "ℹ️  Create New Password (Auto-generated)\n\
-         Generates a secure {}-character password automatically.\n\
+         {} characters: {}.\n\
+         About {} bits of entropy.\n\
+         F3: symbols {} | F4: characters that look alike {}\n\
          Example: Enter 'gmail' to create a password for Gmail.",
-        app.default_password_length
+        app.default_password_length,
+        recipe.describe(),
+        recipe.entropy_bits(app.default_password_length).floor(),
+        if app.with_symbols { "ON" } else { "off" },
+        if app.no_ambiguous { "LEFT OUT" } else { "allowed" },
     );
     let info = Paragraph::new(info_text)
         .style(Style::default().fg(Color::Cyan))

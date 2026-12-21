@@ -59,6 +59,27 @@ impl Delivery {
         Ok(())
     }
 
+    /// Hands over a password that was generated and not saved. Without a clipboard that is a
+    /// failure: there would be no other way to get it.
+    pub(super) fn generated(&self, secret: &str, bits: f64) -> AppResult<()> {
+        if !at_a_terminal() {
+            println!("{secret}");
+            return Ok(());
+        }
+        let made = format!("A password of {} characters, {}.", secret.chars().count(), strength(bits));
+        if self.show {
+            println!("{made} It was not saved.");
+            println!("Password: {}", printable(secret));
+        } else {
+            copy_secret(secret, self.clear_after)?;
+            println!(
+                "{made} It is on the clipboard, which will be cleared in {} seconds. It was not saved.",
+                self.clear_after
+            );
+        }
+        Ok(())
+    }
+
     /// Reports that a password was created or replaced (`done` says which) and hands it over.
     /// The password is already saved, so a missing clipboard is a note, not a failure.
     pub(super) fn produced(&self, secret: &str, done: &str) {
@@ -78,6 +99,11 @@ impl Delivery {
             copy_and_report(secret, self.clear_after);
         }
     }
+}
+
+/// How strong a generated password is, for a message. Rounded down: it is a promise.
+pub(super) fn strength(bits: f64) -> String {
+    format!("about {} bits of entropy", bits.floor())
 }
 
 /// Copies `secret` and says so. Without a clipboard it says how to see the password instead.

@@ -34,6 +34,27 @@ pub fn command() -> Command {
                 .help("Password length, from 8 to 128 characters (default: 30, or the length saved in the settings)"),
         )
         .arg(
+            Arg::new("symbols")
+                .long("symbols")
+                .action(ArgAction::Set)
+                .num_args(0..=1)
+                .default_missing_value(crate::app::generator::DEFAULT_SYMBOLS)
+                .value_name("SET")
+                .help("Use symbols in the generated password: !@#$%^&*-_=+? or the ones in SET (written as --symbols=SET when it starts with a dash)"),
+        )
+        .arg(
+            Arg::new("no-ambiguous")
+                .long("no-ambiguous")
+                .action(ArgAction::SetTrue)
+                .help("Leave out of the generated password the characters that look alike: 0 O o 1 l I |"),
+        )
+        .arg(
+            Arg::new("generate")
+                .long("generate")
+                .action(ArgAction::SetTrue)
+                .help("Generate a password without saving it: copied to the clipboard at a terminal, printed when the output is captured"),
+        )
+        .arg(
             Arg::new("list")
                 .short('l')
                 .long("list")

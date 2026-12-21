@@ -100,7 +100,7 @@ Create a password for an application:
 
 ```bash
 $ ./apppass --app gmail
-Password saved securely for 'gmail'.
+Password saved securely for 'gmail' (30 characters, about 178 bits of entropy).
 It is on the clipboard, which will be cleared in 45 seconds.
 ```
 
@@ -109,6 +109,23 @@ silent fallback to the default):
 
 ```bash
 $ ./apppass --app github --length 40
+```
+
+A generated password always has a lower-case letter, an upper-case letter and a digit. Say what
+else it is made of when a site asks for more, or accepts less:
+
+```bash
+$ ./apppass --app bank --symbols              # adds symbols: !@#$%^&*-_=+?
+$ ./apppass --app bank --symbols '#-'         # only the symbols this site accepts
+$ ./apppass --app wifi --no-ambiguous         # no 0 O o 1 l I |, for a password to be typed
+$ ./apppass --update bank --symbols --length 20
+```
+
+To get a password without saving it anywhere:
+
+```bash
+$ ./apppass --generate --length 20 --symbols
+A password of 20 characters, about 124 bits of entropy. It is on the clipboard, which will be cleared in 45 seconds. It was not saved.
 ```
 
 ---

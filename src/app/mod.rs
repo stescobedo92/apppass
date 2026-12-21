@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod details;
 pub mod display;
 pub mod error;
+pub mod generator;
 pub mod guard;
 pub mod index;
 pub mod keyring;

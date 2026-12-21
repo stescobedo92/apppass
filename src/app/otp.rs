@@ -7,18 +7,24 @@
 //! timer: a command-line process exits long before any timer could fire.
 
 use crate::app::error::{AppError, AppResult};
+use crate::app::generator::Recipe;
 use crate::app::keyring::{create_temporary, now};
 use crate::app::limits::{check_length, check_ttl};
-use crate::app::password::random_alphanumeric;
 
-/// Generates a temporary password for `app_name` that expires `ttl_seconds` from now, saves
-/// it and returns it.
+/// [`generate_temporary`] with letters and digits. A shorthand for the tests.
+#[cfg(test)]
+pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
+    generate_temporary(app_name, ttl_seconds, length, &Recipe::default())
+}
+
+/// Generates a temporary password for `app_name` with `recipe`, which expires `ttl_seconds`
+/// from now, saves it and returns it.
 ///
 /// # Errors
 ///
 /// [`AppError::AlreadyExists`] if `app_name` holds a permanent password;
 /// [`AppError::InvalidInput`] if the time-to-live or the length is outside the limits.
-pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResult<String> {
+pub fn generate_temporary(app_name: &str, ttl_seconds: u64, length: usize, recipe: &Recipe) -> AppResult<String> {
     let length = check_length(length)?;
     let ttl_seconds = check_ttl(ttl_seconds)?;
     let expires_at = now()
@@ -27,7 +33,7 @@ pub fn generate_otp(app_name: &str, ttl_seconds: u64, length: usize) -> AppResul
 
     // A temporary password is deleted when it expires, so it must never take the place of a
     // permanent one: `create_temporary` refuses to. Replacing another temporary one is fine.
-    let otp = random_alphanumeric(length);
+    let otp = recipe.generate(length);
     create_temporary(app_name, &otp, expires_at)?;
     Ok(otp)
 }

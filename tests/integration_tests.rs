@@ -1452,6 +1452,126 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
 }
 
+// --- What a generated password is made of ---------------------------------------------------
+
+const AMBIGUOUS: &str = "0Oo1lI|";
+
+/// Generates `samples` passwords with `options` and returns them.
+fn generated(sandbox: &Sandbox, options: &[&str], samples: usize) -> Vec<String> {
+    (0..samples)
+        .map(|_| {
+            let output = sandbox.run(&[&["--generate"], options].concat());
+            assert!(output.status.success(), "{options:?}: stderr={}", stderr_of(&output));
+            stdout_of(&output).trim_end_matches(['\r', '\n']).to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn generate_prints_a_password_to_a_script_and_stores_nothing() {
+    let sandbox = Sandbox::new();
+
+    let passwords = generated(&sandbox, &[], 3);
+
+    assert!(passwords.iter().all(|password| password.len() == 30), "{passwords:?}");
+    assert_ne!(passwords[0], passwords[1]);
+    assert_eq!(sandbox.stdout(&["--list"]), "", "nothing was saved");
+}
+
+#[test]
+fn a_generated_password_always_has_a_lower_case_letter_an_upper_case_one_and_a_digit() {
+    let sandbox = Sandbox::new();
+
+    for password in generated(&sandbox, &["--length", "8"], 40) {
+        assert_eq!(password.len(), 8);
+        assert!(password.chars().all(|c| c.is_ascii_alphanumeric()), "{password}");
+        assert!(password.chars().any(|c| c.is_ascii_lowercase()), "{password}");
+        assert!(password.chars().any(|c| c.is_ascii_uppercase()), "{password}");
+        assert!(password.chars().any(|c| c.is_ascii_digit()), "{password}");
+    }
+}
+
+#[test]
+fn symbols_are_included_when_asked_for() {
+    let sandbox = Sandbox::new();
+
+    for password in generated(&sandbox, &["--length", "8", "--symbols"], 30) {
+        assert!(password.chars().any(|c| c.is_ascii_punctuation()), "no symbol in {password}");
+        assert!(password.chars().all(|c| c.is_ascii_alphanumeric() || c.is_ascii_punctuation()), "{password}");
+    }
+}
+
+#[test]
+fn the_symbols_can_be_chosen_for_sites_that_accept_only_some() {
+    let sandbox = Sandbox::new();
+
+    for password in generated(&sandbox, &["--length", "10", "--symbols", "#-"], 30) {
+        assert!(password.contains(['#', '-']), "none of the chosen symbols in {password}");
+        assert!(password.chars().all(|c| c.is_ascii_alphanumeric() || "#-".contains(c)), "{password}");
+    }
+}
+
+#[test]
+fn characters_that_look_alike_are_left_out_when_asked() {
+    let sandbox = Sandbox::new();
+
+    for password in generated(&sandbox, &["--length", "64", "--no-ambiguous", "--symbols"], 20) {
+        assert!(!password.contains(|c| AMBIGUOUS.contains(c)), "{password}");
+    }
+}
+
+#[test]
+fn a_set_of_symbols_that_is_not_made_of_symbols_is_refused() {
+    let sandbox = Sandbox::new();
+
+    for set in ["abc", "# -", "", "é"] {
+        let output = sandbox.run(&["--generate", "--symbols", set]);
+        assert_eq!(output.status.code(), Some(5), "{set:?}: stderr={}", stderr_of(&output));
+        assert_eq!(stdout_of(&output), "", "{set:?}");
+    }
+}
+
+#[test]
+fn the_same_options_shape_the_passwords_that_are_saved() {
+    let sandbox = Sandbox::new();
+
+    assert!(sandbox.run(&["--app", "gmail", "--symbols", "#", "--length", "12"]).status.success());
+    assert!(sandbox.password_of("gmail").unwrap().contains('#'));
+
+    assert!(sandbox.run(&["--update", "gmail", "--no-ambiguous", "--length", "64"]).status.success());
+    let regenerated = sandbox.password_of("gmail").unwrap();
+    assert!(!regenerated.contains('#'), "the options are those of each command: {regenerated}");
+    assert!(!regenerated.contains(|c| AMBIGUOUS.contains(c)), "{regenerated}");
+
+    assert!(sandbox.run(&["--temporary", "vpn", "--symbols", "#", "--length", "12"]).status.success());
+    assert!(sandbox.password_of("vpn").unwrap().contains('#'));
+}
+
+#[test]
+fn a_new_password_comes_with_its_strength_in_bits() {
+    let sandbox = Sandbox::new();
+
+    let created = sandbox.run(&["--app", "gmail"]);
+    assert!(stdout_of(&created).contains("178 bits"), "30 letters and digits: {}", stdout_of(&created));
+
+    let at_a_terminal = sandbox.at_a_terminal(&["--generate", "--length", "20", "--symbols"]);
+    let said = stdout_of(&at_a_terminal);
+    assert!(said.contains("bits") && said.contains("clipboard"), "{said}");
+    assert_eq!(sandbox.clipboard().map(|copied| copied.len()), Some(20), "it is copied, not printed");
+    assert!(!said.contains(&sandbox.clipboard().unwrap()));
+}
+
+#[test]
+fn what_a_password_is_made_of_needs_a_command_that_generates_one() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    for arguments in [vec!["--symbols"], vec!["--no-ambiguous", "--get", "gmail"]] {
+        let output = sandbox.run(&arguments);
+        assert_eq!(output.status.code(), Some(5), "{arguments:?}: stderr={}", stderr_of(&output));
+    }
+}
+
 // --- Finding entries, and output that a program can read -----------------------------------
 
 /// "github", "gmail" and "bank", the first two with details.

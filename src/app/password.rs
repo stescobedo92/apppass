@@ -1,4 +1,5 @@
 use crate::app::error::AppResult;
+use crate::app::generator::Recipe;
 use crate::app::index::Kind;
 use crate::app::keyring::{create_password, delete_from_keyring, get_from_keyring, replace_password};
 use crate::app::limits::{check_length, configured_length};
@@ -21,9 +22,45 @@ fn resolve_length(requested: Option<usize>) -> AppResult<usize> {
     }
 }
 
-/// A random password of `length` characters drawn uniformly from `[A-Za-z0-9]`.
+/// A random string of `length` characters drawn uniformly from `[A-Za-z0-9]`. It is what the
+/// vault uses for keys and file names; passwords are made by a [`Recipe`].
 pub fn random_alphanumeric(length: usize) -> String {
     thread_rng().sample_iter(&Alphanumeric).take(length).map(char::from).collect()
+}
+
+/// A password made with `recipe`, of the length requested or of the configured one, together
+/// with its entropy in bits. It is not saved anywhere.
+///
+/// # Errors
+///
+/// [`AppError::InvalidInput`] if the length is outside the limits.
+pub fn generate(length: Option<usize>, recipe: &Recipe) -> AppResult<(String, f64)> {
+    let length = resolve_length(length)?;
+    Ok((recipe.generate(length), recipe.entropy_bits(length)))
+}
+
+/// Generates a password with `recipe` for a new application, saves it and returns it with its
+/// entropy in bits.
+///
+/// # Errors
+///
+/// [`AppError::AlreadyExists`] if the application already has a password.
+pub fn create_generated(app_name: &str, length: Option<usize>, recipe: &Recipe) -> AppResult<(String, f64)> {
+    let (password, bits) = generate(length, recipe)?;
+    create_password(app_name, &password, Kind::Auto)?;
+    Ok((password, bits))
+}
+
+/// Replaces the password of an existing application with one made with `recipe` and returns
+/// it with its entropy in bits.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if the application has no password yet.
+pub fn regenerate(app_name: &str, length: Option<usize>, recipe: &Recipe) -> AppResult<(String, f64)> {
+    let (password, bits) = generate(length, recipe)?;
+    replace_password(app_name, &password, Kind::Auto)?;
+    Ok((password, bits))
 }
 
 /// Replaces the password of an existing application with a custom one.
@@ -43,25 +80,14 @@ pub fn update_password(app_name: &str, new_password: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password yet.
 #[allow(dead_code)]
 pub fn update_password_regenerate(app_name: &str, length: Option<usize>) -> AppResult<String> {
-    let new_password = random_alphanumeric(resolve_length(length)?);
-    replace_password(app_name, &new_password, Kind::Auto)?;
-    Ok(new_password)
+    regenerate(app_name, length, &Recipe::default()).map(|(password, _)| password)
 }
 
-/// Generates a random password for the specified application and saves it to the keyring.
-///
-/// The password is alphanumeric. Without an explicit `length` it uses the length configured in
-/// the settings (30 characters unless changed).
-///
-/// Returns the generated password, so that the caller can hand it to the user.
-///
-/// # Errors
-///
-/// [`AppError::AlreadyExists`] if the application already has a password.
+/// [`create_generated`] with letters and digits, returning only the password. A shorthand for
+/// the tests.
+#[cfg(test)]
 pub fn generate_save_safety_password(app_name: &str, length: Option<usize>) -> AppResult<String> {
-    let password = random_alphanumeric(resolve_length(length)?);
-    create_password(app_name, &password, Kind::Auto)?;
-    Ok(password)
+    create_generated(app_name, length, &Recipe::default()).map(|(password, _)| password)
 }
 
 /// Deletes the password for the specified application from the keyring.
