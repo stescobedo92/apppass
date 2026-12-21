@@ -5,7 +5,7 @@ use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
@@ -29,6 +29,65 @@ fn typed_password_cursor(app: &App) -> u16 {
     } else {
         app.password_input.cursor_position.min(u16::MAX as usize) as u16
     }
+}
+
+/// Draws `list` so that row `selected` is on the screen, however long the list is. The first
+/// row drawn is remembered between two draws, so the list moves only when the selection
+/// would leave it, in either direction.
+fn render_scrolling(f: &mut Frame, area: Rect, list: List, selected: usize, app: &App) {
+    let mut state = ListState::default().with_offset(app.list_offset.get()).with_selected(Some(selected));
+    f.render_stateful_widget(list, area, &mut state);
+    app.list_offset.set(state.offset());
+}
+
+/// What a list of applications is being searched for, for its title. Empty without a search.
+fn search_in_title(app: &App) -> String {
+    match (app.searching, app.search.value.is_empty()) {
+        (true, _) => format!(" | Search: {}_", app.search.value),
+        (false, false) => format!(" | Search: {} (Esc clears it)", app.search.value),
+        (false, true) => String::new(),
+    }
+}
+
+/// What to say in place of a list of applications that has nothing to show.
+fn nothing_to_list(app: &App, when_the_vault_is_empty: &str) -> String {
+    if app.search.value.is_empty() {
+        when_the_vault_is_empty.to_string()
+    } else {
+        format!("Nothing matches '{}'.\nEsc clears the search.", app.search.value)
+    }
+}
+
+/// An application as a row of a list: its name and, when recorded, who signs in and its tags.
+fn row_of(entry: &crate::ui::app::PasswordEntry) -> String {
+    if entry.summary.is_empty() {
+        format!("  {}  ", entry.app_name)
+    } else {
+        format!("  {}  -  {}  ", entry.app_name, entry.summary)
+    }
+}
+
+/// Draws the status message, if there is one, in `area`.
+fn render_status(f: &mut Frame, area: Rect, app: &App) {
+    if app.status_message.is_empty() {
+        return;
+    }
+    let color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Yellow };
+    let status = Paragraph::new(app.status_message.as_str())
+        .style(Style::default().fg(color))
+        .block(Block::default().borders(Borders::ALL).title("Status"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(status, area);
+}
+
+/// `area` split into the room for a list and, below it, for the status when there is one.
+fn list_and_status(area: Rect, app: &App) -> (Rect, Rect) {
+    let status_rows = if app.status_message.is_empty() { 0 } else { 4 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(status_rows)])
+        .split(area);
+    (chunks[0], chunks[1])
 }
 
 /// Main render function
@@ -78,11 +137,17 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Menu => "↑↓: Navigate | Enter: Select | q/Esc: Quit",
         Mode::Create => "Enter: Create | F3: Symbols | F4: Look-alikes | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
-        Mode::List => "↑↓: Navigate | Enter: View | c: Copy | r: Refresh | Esc: Back",
+        Mode::List if app.searching => "Type to search | Enter: Done | Esc: Clear the search",
+        Mode::List => "↑↓ PgUp PgDn: Navigate | /: Search | Enter: View | c: Copy | r: Refresh | Esc: Back",
         Mode::View => "s: Show/Hide | c: Copy | e: Edit details | h: History | Enter/Esc: Back",
-        Mode::UpdateAuto => "↑↓: Navigate | Enter: Select/Save | r: Refresh | Esc: Back",
-        Mode::UpdateCustom => "↑↓: Navigate | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back",
-        Mode::Delete => "↑↓: Navigate | Enter: Delete | r: Refresh | Esc: Back",
+        Mode::UpdateAuto | Mode::UpdateCustom | Mode::Delete if app.searching => {
+            "Type to search | Enter: Done | Esc: Clear the search"
+        }
+        Mode::UpdateAuto => "↑↓: Navigate | /: Search | Enter: Select/Save | r: Refresh | Esc: Back",
+        Mode::UpdateCustom => {
+            "↑↓: Navigate | /: Search | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back"
+        }
+        Mode::Delete => "↑↓: Navigate | /: Search | Enter: Delete | r: Refresh | Esc: Back",
         Mode::GenerateOTP => "Tab: Switch Field | Enter: Generate | Esc: Back",
         Mode::Memorizable => "Enter: Generate | Esc: Back",
         Mode::Export => "Tab: Switch Field | F2: Show/Hide | Enter: Export | Esc: Back",
@@ -259,7 +324,10 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().title("Main Menu").borders(Borders::ALL).style(Style::default().fg(Color::White)))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-    f.render_widget(menu, area);
+    // What an entry answered ("No passwords to list") is said here, where it was chosen.
+    let (menu_area, status_area) = list_and_status(area, app);
+    render_scrolling(f, menu_area, menu, app.selected_menu, app);
+    render_status(f, status_area, app);
 }
 
 /// Renders the create password form (auto-generated)
@@ -382,12 +450,17 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
 
 /// Renders the password list
 fn render_list(f: &mut Frame, area: Rect, app: &App) {
+    let title = format!("Password List ({} entries){}", app.password_list.len(), search_in_title(app));
+    let (list_area, status_area) = list_and_status(area, app);
+    render_status(f, status_area, app);
+
     if app.password_list.is_empty() {
-        let empty_msg = Paragraph::new("No passwords stored yet.\nCreate one from the main menu!")
-            .style(Style::default().fg(Color::Yellow))
-            .alignment(Alignment::Center)
-            .block(Block::default().title("Password List").borders(Borders::ALL));
-        f.render_widget(empty_msg, area);
+        let empty_msg =
+            Paragraph::new(nothing_to_list(app, "No passwords stored yet.\nCreate one from the main menu!"))
+                .style(Style::default().fg(Color::Yellow))
+                .alignment(Alignment::Center)
+                .block(Block::default().title(title).borders(Borders::ALL));
+        f.render_widget(empty_msg, list_area);
         return;
     }
 
@@ -401,22 +474,17 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            // The same mask for every entry: a mask as long as the password would tell an
-            // onlooker which passwords are short.
-            ListItem::new(format!("  {} - {}", entry.app_name, PASSWORD_MASK)).style(style)
+            // Never anything about the password: not even a mask as long as it is, which
+            // would tell an onlooker which passwords are short.
+            ListItem::new(row_of(entry)).style(style)
         })
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .title(format!("Password List ({} entries)", app.password_list.len()))
-                .borders(Borders::ALL)
-                .style(Style::default().fg(Color::White)),
-        )
+        .block(Block::default().title(title).borders(Borders::ALL).style(Style::default().fg(Color::White)))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-    f.render_widget(list, area);
+    render_scrolling(f, list_area, list, app.selected_list_item, app);
 }
 
 /// Renders the view single password
@@ -537,7 +605,7 @@ fn render_trash(f: &mut Frame, area: Rect, app: &App) {
             .collect();
         let list = List::new(items)
             .block(Block::default().title(title).borders(Borders::ALL).style(Style::default().fg(Color::White)));
-        f.render_widget(list, chunks[0]);
+        render_scrolling(f, chunks[0], list, app.selected_trash, app);
     }
 
     let (text, color) = if app.status_message.is_empty() {
@@ -594,7 +662,7 @@ fn render_history(f: &mut Frame, area: Rect, app: &App) {
             .borders(Borders::ALL)
             .style(Style::default().fg(Color::White)),
     );
-    f.render_widget(list, chunks[0]);
+    render_scrolling(f, chunks[0], list, app.selected_version, app);
 
     let (text, color) = if app.status_message.is_empty() {
         ("c or Enter copies the selected one; r brings it back as the current password.".to_string(), Color::Gray)
@@ -667,7 +735,7 @@ fn render_details(f: &mut Frame, area: Rect, app: &App) {
 /// Renders the update auto-generated password form (list selection + name change)
 fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
     if app.password_list.is_empty() {
-        let empty_msg = Paragraph::new("No passwords stored yet.\nCreate some passwords first!")
+        let empty_msg = Paragraph::new(nothing_to_list(app, "No passwords stored yet.\nCreate some passwords first!"))
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
             .block(Block::default().borders(Borders::ALL).title("Update Auto-generated Password"));
@@ -700,7 +768,7 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
             .iter()
             .enumerate()
             .map(|(i, entry)| {
-                let content = format!("  {}  ", entry.app_name);
+                let content = row_of(entry);
                 let style = if i == app.selected_list_item {
                     Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
@@ -713,12 +781,16 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
         let list = List::new(items)
             .block(
                 Block::default()
-                    .title(format!("Select Password to Update ({} total)", app.password_list.len()))
+                    .title(format!(
+                        "Select Password to Update ({} total){}",
+                        app.password_list.len(),
+                        search_in_title(app)
+                    ))
                     .borders(Borders::ALL),
             )
             .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-        f.render_widget(list, chunks[0]);
+        render_scrolling(f, chunks[0], list, app.selected_list_item, app);
     }
 
     // Info section
@@ -747,7 +819,7 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
 /// Renders the update custom password form (list selection + name and/or password change)
 fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
     if app.password_list.is_empty() {
-        let empty_msg = Paragraph::new("No passwords stored yet.\nCreate some passwords first!")
+        let empty_msg = Paragraph::new(nothing_to_list(app, "No passwords stored yet.\nCreate some passwords first!"))
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
             .block(Block::default().borders(Borders::ALL).title("Update Custom Password"));
@@ -829,7 +901,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             .iter()
             .enumerate()
             .map(|(i, entry)| {
-                let content = format!("  {}  ", entry.app_name);
+                let content = row_of(entry);
                 let style = if i == app.selected_list_item {
                     Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
@@ -842,12 +914,16 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         let list = List::new(items)
             .block(
                 Block::default()
-                    .title(format!("Select Password to Update ({} total)", app.password_list.len()))
+                    .title(format!(
+                        "Select Password to Update ({} total){}",
+                        app.password_list.len(),
+                        search_in_title(app)
+                    ))
                     .borders(Borders::ALL),
             )
             .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-        f.render_widget(list, chunks[0]);
+        render_scrolling(f, chunks[0], list, app.selected_list_item, app);
 
         // Info section
         let info_text = "ℹ️  Update Custom Password\n\
@@ -873,7 +949,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
 /// Renders the delete password form
 fn render_delete(f: &mut Frame, area: Rect, app: &App) {
     if app.password_list.is_empty() {
-        let empty_msg = Paragraph::new("No passwords stored yet.\nNothing to delete!")
+        let empty_msg = Paragraph::new(nothing_to_list(app, "No passwords stored yet.\nNothing to delete!"))
             .style(Style::default().fg(Color::Yellow))
             .alignment(Alignment::Center)
             .block(Block::default().borders(Borders::ALL).title("Delete Password"));
@@ -898,20 +974,20 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
-            ListItem::new(format!("  {}  ", entry.app_name)).style(style)
+            ListItem::new(row_of(entry)).style(style)
         })
         .collect();
 
     let list = List::new(items)
         .block(
             Block::default()
-                .title("Select Application to Delete")
+                .title(format!("Select Application to Delete{}", search_in_title(app)))
                 .borders(Borders::ALL)
                 .style(Style::default().fg(Color::White)),
         )
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-    f.render_widget(list, chunks[0]);
+    render_scrolling(f, chunks[0], list, app.selected_list_item, app);
 
     // Info section
     let info_text = "ℹ️  Delete Password\n\

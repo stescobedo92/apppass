@@ -96,6 +96,10 @@ changes how passwords are entered and shown, which is why it is a new major vers
 
 ### Fixed
 
+- In the interactive interface a list longer than the screen did not scroll: the selection went
+  off the screen. Lists scroll now, can be searched with `/`, and the list of passwords and the
+  menu show the result of what was done in them.
+
 - Two commands running at the same time could lose a password or corrupt the list.
 - A failure of the credential store could be reported as "not found" and lead to data loss.
 - Special characters in names or passwords could corrupt an exported file, run formulas in a

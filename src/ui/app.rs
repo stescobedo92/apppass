@@ -193,7 +193,12 @@ pub struct PasswordEntry {
     pub app_name: String,
     #[allow(dead_code)]
     pub password_type: String, // "auto", "custom" or "temporary"
+    /// Who signs in and the tags, as shown next to the name. Empty when neither is recorded.
+    pub summary: String,
 }
+
+/// How many entries a page key moves the selection of a list.
+const PAGE: usize = 10;
 
 /// Main application state
 pub struct App {
@@ -209,8 +214,17 @@ pub struct App {
     pub password_input: InputField,
     /// Input field for password length
     pub length_input: InputField,
-    /// List of passwords
+    /// The applications shown in the current list: the ones loaded that the search finds
     pub password_list: Vec<PasswordEntry>,
+    /// The applications loaded for the current list, before the search narrows them
+    loaded: Vec<Record>,
+    /// What the list is being searched for
+    pub search: InputField,
+    /// Whether the keys are going into the search instead of acting on the list
+    pub searching: bool,
+    /// First row drawn of the list on screen. The screens keep it between two draws, so that
+    /// a list scrolls only when the selection would leave it.
+    pub list_offset: std::cell::Cell<usize>,
     /// Selected item in list
     pub selected_list_item: usize,
     /// Status message
@@ -270,6 +284,10 @@ impl App {
             password_input: InputField::new(),
             length_input: InputField::new(),
             password_list: Vec::new(),
+            loaded: Vec::new(),
+            search: InputField::new(),
+            searching: false,
+            list_offset: std::cell::Cell::new(0),
             selected_list_item: 0,
             default_password_length,
             status_message: String::new(),
@@ -326,6 +344,9 @@ impl App {
     /// Drops everything secret, or possibly secret, that the interface is holding.
     fn forget_secrets(&mut self) {
         self.password_list.clear();
+        self.loaded.clear();
+        self.search.clear();
+        self.searching = false;
         self.app_name_input.clear();
         self.password_input.clear();
         self.length_input.clear();
@@ -389,6 +410,36 @@ impl App {
             return Ok(());
         }
 
+        // What every list of applications shares: a search, and moving by pages.
+        if self.lists_applications() {
+            if self.searching {
+                self.handle_search_key(key);
+                return Ok(());
+            }
+            let (last, selected) = (self.password_list.len().saturating_sub(1), self.selected_list_item);
+            match key.code {
+                KeyCode::Char('/') => {
+                    self.searching = true;
+                    self.status_message.clear();
+                    return Ok(());
+                }
+                // The first Esc undoes the search; the next one leaves the list.
+                KeyCode::Esc if !self.search.value.is_empty() => {
+                    self.search.clear();
+                    self.apply_search();
+                    return Ok(());
+                }
+                KeyCode::PageDown => self.selected_list_item = (selected + PAGE).min(last),
+                KeyCode::PageUp => self.selected_list_item = selected.saturating_sub(PAGE),
+                KeyCode::Home => self.selected_list_item = 0,
+                KeyCode::End => self.selected_list_item = last,
+                _ => {}
+            }
+            if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp | KeyCode::Home | KeyCode::End) {
+                return Ok(());
+            }
+        }
+
         match self.mode {
             Mode::Menu => self.handle_menu_key(key),
             Mode::Create => self.handle_create_key(key),
@@ -408,6 +459,56 @@ impl App {
             Mode::History => self.handle_history_key(key),
             Mode::Trash => self.handle_trash_key(key),
         }
+    }
+
+    /// Whether the screen is a list of applications to choose from, which can be searched.
+    fn lists_applications(&self) -> bool {
+        match self.mode {
+            Mode::List | Mode::Delete => true,
+            Mode::UpdateAuto | Mode::UpdateCustom => !self.is_editing,
+            _ => false,
+        }
+    }
+
+    /// Handles a key while the search of a list is being typed. Letters are text here, not
+    /// the commands they are on the list.
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c) => self.search.insert_char(c),
+            KeyCode::Backspace => self.search.delete_char(),
+            KeyCode::Left => return self.search.move_cursor_left(),
+            KeyCode::Right => return self.search.move_cursor_right(),
+            // Done typing: the keys act on the narrowed list again.
+            KeyCode::Enter | KeyCode::Down | KeyCode::Tab => return self.searching = false,
+            KeyCode::Esc => {
+                self.search.clear();
+                self.searching = false;
+            }
+            _ => return,
+        }
+        self.apply_search();
+    }
+
+    /// Shows, of the applications loaded for the list, the ones the search finds: all of them
+    /// when nothing is being searched for.
+    fn apply_search(&mut self) {
+        self.password_list = self
+            .loaded
+            .iter()
+            .filter(|record| crate::app::search::matches(record, &self.search.value))
+            .map(|record| {
+                let mut summary = record.details.username.clone();
+                if !record.details.tags.is_empty() {
+                    summary.push_str(&format!("  [{}]", record.details.tags.join(", ")));
+                }
+                PasswordEntry {
+                    password_type: kind_label(record.kind).to_string(),
+                    app_name: record.name.clone(),
+                    summary: summary.trim().to_string(),
+                }
+            })
+            .collect();
+        self.selected_list_item = 0;
     }
 
     /// Asks for confirmation of a destructive action. It is carried out by the next key
@@ -514,6 +615,9 @@ impl App {
             }
             KeyCode::Enter => {
                 self.status_message.clear();
+                // A list is opened whole: a search belongs to one visit.
+                self.search.clear();
+                self.searching = false;
                 let has_passwords = self.has_passwords();
                 let has_auto = has_auto_passwords();
                 let has_custom = has_custom_passwords();
@@ -764,20 +868,15 @@ impl App {
     }
 
     fn load_passwords_where(&mut self, wanted: impl Fn(Kind) -> bool) {
-        self.password_list.clear();
-        self.selected_list_item = 0;
-
-        let listed = match records() {
-            Ok(listed) => listed,
+        self.loaded = match records() {
+            Ok(listed) => listed.into_iter().filter(|record| wanted(record.kind)).collect(),
             Err(e) => {
                 self.status_message = format!("✗ Error: {}", e);
-                return;
+                Vec::new()
             }
         };
-        for record in listed.into_iter().filter(|record| wanted(record.kind)) {
-            self.password_list
-                .push(PasswordEntry { password_type: kind_label(record.kind).to_string(), app_name: record.name });
-        }
+        // A search in progress survives a reload: the list is still the one being searched.
+        self.apply_search();
     }
 
     /// Whether the vault lists any application
@@ -1725,9 +1824,12 @@ mod tests {
 
         let rows = screen(&app);
 
-        let mask = |name: &str| row_of(&rows, name).matches('*').count();
-        assert!(mask("short-one") > 0, "passwords are masked");
-        assert_eq!(mask("short-one"), mask("long-one"), "the mask must not depend on the password");
+        // A row is the name and what is recorded about the entry. Nothing in it comes from
+        // the password: not the password, and not a mask whose length would give its away.
+        let after_the_name =
+            |name: &str| row_of(&rows, name).split_once(name).unwrap().1.trim_matches([' ', '│']).len();
+        assert_eq!(after_the_name("short-one"), after_the_name("long-one"));
+        assert!(!rows.iter().any(|row| row.contains("12345") || row.contains(&"x".repeat(30))));
     }
 
     fn shows(app: &App, text: &str) -> bool {
@@ -2669,6 +2771,247 @@ mod tests {
 
         press(&mut app, KeyCode::Esc);
         assert!(app.password_input.value.is_empty() && !app.reveal);
+    }
+
+    // --- Long lists: the selection is always on the screen ------------------------------------
+
+    /// What a terminal of `width` by `height` shows.
+    fn screen_of(app: &App, width: u16, height: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::ui_render::render(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn on_a_small_screen(app: &App, text: &str) -> bool {
+        screen_of(app, 80, 16).iter().any(|row| row.contains(text))
+    }
+
+    /// An interface with sixty entries, "entry-00" to "entry-59", and the screen of `menu` open.
+    fn app_with_sixty_entries(menu: usize) -> App {
+        let mut app = fresh_app();
+        for number in 0..60 {
+            crate::app::keyring::save_password(&format!("entry-{number:02}"), "x", Kind::Auto).unwrap();
+        }
+        app.selected_menu = menu;
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn the_selected_entry_of_a_long_list_is_always_on_the_screen() {
+        for menu in [2, 3, 5] {
+            // List All Passwords, Update Auto-generated Password, Delete Password
+            let mut app = app_with_sixty_entries(menu);
+            assert!(on_a_small_screen(&app, "entry-00"));
+
+            for _ in 0..45 {
+                press(&mut app, KeyCode::Down);
+                // Drawing after every key, as the interface does.
+                on_a_small_screen(&app, "");
+            }
+
+            assert!(on_a_small_screen(&app, "entry-45"), "menu {menu}: the selection went off the screen");
+            assert!(!on_a_small_screen(&app, "entry-00"), "menu {menu}: the list did not scroll");
+        }
+    }
+
+    #[test]
+    fn going_back_up_a_long_list_scrolls_it_back() {
+        let mut app = app_with_sixty_entries(2);
+        for _ in 0..45 {
+            press(&mut app, KeyCode::Down);
+            on_a_small_screen(&app, "");
+        }
+
+        for _ in 0..45 {
+            press(&mut app, KeyCode::Up);
+            on_a_small_screen(&app, "");
+        }
+
+        assert!(on_a_small_screen(&app, "entry-00"));
+    }
+
+    #[test]
+    fn a_long_list_is_walked_by_pages_and_to_its_ends() {
+        let mut app = app_with_sixty_entries(2);
+
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected_list_item, 10);
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.selected_list_item, 59);
+        assert!(on_a_small_screen(&app, "entry-59"));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected_list_item, 59, "it stops at the end");
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected_list_item, 49);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.selected_list_item, 0);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected_list_item, 0, "and at the start");
+    }
+
+    #[test]
+    fn the_menu_keeps_its_selection_on_the_screen_of_a_short_terminal() {
+        let mut app = fresh_app();
+        for _ in 0..13 {
+            press(&mut app, KeyCode::Down);
+            screen_of(&app, 80, 12);
+        }
+
+        assert!(screen_of(&app, 80, 12).iter().any(|row| row.contains("Exit")));
+    }
+
+    // --- Searching a list ------------------------------------------------------------------------
+
+    /// "github" (octocat, tagged work), "gmail" and "bank", with the list open.
+    fn app_listing_three_entries(menu: usize) -> App {
+        let mut app = fresh_app();
+        let details = crate::app::details::Details {
+            username: "octocat".into(),
+            tags: vec!["work".into()],
+            ..crate::app::details::Details::default()
+        };
+        crate::app::keyring::create_password_with_details("github", "pw-github", Kind::Auto, details).unwrap();
+        crate::app::keyring::save_password("gmail", "pw-gmail", Kind::Auto).unwrap();
+        crate::app::keyring::save_password("bank", "pw-bank", Kind::Auto).unwrap();
+        app.selected_menu = menu;
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    fn listed_names(app: &App) -> Vec<&str> {
+        app.password_list.iter().map(|entry| entry.app_name.as_str()).collect()
+    }
+
+    #[test]
+    fn typing_after_a_slash_narrows_the_list_to_what_matches() {
+        let mut app = app_listing_three_entries(2);
+        assert_eq!(listed_names(&app), ["bank", "github", "gmail"]);
+
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "g");
+        assert_eq!(listed_names(&app), ["github", "gmail"]);
+        type_text(&mut app, "m");
+        assert_eq!(listed_names(&app), ["gmail"]);
+        assert!(shows(&app, "gm"), "what is being searched is on the screen");
+    }
+
+    #[test]
+    fn a_search_looks_in_what_is_recorded_about_an_entry_and_the_list_shows_it() {
+        let mut app = app_listing_three_entries(2);
+        assert!(shows(&app, "octocat"), "the list shows who signs in");
+
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "WORK");
+
+        assert_eq!(listed_names(&app), ["github"]);
+    }
+
+    #[test]
+    fn the_letters_of_a_search_are_text_not_commands() {
+        let mut app = app_listing_three_entries(2);
+
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "c"); // "c" copies when it is not being typed into the search
+
+        assert_eq!(crate::app::clipboard::last_copied(), None);
+        assert_eq!(listed_names(&app), ["github"], "only github has a c: in who signs in");
+    }
+
+    #[test]
+    fn enter_ends_the_typing_and_the_keys_act_on_the_narrowed_list() {
+        let mut app = app_listing_three_entries(2);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "git");
+
+        press(&mut app, KeyCode::Enter); // done typing
+        press(&mut app, KeyCode::Char('c')); // now it copies
+
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("pw-github"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::View);
+        assert_eq!(app.viewed.as_ref().map(|password| password.as_str()), Some("pw-github"));
+    }
+
+    #[test]
+    fn esc_clears_a_search_before_it_leaves_the_list() {
+        let mut app = app_listing_three_entries(2);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "git");
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::List);
+        assert_eq!(listed_names(&app).len(), 3, "the search is gone and the list is whole again");
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Menu);
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_says_so_instead_of_saying_the_vault_is_empty() {
+        let mut app = app_listing_three_entries(2);
+
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "nothing-like-this");
+
+        assert!(listed_names(&app).is_empty());
+        assert!(shows(&app, "Nothing matches"));
+        assert!(!shows(&app, "No passwords stored"));
+    }
+
+    #[test]
+    fn deleting_from_a_narrowed_list_deletes_the_entry_that_is_selected_in_it() {
+        let mut app = app_listing_three_entries(5); // Delete Password
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "gmail");
+        press(&mut app, KeyCode::Enter); // done typing
+
+        press(&mut app, KeyCode::Enter); // delete the only entry shown
+        press(&mut app, KeyCode::Char('y'));
+
+        assert!(get_from_keyring("gmail").is_err());
+        assert!(get_from_keyring("bank").is_ok() && get_from_keyring("github").is_ok());
+    }
+
+    #[test]
+    fn a_new_visit_to_a_list_starts_without_the_previous_search() {
+        let mut app = app_listing_three_entries(2);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "git");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc); // back in the menu
+
+        press(&mut app, KeyCode::Enter); // the list again
+
+        assert_eq!(listed_names(&app).len(), 3);
+    }
+
+    // --- What happened is said where it happened ----------------------------------------------
+
+    #[test]
+    fn copying_from_the_list_says_so_on_the_list() {
+        let mut app = app_with_bank_password(2);
+
+        press(&mut app, KeyCode::Char('c'));
+
+        assert!(shows(&app, "clipboard"), "the status is drawn in the list screen");
+    }
+
+    #[test]
+    fn the_menu_says_why_an_entry_could_not_be_opened() {
+        let mut app = fresh_app();
+        app.selected_menu = 2; // List All Passwords, with an empty vault
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::Menu);
+        assert!(shows(&app, "No passwords to list"));
     }
 
     #[test]

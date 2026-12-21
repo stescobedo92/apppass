@@ -508,14 +508,17 @@ $ ./apppass --ui
 ```
 
 The TUI provides a menu-driven interface with keyboard navigation:
-- **↑↓**: Navigate menu items
+- **↑↓**, **PgUp**, **PgDn**, **Home**, **End**: Move through a menu or a list, however long
+- **/**: Search the list as you type, in names, user names, addresses, tags and notes
 - **Enter**: Select option
 - **Tab**: Switch between input fields
-- **Esc**: Go back / Cancel
+- **Esc**: Go back / Cancel (in a list, it clears the search first)
 - **q**: Quit
 - **c**: Copy the selected password to the clipboard (in the list and in the view screen)
 - **s**: Show or hide the password in the view screen
+- **e**, **h**: Edit the details of an open entry, or see its previous passwords
 - **F2**: Show or hide a password while typing it
+- **F3**, **F4**: In the create screen, use symbols and leave out look-alike characters
 
 Passwords stay masked until you ask to see them. Lists hold only names: a password is read from
 the credential store at the moment you view, copy or edit it, and forgotten when you leave that
@@ -523,12 +526,13 @@ screen. A newly generated password is copied to the clipboard instead of being d
 
 Features available in TUI:
 - Create auto-generated or custom passwords
-- List and view all passwords
+- List, search and view all passwords, with what is recorded about each
 - Update auto-generated passwords (regenerates new password)
 - Update custom passwords (edit password manually)
-- Delete passwords
-- Generate OTP and memorizable passwords
-- Export/Import passwords
+- Delete passwords, and restore them from the trash
+- See the previous passwords of an entry and roll back to one
+- Generate temporary and memorizable passwords
+- Export (plain or encrypted) and import passwords
 - Configure default password length
 - Configure the auto-lock idle time
 
