@@ -1,6 +1,7 @@
 use crate::app::display::date_utc;
+use crate::app::keyring::TRASH_RETENTION_SECONDS;
 use crate::app::keyring::{has_auto_passwords, has_custom_passwords};
-use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD};
+use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD, TRASH_DAYS};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -56,6 +57,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Mode::AutoLock => render_auto_lock(f, chunks[1], app),
         Mode::Details => render_details(f, chunks[1], app),
         Mode::History => render_history(f, chunks[1], app),
+        Mode::Trash => render_trash(f, chunks[1], app),
     }
 
     render_footer(f, chunks[2], app);
@@ -89,6 +91,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::AutoLock => "Enter: Save | Esc: Cancel",
         Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
         Mode::History => "↑↓: Navigate | c/Enter: Copy | r: Roll back | Esc: Back",
+        Mode::Trash => "↑↓: Navigate | Enter: Restore | x: Empty the trash | Esc: Back",
     };
 
     let footer = Paragraph::new(help_text)
@@ -213,6 +216,7 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         ("Import Passwords from CSV", true),
         ("Settings (Password Length)", true),
         ("Auto-Lock (close when idle)", true),
+        ("Trash (restore deleted passwords)", true),
         ("Exit", true),
     ];
 
@@ -487,6 +491,60 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
         lines.push(format!("Previous passwords: {}   (h: open the history)", record.history.len()));
     }
     lines.join("\n")
+}
+
+/// Renders the trash: the deleted entries that can still be restored, never their passwords.
+fn render_trash(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(4)])
+        .margin(1)
+        .split(area);
+
+    let title = format!("Trash ({} entries, each kept for {} days)", app.trash_list.len(), TRASH_DAYS);
+    if app.trash_list.is_empty() {
+        let empty = Paragraph::new("The trash is empty.")
+            .style(Style::default().fg(Color::Yellow))
+            .alignment(Alignment::Center)
+            .block(Block::default().title(title).borders(Borders::ALL));
+        f.render_widget(empty, chunks[0]);
+    } else {
+        let items: Vec<ListItem> = app
+            .trash_list
+            .iter()
+            .enumerate()
+            .map(|(row, deleted)| {
+                let style = if row == app.selected_trash {
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let text = format!(
+                    "  {}  deleted {} (UTC), kept until {}",
+                    deleted.record.name,
+                    date_utc(deleted.deleted_at),
+                    date_utc(deleted.deleted_at.saturating_add(TRASH_RETENTION_SECONDS))
+                );
+                ListItem::new(text).style(style)
+            })
+            .collect();
+        let list = List::new(items)
+            .block(Block::default().title(title).borders(Borders::ALL).style(Style::default().fg(Color::White)));
+        f.render_widget(list, chunks[0]);
+    }
+
+    let (text, color) = if app.status_message.is_empty() {
+        ("Enter restores the selected entry as it was; x destroys everything in the trash.".to_string(), Color::Gray)
+    } else if app.status_message.starts_with('✓') {
+        (app.status_message.clone(), Color::Green)
+    } else {
+        (app.status_message.clone(), Color::Yellow)
+    };
+    let info = Paragraph::new(text)
+        .style(Style::default().fg(color))
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[1]);
 }
 
 /// Renders the previous passwords of the entry being viewed: when each was replaced, never

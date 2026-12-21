@@ -84,6 +84,24 @@ impl Sandbox {
         std::fs::read_to_string(self.file("clipboard")).ok().filter(|content| !content.is_empty())
     }
 
+    /// Runs `apppass` as if at a terminal (see [`Sandbox::at_a_terminal`]) where the user types
+    /// `input` when asked something.
+    fn at_a_terminal_answering(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_apppass"))
+            .args(args)
+            .env("APPPASS_TEST_STORE", self.dir.join("store"))
+            .env("APPPASS_TEST_TTY", "1")
+            .env("APPPASS_TEST_CLIPBOARD", self.file("clipboard"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to start apppass");
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     /// Runs `apppass` feeding `input` to its standard input.
     fn run_with_input(&self, args: &[&str], input: &str) -> Output {
         use std::io::Write;
@@ -155,9 +173,9 @@ fn test_integration_delete_password() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--app", "gmail"]).status.success());
 
-    let output = sandbox.run(&["--delete", "gmail"]);
+    let output = sandbox.run(&["--delete", "gmail", "--yes"]);
     assert!(output.status.success(), "failed to delete password");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("deleted"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("moved to the trash"));
 
     assert!(sandbox.password_of("gmail").is_none());
 }
@@ -261,7 +279,7 @@ fn test_integration_export_import_workflow() {
     let original = sandbox.password_of("gmail").unwrap();
 
     assert!(sandbox.run(&["--export", &export_file]).status.success(), "failed to export");
-    assert!(sandbox.run(&["--delete", "gmail"]).status.success());
+    assert!(sandbox.run(&["--delete", "gmail", "--yes"]).status.success());
     assert!(sandbox.run(&["--import", &export_file]).status.success(), "failed to import");
 
     let imported = sandbox.password_of("gmail").unwrap();
@@ -300,7 +318,7 @@ fn test_integration_multiple_passwords_workflow() {
         assert!(listed.contains(app), "list should contain {app}");
     }
 
-    assert!(sandbox.run(&["--delete", "beta"]).status.success());
+    assert!(sandbox.run(&["--delete", "beta", "--yes"]).status.success());
 
     let listed = sandbox.stdout(&["--list"]);
     assert!(listed.contains("alpha"), "first app should still exist");
@@ -486,7 +504,7 @@ fn doctor_reports_unreadable_entries_and_repair_leaves_them_alone() {
 fn a_password_created_after_deleting_a_temporary_one_is_not_deleted_later() {
     let sandbox = Sandbox::new();
     assert!(sandbox.run(&["--otp", "bank", "--ttl", "1"]).status.success());
-    sandbox.run(&["--delete", "bank"]);
+    sandbox.run(&["--delete", "bank", "--yes"]);
     assert!(sandbox.run(&["--app", "bank"]).status.success());
     let permanent = sandbox.password_of("bank").unwrap();
 
@@ -697,7 +715,7 @@ fn creating_and_deleting_at_the_same_time_leaves_no_password_unlisted() {
         }
 
         // Delete the first half while a second batch is being created.
-        let mut running: Vec<_> = names[..5].iter().map(|name| sandbox.spawn(&["--delete", name])).collect();
+        let mut running: Vec<_> = names[..5].iter().map(|name| sandbox.spawn(&["--delete", name, "--yes"])).collect();
         let created: Vec<String> = (0..5).map(|n| format!("late-{n}")).collect();
         running.extend(created.iter().map(|name| sandbox.spawn(&["--app", name])));
         for mut process in running {
@@ -894,7 +912,7 @@ fn passwords_with_commas_quotes_and_spaces_survive_an_export_and_import() {
 
     assert!(sandbox.run(&["--export", &file]).status.success());
     for name in ["site1", "site2", "site3"] {
-        assert!(sandbox.run(&["--delete", name]).status.success());
+        assert!(sandbox.run(&["--delete", name, "--yes"]).status.success());
     }
     assert!(sandbox.run(&["--import", &file]).status.success());
 
@@ -919,7 +937,8 @@ fn a_hostile_name_already_in_the_vault_is_printed_harmlessly() {
     sandbox.store_directly("apppass", HOSTILE_NAME, "pw1");
     assert!(sandbox.run(&["--adopt", HOSTILE_NAME]).status.success());
 
-    for args in [vec!["--list"], vec!["--doctor"], vec!["--get", HOSTILE_NAME], vec!["--delete", HOSTILE_NAME]] {
+    for args in [vec!["--list"], vec!["--doctor"], vec!["--get", HOSTILE_NAME], vec!["--delete", HOSTILE_NAME, "--yes"]]
+    {
         let output = sandbox.run(&args);
         let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
         assert!(!has_control_characters(&stdout), "{args:?} printed control characters: {stdout:?}");
@@ -1405,6 +1424,121 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--rollback", "gmail"]).status.success());
     assert_eq!(sandbox.password_of("gmail").as_deref(), Some(first.as_str()));
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
+}
+
+// --- Deleting: a confirmation first, and a trash to restore from ---------------------------
+
+#[test]
+fn deleting_from_a_script_needs_an_explicit_yes() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let refused = sandbox.run(&["--delete", "gmail"]);
+
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("--yes"), "it says how to confirm: {}", stderr_of(&refused));
+    assert!(sandbox.password_of("gmail").is_some(), "nothing was deleted");
+
+    assert!(sandbox.run(&["--delete", "gmail", "--yes"]).status.success());
+    assert_eq!(sandbox.password_of("gmail"), None);
+}
+
+#[test]
+fn at_a_terminal_deleting_asks_and_only_a_yes_deletes() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    for answer in ["n\n", "\n", "maybe\n", ""] {
+        let kept = sandbox.at_a_terminal_answering(&["--delete", "gmail"], answer);
+        assert!(kept.status.success(), "{answer:?}: stderr={}", stderr_of(&kept));
+        assert!(stdout_of(&kept).contains("Nothing was deleted"), "{answer:?}: {}", stdout_of(&kept));
+        assert!(sandbox.password_of("gmail").is_some(), "{answer:?}");
+    }
+
+    let deleted = sandbox.at_a_terminal_answering(&["--delete", "gmail"], "y\n");
+    assert!(deleted.status.success(), "stderr={}", stderr_of(&deleted));
+    assert!(stderr_of(&deleted).contains("Delete 'gmail'?"), "the question is asked: {}", stderr_of(&deleted));
+    assert_eq!(sandbox.password_of("gmail"), None);
+}
+
+#[test]
+fn a_deleted_entry_is_listed_in_the_trash_and_can_be_restored() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "me@example.com"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    let deleted = sandbox.run(&["--delete", "gmail", "--yes"]);
+    assert!(stdout_of(&deleted).contains("trash"), "it says where it went: {}", stdout_of(&deleted));
+    let trash = sandbox.stdout(&["--trash"]);
+    assert!(trash.contains("gmail") && trash.contains("deleted 20") && trash.contains("kept until 20"), "{trash}");
+    assert!(!trash.contains(&password), "the trash never shows a password");
+    assert_eq!(sandbox.stdout(&["--list"]), "");
+
+    let restored = sandbox.run(&["--restore", "gmail"]);
+
+    assert!(restored.status.success(), "stderr={}", stderr_of(&restored));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(password.as_str()));
+    assert!(sandbox.stdout(&["--info", "gmail"]).contains("me@example.com"));
+    assert!(sandbox.stdout(&["--trash"]).contains("The trash is empty"));
+}
+
+#[test]
+fn restoring_is_refused_while_the_name_is_in_use_and_for_what_is_not_in_the_trash() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    assert!(sandbox.run(&["--delete", "gmail", "--yes"]).status.success());
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let current = sandbox.password_of("gmail");
+
+    assert_eq!(sandbox.run(&["--restore", "gmail"]).status.code(), Some(4));
+    assert_eq!(sandbox.password_of("gmail"), current);
+    assert_eq!(sandbox.run(&["--restore", "nope"]).status.code(), Some(3));
+}
+
+#[test]
+fn deleting_permanently_skips_the_trash() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    assert!(sandbox.run(&["--delete", "gmail", "--permanent", "--yes"]).status.success());
+
+    assert!(sandbox.stdout(&["--trash"]).contains("The trash is empty"));
+    assert_eq!(sandbox.run(&["--restore", "gmail"]).status.code(), Some(3));
+}
+
+#[test]
+fn emptying_the_trash_needs_a_confirmation_and_destroys_what_is_in_it() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    assert!(sandbox.run(&["--delete", "gmail", "--yes"]).status.success());
+
+    let refused = sandbox.run(&["--empty-trash"]);
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(sandbox.stdout(&["--trash"]).contains("gmail"));
+
+    let emptied = sandbox.run(&["--empty-trash", "--yes"]);
+    assert!(emptied.status.success(), "stderr={}", stderr_of(&emptied));
+    assert!(sandbox.stdout(&["--trash"]).contains("The trash is empty"));
+    assert_eq!(sandbox.run(&["--restore", "gmail"]).status.code(), Some(3));
+}
+
+#[test]
+fn a_temporary_password_is_destroyed_when_deleted_instead_of_trashed() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--temporary", "vpn"]).status.success());
+
+    let deleted = sandbox.run(&["--delete", "vpn", "--yes"]);
+
+    assert!(deleted.status.success(), "stderr={}", stderr_of(&deleted));
+    assert!(sandbox.stdout(&["--trash"]).contains("The trash is empty"));
+}
+
+#[test]
+fn deleting_something_that_does_not_exist_is_not_found_before_any_question() {
+    let sandbox = Sandbox::new();
+
+    assert_eq!(sandbox.run(&["--delete", "nope"]).status.code(), Some(3));
+    assert_eq!(sandbox.at_a_terminal_answering(&["--delete", "nope"], "y\n").status.code(), Some(3));
 }
 
 // --- A command that apppass suggests is safe to copy and paste -----------------------------

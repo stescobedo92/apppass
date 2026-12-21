@@ -97,10 +97,32 @@ impl Record {
     }
 }
 
-/// The list of applications, sorted by name.
+/// An entry that was deleted and can still be restored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trashed {
+    /// The key under which its password is kept in the trash. It is random: the name of the
+    /// entry is free for a new one, and several deleted entries can have had the same name.
+    pub id: String,
+    /// When it was deleted, in seconds since the Unix epoch.
+    pub deleted_at: u64,
+    /// The entry as it was when it was deleted.
+    pub record: Record,
+}
+
+/// The list of applications, sorted by name, and the trash.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     entries: Vec<Record>,
+    /// Deleted entries, in the order they were deleted.
+    trash: Vec<Trashed>,
+}
+
+/// The index as it is written: one JSON document.
+#[derive(Serialize, Deserialize)]
+struct Document {
+    entries: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trash: Vec<Trashed>,
 }
 
 /// Where the pieces of the index are. This is the only part written in a single step, so
@@ -164,6 +186,21 @@ impl Index {
     /// Removes and returns the record of `name`.
     pub fn remove(&mut self, name: &str) -> Option<Record> {
         self.position(name).ok().map(|at| self.entries.remove(at))
+    }
+
+    /// The deleted entries that can still be restored, in the order they were deleted.
+    pub fn trash(&self) -> &[Trashed] {
+        &self.trash
+    }
+
+    /// Puts a deleted entry in the trash.
+    pub fn trash_add(&mut self, deleted: Trashed) {
+        self.trash.push(deleted);
+    }
+
+    /// Takes the deleted entry kept under the key `id` out of the trash.
+    pub fn trash_take(&mut self, id: &str) -> Option<Trashed> {
+        self.trash.iter().position(|deleted| deleted.id == id).map(|at| self.trash.remove(at))
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
@@ -249,10 +286,10 @@ fn read_consistent(read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> A
         if read_head(read)? != Some(head) {
             continue; // another process saved while this one was reading
         }
-        let mut entries = pieces?;
+        let Document { mut entries, trash } = pieces?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|a, b| a.name == b.name);
-        return Ok(Some((head, Index { entries })));
+        return Ok(Some((head, Index { entries, trash })));
     }
     Err(AppError::Busy)
 }
@@ -272,13 +309,10 @@ fn read_head(read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> AppResu
     Ok(Some(head))
 }
 
-/// The records in the pieces of `head`. The outer error is a store that cannot be read; the
-/// inner one is a piece that is missing or unreadable, which only counts as damage if the
+/// What is stored in the pieces of `head`. The outer error is a store that cannot be read;
+/// the inner one is a piece that is missing or unreadable, which only counts as damage if the
 /// head turns out not to have changed meanwhile.
-fn read_pieces(
-    head: &Head,
-    read: &mut dyn FnMut(&str) -> AppResult<Option<String>>,
-) -> AppResult<AppResult<Vec<Record>>> {
+fn read_pieces(head: &Head, read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> AppResult<AppResult<Document>> {
     let mut pieces = Vec::with_capacity(head.pieces);
     for number in 0..head.pieces {
         let Some(piece) = read(&head.slot.piece_key(number))? else {
@@ -286,22 +320,28 @@ fn read_pieces(
         };
         pieces.push(piece);
     }
-    Ok(records_in(head.version, &pieces))
+    Ok(document_in(head.version, &pieces))
 }
 
-/// The records stored in `pieces`, which were written in the given format.
-fn records_in(version: u32, pieces: &[String]) -> AppResult<Vec<Record>> {
+/// What is stored in `pieces`, which were written in the given format.
+fn document_in(version: u32, pieces: &[String]) -> AppResult<Document> {
+    let only_entries = |entries| Document { entries, trash: Vec::new() };
     if version <= FORMAT_OF_WHOLE_RECORDS {
         let mut entries = Vec::new();
         for piece in pieces {
             entries.extend(serde_json::from_str::<Vec<Record>>(piece).map_err(damaged)?);
         }
-        return Ok(entries);
+        return Ok(only_entries(entries));
     }
     if pieces.is_empty() {
-        return Ok(Vec::new());
+        return Ok(only_entries(Vec::new()));
     }
-    serde_json::from_str(&pieces.concat()).map_err(damaged)
+    let text = pieces.concat();
+    // Before the trash was part of it, the document was just the list of records.
+    if text.trim_start().starts_with('[') {
+        return serde_json::from_str(&text).map(only_entries).map_err(damaged);
+    }
+    serde_json::from_str(&text).map_err(damaged)
 }
 
 /// Reads the index, migrating a 1.x vault if there is one. The caller must hold the lock.
@@ -313,15 +353,16 @@ fn load_locked() -> AppResult<(Option<Head>, Index)> {
     }
 }
 
-/// The records as one JSON document, cut into pieces of at most [`MAX_PIECE_UNITS`]. An
-/// empty list takes no pieces.
-fn pieces_of(records: &[Record]) -> AppResult<Vec<String>> {
-    if records.is_empty() {
+/// The index as one JSON document, cut into pieces of at most [`MAX_PIECE_UNITS`]. An index
+/// with nothing in it takes no pieces.
+fn pieces_of(index: &Index) -> AppResult<Vec<String>> {
+    if index.entries.is_empty() && index.trash.is_empty() {
         return Ok(Vec::new());
     }
-    let document = serde_json::to_string(records)
+    let document = Document { entries: index.entries.clone(), trash: index.trash.clone() };
+    let text = serde_json::to_string(&document)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
-    Ok(split(&document, MAX_PIECE_UNITS))
+    Ok(split(&text, MAX_PIECE_UNITS))
 }
 
 /// Cuts `text` into pieces of at most `max_units` UTF-16 code units, never inside a
@@ -351,7 +392,7 @@ pub fn split(text: &str, max_units: usize) -> Vec<String> {
 /// fails before that, the head still points to the previous, untouched version.
 fn save(index: &Index, current: Option<Head>) -> AppResult<Head> {
     let slot = current.map_or(Slot::A, |head| head.slot.other());
-    let pieces = pieces_of(index.records())?;
+    let pieces = pieces_of(index)?;
 
     for (number, piece) in pieces.iter().enumerate() {
         write(&slot.piece_key(number), piece)?;
@@ -393,6 +434,45 @@ pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T
         save(&index, head)?;
     }
     Ok(outcome)
+}
+
+/// The vault lock held, with the index as it is in the store. See [`transaction`].
+pub struct Transaction {
+    head: Option<Head>,
+    index: Index,
+}
+
+impl Transaction {
+    /// The index as it was last saved.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Applies `change` to the index and saves it before returning. If `change` fails, or
+    /// the save does, the index stays as it was.
+    pub fn save(&mut self, change: impl FnOnce(&mut Index)) -> AppResult<()> {
+        let mut changed = self.index.clone();
+        change(&mut changed);
+        if changed != self.index {
+            self.head = Some(save(&changed, self.head)?);
+            self.index = changed;
+        }
+        Ok(())
+    }
+}
+
+/// Runs `steps` while holding the vault lock, for an operation that moves a password from
+/// one place of the credential store to another.
+///
+/// Such an operation records each step in the index before taking the next one. The store
+/// cannot be enumerated, so a password is written only where the index already says it is,
+/// and stops being listed only once it is gone: whatever interrupts the operation, nothing
+/// is left in the store that the index does not know about. As with [`update`], `steps` must
+/// not call back into this module.
+pub fn transaction<T>(steps: impl FnOnce(&mut Transaction) -> AppResult<T>) -> AppResult<T> {
+    let _lock = guard::acquire()?;
+    let (head, index) = load_locked()?;
+    steps(&mut Transaction { head, index })
 }
 
 /// Like [`update`], followed by `then`: the index is changed and saved first, and if `then`
@@ -750,6 +830,68 @@ mod tests {
         store_all(std::slice::from_ref(&gmail));
 
         assert_eq!(load().unwrap().get("gmail"), Some(&gmail));
+    }
+
+    // --- The trash: deleted entries that can still be restored -------------------------------
+
+    fn trashed(key: &str, name: &str) -> Trashed {
+        Trashed { id: key.to_string(), deleted_at: 1_797_000_000, record: record(name, Kind::Custom) }
+    }
+
+    #[test]
+    fn trashed_entries_are_stored_with_the_index_and_apart_from_the_list() {
+        memory::fresh();
+
+        update(|index| {
+            index.upsert(record("live", Kind::Auto));
+            index.trash_add(trashed("key-1", "gone"));
+            Ok(())
+        })
+        .unwrap();
+
+        let loaded = load().unwrap();
+        assert_eq!(names_of(&loaded), ["live"]);
+        assert!(loaded.get("gone").is_none(), "a trashed entry is not in the list");
+        assert_eq!(loaded.trash(), [trashed("key-1", "gone")]);
+    }
+
+    #[test]
+    fn a_vault_with_nothing_but_trash_is_saved_and_read() {
+        memory::fresh();
+
+        update(|index| {
+            index.trash_add(trashed("key-1", "gone"));
+            Ok(())
+        })
+        .unwrap();
+
+        let loaded = load().unwrap();
+        assert!(loaded.records().is_empty());
+        assert_eq!(loaded.trash().len(), 1);
+    }
+
+    #[test]
+    fn a_trashed_entry_is_taken_out_by_its_key_and_the_name_can_repeat() {
+        let mut index = Index::default();
+        index.trash_add(trashed("key-1", "gmail"));
+        index.trash_add(trashed("key-2", "gmail"));
+
+        assert_eq!(index.trash_take("key-1"), Some(trashed("key-1", "gmail")));
+        assert_eq!(index.trash_take("key-1"), None);
+        assert_eq!(index.trash(), [trashed("key-2", "gmail")]);
+    }
+
+    #[test]
+    fn a_document_that_is_only_a_list_of_records_is_still_read() {
+        // What the current format looked like before the trash was part of it.
+        memory::fresh();
+        raw_set(META_SERVICE, "index", r#"{"version":3,"slot":"a","pieces":1,"generation":4}"#);
+        raw_set(META_SERVICE, "index.a.0", &piece_json(&["alpha", "beta"]));
+
+        let loaded = load().unwrap();
+
+        assert_eq!(names_of(&loaded), ["alpha", "beta"]);
+        assert!(loaded.trash().is_empty());
     }
 
     #[test]

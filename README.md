@@ -175,12 +175,28 @@ an entry and press `e` to edit them.
 
 ### ❌ **Delete a Password**
 
-Delete the password for an application:
+Delete an application. You are asked first, and it goes to the trash instead of being destroyed:
 
 ```bash
 $ ./apppass --delete gmail
-Password for 'gmail' deleted successfully.
+Delete 'gmail'? It goes to the trash, from where it can be restored for 30 days. [y/N] y
+'gmail' was moved to the trash, where it stays for 30 days. `apppass --restore NAME` brings it back.
 ```
+
+A script has nobody to answer the question, so it must say `--yes`; without it the command fails
+and nothing is deleted.
+
+```bash
+$ ./apppass --trash                      # what can still be restored: names and dates
+$ ./apppass --restore gmail              # back as it was: password, details, previous passwords
+$ ./apppass --delete gmail --permanent   # skip the trash
+$ ./apppass --empty-trash                # destroy everything in it
+```
+
+What has been in the trash for 30 days is destroyed the next time `apppass` runs. The name of a
+deleted entry is free at once, and an entry cannot be restored while its name is in use again.
+Temporary passwords are destroyed straight away. In the interactive interface, "Trash" is in the
+main menu.
 
 ---
 
@@ -451,6 +467,9 @@ and no log. `apppass` has no network code, no telemetry and no update check.
   `apppass` refuses to return it and removes it the next time it runs. Nothing runs in the
   background, so until then the entry is still in the credential store, where another program
   could read it.
+- **Deleted entries are kept for 30 days.** A deleted password stays in the credential store, in
+  the trash, until it is restored, the 30 days pass or you run `apppass --empty-trash`. To destroy
+  one at once, delete it with `--permanent`.
 - **Replaced passwords are kept.** The last five passwords of each entry stay in the credential
   store, under keys of their own, until newer ones push them out or the entry is deleted. If a
   password must be gone for good, delete the entry.

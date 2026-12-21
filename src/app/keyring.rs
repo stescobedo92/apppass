@@ -6,8 +6,8 @@
 
 use crate::app::details::{Details, DetailsChange};
 use crate::app::error::{AppError, AppResult};
-use crate::app::index::{self, Kind, Record, Version};
-use crate::app::{names, store, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE};
+use crate::app::index::{self, Kind, Record, Trashed, Version};
+use crate::app::{names, store, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE, TRASH_SERVICE};
 use keyring::Error as KeyringError;
 use std::cell::RefCell;
 use zeroize::Zeroizing;
@@ -511,6 +511,197 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     } else {
         Err(AppError::NotFound(name.to_string()))
     }
+}
+
+/// How long a deleted entry stays in the trash before it is destroyed, in seconds (30 days).
+pub const TRASH_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// What became of an entry that was deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposal {
+    /// It is in the trash, from where it can be restored.
+    Trashed,
+    /// It was destroyed: a temporary password is not kept.
+    Destroyed,
+}
+
+fn trashed(id: &str) -> AppResult<keyring::Entry> {
+    store::entry(TRASH_SERVICE, id).map_err(AppError::Store)
+}
+
+fn delete_trashed(id: &str) -> AppResult<()> {
+    match trashed(id)?.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+        Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+/// Deletes `name` in a way that can be undone: the entry moves to the trash with everything
+/// recorded about it, and its name is free for a new one. A temporary password is destroyed
+/// instead, as it would have been when its time was up.
+///
+/// The entry is listed in the trash before its password is copied there, and it is removed
+/// from the vault only once the copy exists. If the original cannot be removed, the entry
+/// stays in use and the copy is taken back.
+///
+/// # Errors
+///
+/// Those of [`record_for`]; [`AppError::Inconsistent`] if the entry is listed without a
+/// password; [`AppError::Store`] if the credential store fails, in which case the entry is
+/// still in the vault.
+pub fn move_to_trash(name: &str) -> AppResult<Disposal> {
+    if record_for(name)?.kind == Kind::Temporary {
+        delete_from_keyring(name)?;
+        return Ok(Disposal::Destroyed);
+    }
+
+    let id = crate::app::password::random_alphanumeric(24);
+    index::transaction(|vault| {
+        let record = listed(vault.index(), name)?;
+        let Some(password) = read_secret(name)?.map(Zeroizing::new) else {
+            return Err(AppError::Inconsistent(format!(
+                "'{}' is listed but has no password in the credential store; `apppass --doctor` gives the details",
+                crate::app::display::printable(name)
+            )));
+        };
+
+        vault.save(|index| index.trash_add(Trashed { id: id.clone(), deleted_at: now(), record }))?;
+        if let Err(error) = trashed(&id)?.set_password(&password).map_err(AppError::Store) {
+            // Nothing was copied: the trash stops listing it. If even that cannot be saved,
+            // it stays listed without a password, which emptying the trash clears.
+            let _ = vault.save(|index| drop(index.trash_take(&id)));
+            return Err(error);
+        }
+
+        match secret(name)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => vault.save(|index| drop(index.remove(name))),
+            Err(error) => {
+                // The entry is still in use. Its copy leaves the trash, store first; one
+                // that cannot be removed stays listed there, to be destroyed later.
+                if delete_trashed(&id).is_ok() {
+                    let _ = vault.save(|index| drop(index.trash_take(&id)));
+                }
+                Err(AppError::Store(error))
+            }
+        }
+    })?;
+    Ok(Disposal::Trashed)
+}
+
+/// The deleted entries that can still be restored, the most recently deleted first.
+pub fn trash() -> AppResult<Vec<Trashed>> {
+    Ok(index::load()?.trash().iter().rev().cloned().collect())
+}
+
+/// Brings `name` back from the trash as it was: password, details, dates and previous
+/// passwords. Of several deleted entries with that name, the last one deleted.
+///
+/// The entry is listed in the vault before its password is written, and it leaves the trash
+/// only once it is in use again.
+///
+/// # Errors
+///
+/// [`AppError::NotInTrash`] if the trash has nothing with that name;
+/// [`AppError::AlreadyExists`] or [`AppError::Unlisted`] if the name is in use again;
+/// [`AppError::Inconsistent`] if its password is no longer in the credential store.
+pub fn restore(name: &str) -> AppResult<()> {
+    restore_the_one(|deleted| deleted.record.name == name, name)
+}
+
+/// Like [`restore`], for the deleted entry kept under the key `id`: how to say which one,
+/// when several deleted entries had the same name.
+pub fn restore_trashed(id: &str) -> AppResult<()> {
+    restore_the_one(|deleted| deleted.id == id, "the selected entry")
+}
+
+/// Restores the most recently deleted entry that `wanted` selects. `described` is how the
+/// error calls it when there is none.
+fn restore_the_one(wanted: impl Fn(&Trashed) -> bool, described: &str) -> AppResult<()> {
+    index::transaction(|vault| {
+        let Some(deleted) = vault.index().trash().iter().rev().find(|deleted| wanted(deleted)).cloned() else {
+            return Err(AppError::NotInTrash(described.to_string()));
+        };
+        let name = deleted.record.name.as_str();
+        match vault.index().get(name) {
+            Some(existing) if !existing.is_expired(now()) => return Err(AppError::AlreadyExists(name.to_string())),
+            None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
+            _ => {}
+        }
+        let password = match trashed(&deleted.id)?.get_password() {
+            Ok(password) => Zeroizing::new(password),
+            Err(KeyringError::NoEntry) => {
+                return Err(AppError::Inconsistent(format!(
+                    "'{}' is in the trash, but its password is no longer in the credential store",
+                    crate::app::display::printable(name)
+                )))
+            }
+            Err(error) => return Err(AppError::Store(error)),
+        };
+
+        vault.save(|index| index.upsert(deleted.record.clone()))?;
+        if let Err(error) = write_secret(name, &password) {
+            let _ = vault.save(|index| drop(index.remove(name)));
+            return Err(error);
+        }
+        // It is in use again. Its copy leaves the trash, store first; one that cannot be
+        // removed stays listed there, to be destroyed later.
+        if delete_trashed(&deleted.id).is_ok() {
+            let _ = vault.save(|index| drop(index.trash_take(&deleted.id)));
+        }
+        Ok(())
+    })
+}
+
+/// Destroys everything in the trash and returns how many entries that was.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if something could not be removed from the credential store. What
+/// could not be destroyed is still listed in the trash; the rest is gone.
+pub fn empty_trash() -> AppResult<usize> {
+    destroy_trashed(|_| true)
+}
+
+/// Destroys the entries that have been in the trash for [`TRASH_RETENTION_SECONDS`] or
+/// longer, and returns how many that was. A failure is not reported: they stay listed and
+/// are tried again the next time.
+pub fn purge_old_trash() -> usize {
+    let now = now();
+    destroy_trashed(|deleted| now.saturating_sub(deleted.deleted_at) >= TRASH_RETENTION_SECONDS).unwrap_or(0)
+}
+
+/// Destroys the trashed entries that `doomed` selects: the password of each and its previous
+/// passwords leave the credential store first, and the trash stops listing it only then.
+fn destroy_trashed(doomed: impl Fn(&Trashed) -> bool) -> AppResult<usize> {
+    // Nearly always there is nothing to do, and then the lock is not even taken.
+    if !index::load()?.trash().iter().any(&doomed) {
+        return Ok(0);
+    }
+    index::transaction(|vault| {
+        let mut destroyed = Vec::new();
+        let mut failure = None;
+        for deleted in vault.index().trash().iter().filter(|deleted| doomed(deleted)) {
+            let gone = deleted
+                .record
+                .history
+                .iter()
+                .try_for_each(|version| delete_previous(&version.id))
+                .and_then(|()| delete_trashed(&deleted.id));
+            match gone {
+                Ok(()) => destroyed.push(deleted.id.clone()),
+                Err(error) => failure = failure.or(Some(error)),
+            }
+        }
+        vault.save(|index| {
+            for id in &destroyed {
+                index.trash_take(id);
+            }
+        })?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(destroyed.len()),
+        }
+    })
 }
 
 /// Whether the vault has a password under `name`, listed or not. A temporary password whose
@@ -1631,5 +1822,227 @@ mod tests {
         roll_back("gmail", 1).unwrap();
         assert_eq!(get_from_keyring("gmail").unwrap(), "first");
         assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    // --- The trash: a deleted entry can be restored -------------------------------------------
+
+    use crate::app::TRASH_SERVICE;
+
+    fn trashed_names() -> Vec<String> {
+        trash().unwrap().into_iter().map(|deleted| deleted.record.name).collect()
+    }
+
+    /// Moves the deletion date of everything in the trash back by `seconds`.
+    fn age_the_trash(seconds: u64) {
+        index::update(|index| {
+            let ids: Vec<String> = index.trash().iter().map(|deleted| deleted.id.clone()).collect();
+            for id in ids {
+                let mut deleted = index.trash_take(&id).unwrap();
+                deleted.deleted_at -= seconds;
+                index.trash_add(deleted);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_deleted_entry_goes_to_the_trash_with_everything_recorded_about_it() {
+        fresh_store();
+        create_password_with_details("gmail", "s3cret", Kind::Custom, details_of_gmail()).unwrap();
+        let before = now();
+
+        assert_eq!(move_to_trash("gmail").unwrap(), Disposal::Trashed);
+
+        assert!(names().is_empty());
+        assert!(matches!(get_from_keyring("gmail"), Err(AppError::NotFound(_))));
+        assert!(memory::users_of(SECRET_SERVICE).is_empty(), "the name is free for a new entry");
+        let trash = trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!((trash[0].record.name.as_str(), &trash[0].record.details), ("gmail", &details_of_gmail()));
+        assert!(trash[0].deleted_at >= before);
+        assert_eq!(memory::users_of(TRASH_SERVICE), [trash[0].id.clone()], "under a key that is not its name");
+    }
+
+    #[test]
+    fn a_trashed_entry_is_restored_as_it_was() {
+        fresh_store();
+        create_password_with_details("gmail", "first", Kind::Custom, details_of_gmail()).unwrap();
+        replace_password("gmail", "second", Kind::Auto).unwrap();
+        let before = stored("gmail");
+        move_to_trash("gmail").unwrap();
+
+        restore("gmail").unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "second");
+        assert_eq!(stored("gmail"), before, "details, dates, kind and history are back");
+        assert_eq!(previous_password("gmail", 1).unwrap(), "first");
+        assert!(trash().unwrap().is_empty());
+        assert!(memory::users_of(TRASH_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn the_name_of_a_trashed_entry_can_be_used_again_and_then_blocks_its_restoration() {
+        fresh_store();
+        create_password("gmail", "old", Kind::Custom).unwrap();
+        move_to_trash("gmail").unwrap();
+        create_password("gmail", "new", Kind::Custom).unwrap();
+
+        let outcome = restore("gmail");
+
+        assert!(matches!(outcome, Err(AppError::AlreadyExists(_))), "got {outcome:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "new");
+        assert_eq!(trashed_names(), ["gmail"], "it is still in the trash");
+    }
+
+    #[test]
+    fn of_several_deleted_entries_with_one_name_the_last_deleted_is_restored() {
+        fresh_store();
+        for password in ["one", "two"] {
+            create_password("gmail", password, Kind::Custom).unwrap();
+            move_to_trash("gmail").unwrap();
+        }
+
+        restore("gmail").unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "two");
+        assert_eq!(trashed_names(), ["gmail"], "the older one is still there");
+    }
+
+    #[test]
+    fn the_trash_lists_the_most_recently_deleted_first() {
+        fresh_store();
+        for name in ["first-deleted", "last-deleted"] {
+            create_password(name, "x", Kind::Custom).unwrap();
+            move_to_trash(name).unwrap();
+        }
+
+        assert_eq!(trashed_names(), ["last-deleted", "first-deleted"]);
+    }
+
+    #[test]
+    fn a_temporary_password_is_destroyed_instead_of_trashed() {
+        fresh_store();
+        create_temporary("vpn", "x", now() + 60).unwrap();
+
+        assert_eq!(move_to_trash("vpn").unwrap(), Disposal::Destroyed);
+
+        assert!(trash().unwrap().is_empty());
+        assert!(memory::users_of(SECRET_SERVICE).is_empty() && memory::users_of(TRASH_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn trashing_or_restoring_something_that_is_not_there_is_not_found() {
+        fresh_store();
+        save_temporary("expired", "x", now() - 1).unwrap();
+
+        assert!(matches!(move_to_trash("nope"), Err(AppError::NotFound(_))));
+        assert!(matches!(move_to_trash("expired"), Err(AppError::NotFound(_))));
+        assert!(matches!(restore("nope"), Err(AppError::NotInTrash(_))));
+    }
+
+    #[test]
+    fn emptying_the_trash_destroys_the_passwords_and_their_previous_versions() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        create_password("other", "x", Kind::Custom).unwrap();
+        move_to_trash("gmail").unwrap();
+        move_to_trash("other").unwrap();
+
+        assert_eq!(empty_trash().unwrap(), 2);
+
+        assert!(trash().unwrap().is_empty());
+        assert!(memory::users_of(TRASH_SERVICE).is_empty());
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn what_has_been_in_the_trash_longer_than_the_retention_is_destroyed() {
+        fresh_store();
+        create_password("old", "x", Kind::Custom).unwrap();
+        move_to_trash("old").unwrap();
+        age_the_trash(TRASH_RETENTION_SECONDS);
+        create_password("recent", "x", Kind::Custom).unwrap();
+        move_to_trash("recent").unwrap();
+        age_the_trash(1);
+
+        assert_eq!(purge_old_trash(), 1);
+
+        assert_eq!(trashed_names(), ["recent"]);
+        assert_eq!(memory::users_of(TRASH_SERVICE).len(), 1);
+    }
+
+    #[test]
+    fn a_trashed_password_that_cannot_be_destroyed_stays_in_the_trash() {
+        fresh_store();
+        create_password("gmail", "x", Kind::Custom).unwrap();
+        move_to_trash("gmail").unwrap();
+        memory::deny_deletes_of(TRASH_SERVICE);
+
+        let outcome = empty_trash();
+
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        assert_eq!(trashed_names(), ["gmail"], "still listed, so that it can be tried again");
+        memory::allow_deletes();
+        assert_eq!(empty_trash().unwrap(), 1);
+        assert!(memory::users_of(TRASH_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn an_entry_whose_password_cannot_be_copied_to_the_trash_stays_where_it_was() {
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        memory::deny_reads_of(SECRET_SERVICE, &[]);
+
+        let outcome = move_to_trash("gmail");
+
+        memory::allow_reads();
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current");
+        assert!(trash().unwrap().is_empty() && memory::users_of(TRASH_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_removed_after_being_copied_to_the_trash_is_not_lost_or_stranded() {
+        // The copy is in the trash and then the original cannot be removed: the entry stays
+        // in use, and whatever is in the trash namespace is listed there.
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        memory::deny_deletes_of(SECRET_SERVICE);
+
+        let outcome = move_to_trash("gmail");
+
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        memory::allow_deletes();
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current");
+        assert_eq!(names(), ["gmail"]);
+        assert_eq!(memory::users_of(TRASH_SERVICE).len(), trash().unwrap().len(), "nothing unlisted in the trash");
+    }
+
+    #[test]
+    fn a_restored_entry_whose_trash_copy_cannot_be_removed_is_in_use_and_the_copy_stays_listed() {
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        move_to_trash("gmail").unwrap();
+        memory::deny_deletes_of(TRASH_SERVICE);
+
+        restore("gmail").unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current");
+        assert_eq!(memory::users_of(TRASH_SERVICE).len(), trash().unwrap().len(), "nothing unlisted in the trash");
+        memory::allow_deletes();
+        assert_eq!(empty_trash().unwrap(), 1, "the leftover copy can be destroyed later");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current", "without touching the restored entry");
+    }
+
+    #[test]
+    fn deleting_permanently_skips_the_trash() {
+        fresh_store();
+        create_password("gmail", "x", Kind::Custom).unwrap();
+
+        delete_from_keyring("gmail").unwrap();
+
+        assert!(trash().unwrap().is_empty());
+        assert!(memory::users_of(SECRET_SERVICE).is_empty() && memory::users_of(TRASH_SERVICE).is_empty());
     }
 }

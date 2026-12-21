@@ -52,7 +52,40 @@ pub fn command() -> Command {
                 .short('d')
                 .long("delete")
                 .action(ArgAction::Set)
-                .help("Delete an application"),
+                .help("Delete an application: it goes to the trash, from where --restore brings it back. Asks first; a script must add --yes"),
+        )
+        .arg(
+            Arg::new("yes")
+                .short('y')
+                .long("yes")
+                .action(ArgAction::SetTrue)
+                .help("Do not ask before deleting (--delete, --empty-trash)"),
+        )
+        .arg(
+            Arg::new("permanent")
+                .long("permanent")
+                .action(ArgAction::SetTrue)
+                .requires("delete")
+                .help("With --delete: destroy the application instead of moving it to the trash"),
+        )
+        .arg(
+            Arg::new("trash")
+                .long("trash")
+                .action(ArgAction::SetTrue)
+                .help("List the deleted applications that can still be restored: never their passwords"),
+        )
+        .arg(
+            Arg::new("restore")
+                .long("restore")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("Bring a deleted application back from the trash, as it was"),
+        )
+        .arg(
+            Arg::new("empty-trash")
+                .long("empty-trash")
+                .action(ArgAction::SetTrue)
+                .help("Destroy everything in the trash. Asks first; a script must add --yes"),
         )
         .arg(
             Arg::new("update")

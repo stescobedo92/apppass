@@ -7,20 +7,20 @@ use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
 use crate::app::keyring::{
-    adopt, change_details, diagnose, history_of, list_applications, previous_password, record_for, repair, roll_back,
-    Health,
+    adopt, change_details, delete_from_keyring, diagnose, empty_trash, history_of, list_applications, move_to_trash,
+    previous_password, record_for, repair, restore, roll_back, trash, Disposal, Health,
 };
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::otp::generate_otp;
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
 use crate::app::password::{
-    delete_password, generate_memorizable_password, generate_save_safety_password, get_password_for_specify_app,
-    update_password, update_password_regenerate,
+    generate_memorizable_password, generate_save_safety_password, get_password_for_specify_app, update_password,
+    update_password_regenerate,
 };
 use crate::app::transfer::{export_passwords, import_passwords, plan_import, OnConflict};
 use output::{
-    at_a_terminal, describe_details_briefly, describe_export, describe_history, describe_import, describe_kind,
-    describe_record, read_new_password, Delivery, PLAIN_TEXT_WARNING,
+    at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
+    describe_kind, describe_record, describe_trash, read_new_password, trash_days, Delivery, PLAIN_TEXT_WARNING,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -52,7 +52,7 @@ pub fn run() -> i32 {
 }
 
 /// Arguments that read or modify the vault.
-const VAULT_ACTIONS: [&str; 16] = [
+const VAULT_ACTIONS: [&str; 19] = [
     "app",
     "list",
     "get",
@@ -69,6 +69,9 @@ const VAULT_ACTIONS: [&str; 16] = [
     "info",
     "history",
     "rollback",
+    "trash",
+    "restore",
+    "empty-trash",
 ];
 
 /// The previous password asked for with `--previous`, counting from 1 for the most recent.
@@ -135,6 +138,61 @@ fn record_details(name: &str, details: &DetailsChange) -> AppResult<()> {
 /// Housekeeping done once before a command works with the vault.
 fn prepare_vault() {
     crate::app::keyring::purge_expired();
+    crate::app::keyring::purge_old_trash();
+}
+
+/// Deletes `name` after the user has confirmed it: into the trash, or for good when
+/// `permanent`. A name that is not there is reported before anything is asked.
+fn delete(name: &str, permanent: bool, assume_yes: bool) -> AppResult<()> {
+    let temporary = record_for(name)?.kind == crate::app::index::Kind::Temporary;
+    let question = if permanent || temporary {
+        format!("Delete '{}' permanently? It cannot be recovered.", printable(name))
+    } else {
+        format!(
+            "Delete '{}'? It goes to the trash, from where it can be restored for {} days.",
+            printable(name),
+            trash_days()
+        )
+    };
+    if !confirmed(&question, assume_yes)? {
+        println!("Nothing was deleted.");
+        return Ok(());
+    }
+
+    if permanent {
+        delete_from_keyring(name)?;
+        println!("'{}' was deleted permanently.", printable(name));
+        return Ok(());
+    }
+    match move_to_trash(name)? {
+        Disposal::Trashed => println!(
+            "'{}' was moved to the trash, where it stays for {} days. `apppass --restore NAME` brings it back.",
+            printable(name),
+            trash_days()
+        ),
+        Disposal::Destroyed => println!("The temporary password of '{}' was destroyed.", printable(name)),
+    }
+    Ok(())
+}
+
+/// Destroys everything in the trash after the user has confirmed it.
+fn destroy_the_trash(assume_yes: bool) -> AppResult<()> {
+    let entries = trash()?.len();
+    if entries == 0 {
+        println!("The trash is empty.");
+        return Ok(());
+    }
+    let question = format!(
+        "Destroy the {entries} {} in the trash? This cannot be undone.",
+        if entries == 1 { "entry" } else { "entries" }
+    );
+    if !confirmed(&question, assume_yes)? {
+        println!("Nothing was deleted.");
+        return Ok(());
+    }
+    let destroyed = empty_trash()?;
+    println!("{destroyed} {} destroyed.", if destroyed == 1 { "entry was" } else { "entries were" });
+    Ok(())
 }
 
 /// `--password VALUE` used to carry the new password. It is refused: by the time apppass
@@ -352,9 +410,22 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         );
     }
 
+    let assume_yes = *apppass.get_one::<bool>("yes").unwrap_or(&false);
     if let Some(name) = apppass.get_one::<String>("delete") {
-        delete_password(name)?;
-        println!("Password for '{}' deleted successfully.", printable(name));
+        delete(name, *apppass.get_one::<bool>("permanent").unwrap_or(&false), assume_yes)?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("restore") {
+        restore(name)?;
+        println!("'{}' was restored from the trash.", printable(name));
+    }
+
+    if *apppass.get_one::<bool>("trash").unwrap_or(&false) {
+        println!("{}", describe_trash(&trash()?));
+    }
+
+    if *apppass.get_one::<bool>("empty-trash").unwrap_or(&false) {
+        destroy_the_trash(assume_yes)?;
     }
 
     // Update command - regenerates a new secure password

@@ -24,6 +24,11 @@ pub const SECRET_SERVICE: &str = "apppass";
 /// here is named after an application.
 pub const HISTORY_SERVICE: &str = "apppass-history";
 
+/// Namespace of the credential store that holds the passwords of deleted entries until they
+/// are restored or destroyed. As in [`HISTORY_SERVICE`], the user name of each entry is a
+/// random key recorded in the index.
+pub const TRASH_SERVICE: &str = "apppass-trash";
+
 /// Namespace of the credential store that holds what apppass records for itself: the list of
 /// applications and the settings. No user-supplied name is ever used here, so an application
 /// can be called anything without colliding with it.

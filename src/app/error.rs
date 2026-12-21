@@ -11,6 +11,8 @@ use std::fmt;
 pub enum AppError {
     /// No password is stored under this application name.
     NotFound(String),
+    /// No deleted entry with this name is in the trash.
+    NotInTrash(String),
     /// A password is already stored under this application name.
     AlreadyExists(String),
     /// A password is in the credential store under this name, but the vault does not list it.
@@ -42,7 +44,7 @@ impl AppError {
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy | AppError::Clipboard(_) => 1,
-            AppError::NotFound(_) => 3,
+            AppError::NotFound(_) | AppError::NotInTrash(_) => 3,
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
@@ -59,6 +61,7 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{}'", printable(name)),
+            AppError::NotInTrash(name) => write!(f, "nothing called '{}' is in the trash", printable(name)),
             AppError::AlreadyExists(name) => write!(f, "a password already exists for '{}'", printable(name)),
             // The command is suggested with a placeholder: a name can hold anything a shell
             // would act on, and a suggestion is something people paste.

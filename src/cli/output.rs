@@ -3,7 +3,8 @@
 use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
 use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
-use crate::app::index::{Kind, Record, Version};
+use crate::app::index::{Kind, Record, Trashed, Version};
+use crate::app::keyring::TRASH_RETENTION_SECONDS;
 use crate::app::transfer::{ExportSummary, ImportSummary};
 
 /// Whether standard output is a terminal, where someone can read it and where it stays in the
@@ -120,6 +121,66 @@ pub(super) fn describe_kind(record: &Record) -> String {
         }
         (Kind::Temporary, None) => "temporary".to_string(),
     }
+}
+
+/// Whether a person is there to answer a question: standard input is a terminal.
+fn someone_can_answer() -> bool {
+    use std::io::IsTerminal;
+    // The test-suite feeds the answers through a pipe, and says so.
+    #[cfg(feature = "test-store")]
+    if std::env::var_os("APPPASS_TEST_TTY").is_some() {
+        return true;
+    }
+    std::io::stdin().is_terminal()
+}
+
+/// Asks `question` before something is destroyed and returns whether the answer was yes.
+/// Anything else, including just pressing Enter, is a no.
+///
+/// `assume_yes` is the `--yes` of the command line: the question is not asked. Without it a
+/// script gets an error instead of a question nobody would answer, so that nothing is ever
+/// destroyed by a command that was not explicit about it.
+pub(super) fn confirmed(question: &str, assume_yes: bool) -> AppResult<bool> {
+    use std::io::{BufRead, Write};
+    if assume_yes {
+        return Ok(true);
+    }
+    if !someone_can_answer() {
+        return Err(AppError::InvalidInput(
+            "this deletes, and nobody is at a terminal to confirm it: add --yes to go ahead without asking".to_string(),
+        ));
+    }
+    // The question goes to standard error: standard output may be captured.
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush().ok();
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer).map_err(|error| AppError::file("standard input", error))?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// How many days a deleted entry stays in the trash.
+pub(super) fn trash_days() -> u64 {
+    TRASH_RETENTION_SECONDS / (24 * 60 * 60)
+}
+
+/// What is in the trash (see `keyring::trash`), one deleted entry per line. Never a password.
+pub(super) fn describe_trash(deleted: &[Trashed]) -> String {
+    if deleted.is_empty() {
+        return "The trash is empty.".to_string();
+    }
+    let mut lines = vec!["In the trash, the most recently deleted first:".to_string()];
+    for entry in deleted {
+        lines.push(format!(
+            "  {}  deleted {} (UTC), kept until {}",
+            printable(&entry.record.name),
+            date_utc(entry.deleted_at),
+            date_utc(entry.deleted_at.saturating_add(TRASH_RETENTION_SECONDS))
+        ));
+    }
+    lines.push(
+        "Bring one back with `apppass --restore NAME`, or destroy them all with `apppass --empty-trash`.".to_string(),
+    );
+    lines.join("\n")
 }
 
 /// The word for a kind of password.

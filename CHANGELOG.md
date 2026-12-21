@@ -50,6 +50,8 @@ changes how passwords are entered and shown, which is why it is a new major vers
 - The console menu (`-i`, `--interactive`) is removed: it did the same as the interactive
   interface (`--ui`) with fewer safeguards. The option is refused with a pointer to `--ui`.
 - Exit codes are defined and listed in `--help`. Errors are written to standard error.
+- `--delete` asks for confirmation. A script must add `--yes`; without it the command fails with
+  exit code 5 and deletes nothing.
 
 ### Added
 
@@ -60,6 +62,9 @@ changes how passwords are entered and shown, which is why it is a new major vers
   (`application,password,username,url,notes,tags`); files with only the first two columns are
   still imported.
 - Every entry records when it was created and when its password was last set.
+- A deleted entry goes to the trash for 30 days: `--trash` lists it, `--restore` brings it back as
+  it was, `--empty-trash` destroys what is there and `--delete <app> --permanent` skips the trash.
+  The interactive interface has a "Trash" entry in its menu.
 - Replacing a password keeps the previous one (the last five): `--history` lists them,
   `--get <app> --previous <n>` reads one and `--rollback` makes one current again. In the
   interactive interface, `h` on an open entry.

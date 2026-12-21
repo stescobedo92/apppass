@@ -1,9 +1,9 @@
 use crate::app::details::{parse_tags, DetailsChange};
-use crate::app::index::{Kind, Record};
+use crate::app::index::{Kind, Record, Trashed};
 use crate::app::keyring::{
-    change_details, create_password, delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords,
-    has_custom_passwords, previous_password, record_for, records, rename_and_replace, roll_back, set_setting,
-    PASSWORD_LENGTH_SETTING,
+    change_details, create_password, empty_trash, get_from_keyring, has_any_passwords, has_auto_passwords,
+    has_custom_passwords, move_to_trash, previous_password, record_for, records, rename_and_replace, restore_trashed,
+    roll_back, set_setting, trash, Disposal, PASSWORD_LENGTH_SETTING, TRASH_RETENTION_SECONDS,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
@@ -48,7 +48,12 @@ pub enum Mode {
     Details,
     /// The passwords the entry being viewed had before the current one
     History,
+    /// The deleted entries that can still be restored
+    Trash,
 }
+
+/// How many days a deleted entry stays in the trash.
+pub const TRASH_DAYS: u64 = TRASH_RETENTION_SECONDS / (24 * 60 * 60);
 
 /// The fields of the details form, in the order they are walked.
 pub const DETAIL_FIELDS: [&str; 4] = ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)"];
@@ -64,6 +69,8 @@ pub enum Pending {
     Regenerate { from: String, to: String },
     /// Make previous password `number` of this application its current one again
     RollBack { name: String, number: usize },
+    /// Destroy everything in the trash
+    EmptyTrash,
 }
 
 /// Input field for forms. It may hold a password, so its text is wiped when it is cleared or
@@ -214,6 +221,10 @@ pub struct App {
     pub detail_inputs: [InputField; 4],
     /// Selected previous password in the history screen: 0 is the most recent
     pub selected_version: usize,
+    /// The deleted entries shown in the trash screen, the most recently deleted first
+    pub trash_list: Vec<Trashed>,
+    /// Selected entry in the trash screen
+    pub selected_trash: usize,
     /// Whether the password on screen (viewed or being typed) is shown instead of masked
     pub reveal: bool,
 }
@@ -221,6 +232,9 @@ pub struct App {
 impl App {
     /// Creates a new App instance
     pub fn new() -> Self {
+        // What has been in the trash for longer than it is kept is destroyed now.
+        crate::app::keyring::purge_old_trash();
+
         // Load default password length from keyring (persistent setting)
         let default_password_length = crate::app::limits::configured_length();
 
@@ -246,6 +260,8 @@ impl App {
             viewed_record: None,
             detail_inputs: std::array::from_fn(|_| InputField::new()),
             selected_version: 0,
+            trash_list: Vec::new(),
+            selected_trash: 0,
             reveal: false,
         }
     }
@@ -290,6 +306,7 @@ impl App {
         self.viewed = None;
         self.viewed_record = None;
         self.detail_inputs.iter_mut().for_each(InputField::clear);
+        self.trash_list.clear();
         self.reveal = false;
         self.pending = None;
     }
@@ -355,6 +372,7 @@ impl App {
             Mode::AutoLock => self.handle_auto_lock_key(key),
             Mode::Details => self.handle_details_key(key),
             Mode::History => self.handle_history_key(key),
+            Mode::Trash => self.handle_trash_key(key),
         }
     }
 
@@ -362,7 +380,13 @@ impl App {
     /// press, and only if that key is "y".
     fn ask(&mut self, pending: Pending) {
         self.status_message = match &pending {
-            Pending::Delete(name) => format!("Delete '{}'? Its password cannot be recovered. Press y to confirm", name),
+            Pending::Delete(name) => format!(
+                "Delete '{}'? It goes to the trash, where it is kept for {} days. Press y to confirm",
+                name, TRASH_DAYS
+            ),
+            Pending::EmptyTrash => {
+                "Destroy everything in the trash? This cannot be undone. Press y to confirm".to_string()
+            }
             Pending::Regenerate { from, .. } => {
                 format!(
                     "Generate a new password for '{}'? The current one is kept as a previous password. \
@@ -382,13 +406,26 @@ impl App {
     /// Carries out a destructive action that has just been confirmed.
     fn confirm(&mut self, pending: Pending) {
         match pending {
-            Pending::Delete(name) => match delete_from_keyring(&name) {
-                Ok(_) => {
-                    self.status_message = format!("✓ Password deleted for '{}'", name);
+            Pending::Delete(name) => match move_to_trash(&name) {
+                Ok(disposal) => {
+                    self.status_message = match disposal {
+                        Disposal::Trashed => {
+                            format!("✓ '{}' moved to the trash, where it is kept for {} days", name, TRASH_DAYS)
+                        }
+                        Disposal::Destroyed => format!("✓ Temporary password of '{}' destroyed", name),
+                    };
                     self.load_passwords();
                 }
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
             },
+            Pending::EmptyTrash => {
+                self.status_message = match empty_trash() {
+                    Ok(1) => "✓ 1 entry destroyed".to_string(),
+                    Ok(destroyed) => format!("✓ {} entries destroyed", destroyed),
+                    Err(e) => format!("✗ Error: {}", e),
+                };
+                self.load_trash();
+            }
             Pending::Regenerate { from, to } => {
                 let new_password =
                     Zeroizing::new(crate::app::password::random_alphanumeric(self.default_password_length));
@@ -436,8 +473,8 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if self.selected_menu < 12 {
-                    // Updated for 13 menu items (0-12)
+                if self.selected_menu < 13 {
+                    // 14 menu items (0-13)
                     self.selected_menu += 1;
                 }
             }
@@ -546,6 +583,11 @@ impl App {
                         self.length_input.set(self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string());
                     }
                     12 => {
+                        // Trash: deleted entries that can still be restored
+                        self.mode = Mode::Trash;
+                        self.load_trash();
+                    }
+                    13 => {
                         // Exit
                         self.should_quit = true;
                     }
@@ -786,6 +828,56 @@ impl App {
                     let note = self.copy(&password);
                     self.status_message = format!("✓ {}", note);
                     self.viewed = Some(password);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Loads what is in the trash
+    fn load_trash(&mut self) {
+        self.selected_trash = 0;
+        match trash() {
+            Ok(deleted) => self.trash_list = deleted,
+            Err(e) => {
+                self.trash_list.clear();
+                self.status_message = format!("✗ Error: {}", e);
+            }
+        }
+    }
+
+    /// Handles keys in the trash screen
+    fn handle_trash_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.trash_list.clear();
+                self.status_message.clear();
+                self.mode = Mode::Menu;
+            }
+            KeyCode::Up => self.selected_trash = self.selected_trash.saturating_sub(1),
+            KeyCode::Down => {
+                if self.selected_trash + 1 < self.trash_list.len() {
+                    self.selected_trash += 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('r') => {
+                // By its key, not its name: two deleted entries can have had the same name.
+                if let Some(deleted) = self.trash_list.get(self.selected_trash) {
+                    let name = deleted.record.name.clone();
+                    let restored = restore_trashed(&deleted.id);
+                    self.load_trash();
+                    self.status_message = match restored {
+                        Ok(()) => format!("✓ '{}' was restored from the trash", name),
+                        Err(e) => format!("✗ Error: {}", e),
+                    };
+                }
+            }
+            KeyCode::Char('x') => {
+                if self.trash_list.is_empty() {
+                    self.status_message = "The trash is empty".to_string();
+                } else {
+                    self.ask(Pending::EmptyTrash);
                 }
             }
             _ => {}
@@ -1552,6 +1644,7 @@ mod tests {
             Mode::AutoLock,
             Mode::Details,
             Mode::History,
+            Mode::Trash,
         ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
@@ -2249,6 +2342,94 @@ mod tests {
 
         assert_eq!(app.mode, Mode::View);
         assert!(app.viewed.is_some(), "the entry is still open");
+    }
+
+    // --- The trash ------------------------------------------------------------------------------
+
+    /// An interface with "a" deleted and the trash screen open.
+    fn app_with_a_in_the_trash() -> App {
+        let mut app = app_with_three_entries(5); // Delete Password
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Esc);
+        app.selected_menu = 12; // Trash
+        press(&mut app, KeyCode::Enter);
+        app
+    }
+
+    #[test]
+    fn deleting_from_the_interface_moves_the_entry_to_the_trash() {
+        let mut app = app_with_three_entries(5);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.status_message.contains("trash"), "the question says where it goes: {}", app.status_message);
+        press(&mut app, KeyCode::Char('y'));
+
+        assert!(get_from_keyring("a").is_err());
+        let trash = crate::app::keyring::trash().unwrap();
+        assert_eq!(trash.iter().map(|deleted| deleted.record.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(app.status_message.contains("trash"), "{}", app.status_message);
+    }
+
+    #[test]
+    fn the_trash_screen_lists_what_was_deleted_and_never_a_password() {
+        let app = app_with_a_in_the_trash();
+
+        assert_eq!(app.mode, Mode::Trash);
+        assert!(shows(&app, "deleted 20") && shows(&app, "kept until 20"));
+        assert!(!shows(&app, "password-of-A"));
+    }
+
+    #[test]
+    fn a_deleted_entry_is_restored_from_the_trash_screen() {
+        let mut app = app_with_a_in_the_trash();
+
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+        assert!(crate::app::keyring::trash().unwrap().is_empty());
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+    }
+
+    #[test]
+    fn emptying_the_trash_asks_first_and_any_other_key_cancels() {
+        let mut app = app_with_a_in_the_trash();
+
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.pending.is_some(), "it waits for a confirmation");
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(crate::app::keyring::trash().unwrap().len(), 1);
+
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(crate::app::keyring::trash().unwrap().is_empty());
+        assert!(shows(&app, "The trash is empty"));
+    }
+
+    #[test]
+    fn of_two_deleted_entries_with_one_name_the_selected_one_is_restored() {
+        crate::app::teststore::memory::fresh();
+        for password in ["older", "newer"] {
+            create_password("gmail", password, Kind::Custom).unwrap();
+            crate::app::keyring::move_to_trash("gmail").unwrap();
+        }
+        let mut app = App::new();
+        app.selected_menu = 12;
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Down); // the second row: the one deleted first
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "older");
+    }
+
+    #[test]
+    fn leaving_the_trash_returns_to_the_menu() {
+        let mut app = app_with_a_in_the_trash();
+
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(app.mode, Mode::Menu);
     }
 
     #[test]
