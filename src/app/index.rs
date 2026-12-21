@@ -59,6 +59,22 @@ pub struct Record {
     /// When the password was last set, in seconds since the Unix epoch. `None` as above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<u64>,
+    /// The passwords the entry had before the current one, oldest first. The passwords
+    /// themselves are in the credential store, each under the key of its [`Version`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Version>,
+}
+
+/// A password that an entry had before its current one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    /// The key under which the password is kept among the previous passwords. It is random:
+    /// it says nothing about the entry it belongs to.
+    pub id: String,
+    /// The kind of password it was.
+    pub kind: Kind,
+    /// When it was replaced, in seconds since the Unix epoch.
+    pub replaced_at: u64,
 }
 
 impl Record {
@@ -71,6 +87,7 @@ impl Record {
             details: Details::default(),
             created_at: None,
             changed_at: None,
+            history: Vec::new(),
         }
     }
 

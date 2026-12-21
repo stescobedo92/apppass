@@ -19,6 +19,11 @@ pub mod transfer;
 /// is the application name chosen by the user.
 pub const SECRET_SERVICE: &str = "apppass";
 
+/// Namespace of the credential store that holds the passwords an application had before its
+/// current one. The user name of each entry is a random key recorded in the index, so nothing
+/// here is named after an application.
+pub const HISTORY_SERVICE: &str = "apppass-history";
+
 /// Namespace of the credential store that holds what apppass records for itself: the list of
 /// applications and the settings. No user-supplied name is ever used here, so an application
 /// can be called anything without colliding with it.

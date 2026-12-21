@@ -3,7 +3,7 @@
 use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
 use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
-use crate::app::index::{Kind, Record};
+use crate::app::index::{Kind, Record, Version};
 use crate::app::transfer::{ExportSummary, ImportSummary};
 
 /// Whether standard output is a terminal, where someone can read it and where it stays in the
@@ -122,6 +122,41 @@ pub(super) fn describe_kind(record: &Record) -> String {
     }
 }
 
+/// The word for a kind of password.
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Auto => "generated",
+        Kind::Custom => "custom",
+        Kind::Temporary => "temporary",
+    }
+}
+
+/// The previous passwords of `name` (see `keyring::history_of`), one per line with the number
+/// that reads or restores each. The passwords themselves are never part of it.
+pub(super) fn describe_history(name: &str, versions: &[Version]) -> String {
+    let name = printable(name);
+    if versions.is_empty() {
+        return format!("'{name}' has no previous passwords: its password was never replaced.");
+    }
+    let mut lines = vec![format!("Previous passwords of '{name}', the most recent first:")];
+    for (number, version) in versions.iter().enumerate() {
+        lines.push(format!(
+            "  {}  replaced {} (UTC)  {}",
+            number + 1,
+            date_utc(version.replaced_at),
+            kind_name(version.kind)
+        ));
+    }
+    // Commands are suggested with a placeholder for the name: a name can hold anything a
+    // shell would act on, and a suggestion is something people paste.
+    lines.push(
+        "Read one with `apppass --get NAME --previous NUMBER`, or bring it back with \
+         `apppass --rollback NAME --previous NUMBER`."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
 /// Who signs in and the tags of an application, as shown next to its name in a list. Empty
 /// when neither was recorded.
 pub(super) fn describe_details_briefly(record: &Record) -> String {
@@ -159,6 +194,9 @@ pub(super) fn describe_record(record: &Record) -> String {
     }
     if let Some(changed_at) = record.changed_at {
         lines.push(format!("Password changed: {} (UTC)", date_utc(changed_at)));
+    }
+    if !record.history.is_empty() {
+        lines.push(format!("Previous passwords: {}", record.history.len()));
     }
     lines.join("\n")
 }

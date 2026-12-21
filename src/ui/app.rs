@@ -2,7 +2,8 @@ use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::index::{Kind, Record};
 use crate::app::keyring::{
     change_details, create_password, delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords,
-    has_custom_passwords, record_for, records, rename_and_replace, set_setting, PASSWORD_LENGTH_SETTING,
+    has_custom_passwords, previous_password, record_for, records, rename_and_replace, roll_back, set_setting,
+    PASSWORD_LENGTH_SETTING,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
@@ -45,6 +46,8 @@ pub enum Mode {
     AutoLock,
     /// Edit what is recorded about the entry being viewed (user name, address, tags, notes)
     Details,
+    /// The passwords the entry being viewed had before the current one
+    History,
 }
 
 /// The fields of the details form, in the order they are walked.
@@ -59,6 +62,8 @@ pub enum Pending {
     Delete(String),
     /// Replace the password of `from` with a newly generated one, under the name `to`
     Regenerate { from: String, to: String },
+    /// Make previous password `number` of this application its current one again
+    RollBack { name: String, number: usize },
 }
 
 /// Input field for forms. It may hold a password, so its text is wiped when it is cleared or
@@ -207,6 +212,8 @@ pub struct App {
     pub viewed_record: Option<Record>,
     /// The fields of the details form, in the order of [`DETAIL_FIELDS`]
     pub detail_inputs: [InputField; 4],
+    /// Selected previous password in the history screen: 0 is the most recent
+    pub selected_version: usize,
     /// Whether the password on screen (viewed or being typed) is shown instead of masked
     pub reveal: bool,
 }
@@ -238,6 +245,7 @@ impl App {
             viewed: None,
             viewed_record: None,
             detail_inputs: std::array::from_fn(|_| InputField::new()),
+            selected_version: 0,
             reveal: false,
         }
     }
@@ -346,6 +354,7 @@ impl App {
             Mode::Settings => self.handle_settings_key(key),
             Mode::AutoLock => self.handle_auto_lock_key(key),
             Mode::Details => self.handle_details_key(key),
+            Mode::History => self.handle_history_key(key),
         }
     }
 
@@ -355,8 +364,17 @@ impl App {
         self.status_message = match &pending {
             Pending::Delete(name) => format!("Delete '{}'? Its password cannot be recovered. Press y to confirm", name),
             Pending::Regenerate { from, .. } => {
-                format!("Generate a new password for '{}'? The current one will be lost. Press y to confirm", from)
+                format!(
+                    "Generate a new password for '{}'? The current one is kept as a previous password. \
+                     Press y to confirm",
+                    from
+                )
             }
+            Pending::RollBack { name, number } => format!(
+                "Bring back previous password {} of '{}'? The current one is kept as a previous password. \
+                 Press y to confirm",
+                number, name
+            ),
         };
         self.pending = Some(pending);
     }
@@ -385,6 +403,20 @@ impl App {
                         self.is_editing = false;
                         self.app_name_input.clear();
                         self.load_passwords_of(Kind::Auto);
+                    }
+                    Err(e) => self.status_message = format!("✗ Error: {}", e),
+                }
+            }
+            Pending::RollBack { name, number } => {
+                let rolled_back = roll_back(&name, number).and_then(|()| get_from_keyring(&name));
+                match rolled_back {
+                    Ok(password) => {
+                        // Back to the entry, which now has that password.
+                        self.viewed = Some(Zeroizing::new(password));
+                        self.viewed_record = record_for(&name).ok();
+                        self.reveal = false;
+                        self.mode = Mode::View;
+                        self.status_message = format!("✓ '{}' has its previous password {} again", name, number);
                     }
                     Err(e) => self.status_message = format!("✗ Error: {}", e),
                 }
@@ -726,6 +758,17 @@ impl App {
             KeyCode::Char('s') => {
                 self.reveal = !self.reveal;
             }
+            KeyCode::Char('h') => {
+                if let Some(record) = &self.viewed_record {
+                    if record.history.is_empty() {
+                        self.status_message = format!("'{}' has no previous passwords", record.name);
+                    } else {
+                        self.selected_version = 0;
+                        self.status_message.clear();
+                        self.mode = Mode::History;
+                    }
+                }
+            }
             KeyCode::Char('e') => {
                 if let Some(record) = &self.viewed_record {
                     let details = &record.details;
@@ -745,6 +788,42 @@ impl App {
                     self.viewed = Some(password);
                 }
             }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Handles keys in the history screen: the previous passwords of the entry being viewed
+    fn handle_history_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let Some((name, versions)) =
+            self.viewed_record.as_ref().map(|record| (record.name.clone(), record.history.len()))
+        else {
+            self.mode = Mode::List;
+            return Ok(());
+        };
+        // Number 1 is the most recent previous password, and the first row of the list.
+        let number = self.selected_version + 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.status_message.clear();
+                self.mode = Mode::View;
+            }
+            KeyCode::Up => self.selected_version = self.selected_version.saturating_sub(1),
+            KeyCode::Down => {
+                if number < versions {
+                    self.selected_version += 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('c') => {
+                self.status_message = match previous_password(&name, number) {
+                    Ok(password) => {
+                        let password = Zeroizing::new(password);
+                        format!("✓ Previous password {} of '{}'. {}", number, name, self.copy(&password))
+                    }
+                    Err(e) => format!("✗ Error: {}", e),
+                };
+            }
+            KeyCode::Char('r') => self.ask(Pending::RollBack { name, number }),
             _ => {}
         }
         Ok(())
@@ -1472,6 +1551,7 @@ mod tests {
             Mode::Settings,
             Mode::AutoLock,
             Mode::Details,
+            Mode::History,
         ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
@@ -1670,13 +1750,13 @@ mod tests {
     }
 
     #[test]
-    fn regenerating_asks_first_because_the_current_password_is_lost() {
+    fn regenerating_asks_first_and_keeps_the_password_it_replaces() {
         let mut app = app_with_three_entries(3); // Update Auto-generated Password
 
         press(&mut app, KeyCode::Enter); // select "generated"
         press(&mut app, KeyCode::Enter); // save
         assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE", "status: {}", app.status_message);
-        assert!(app.status_message.contains("will be lost"), "status: {}", app.status_message);
+        assert!(app.status_message.contains("Press y to confirm"), "status: {}", app.status_message);
 
         press(&mut app, KeyCode::Esc);
         assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
@@ -1684,6 +1764,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('y'));
         assert_ne!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
+        assert_eq!(previous_password("generated", 1).unwrap(), "ORIGINAL-IN-USE", "it can be brought back");
     }
 
     #[test]
@@ -2074,6 +2155,100 @@ mod tests {
 
         assert!(app.viewed_record.is_none());
         assert!(app.detail_inputs.iter().all(|input| input.value.is_empty()));
+    }
+
+    // --- Previous passwords -------------------------------------------------------------------
+
+    fn app_viewing_an_entry_replaced_twice() -> App {
+        crate::app::teststore::memory::fresh();
+        create_password("gmail", "first-password", Kind::Custom).unwrap();
+        crate::app::keyring::replace_password("gmail", "second-password", Kind::Custom).unwrap();
+        crate::app::keyring::replace_password("gmail", "third-password", Kind::Custom).unwrap();
+        let mut app = App::new();
+        app.selected_menu = 2;
+        press(&mut app, KeyCode::Enter); // the list
+        press(&mut app, KeyCode::Enter); // view "gmail"
+        app
+    }
+
+    #[test]
+    fn the_view_says_how_many_previous_passwords_an_entry_has() {
+        let app = app_viewing_an_entry_replaced_twice();
+
+        assert!(shows(&app, "Previous passwords: 2"));
+    }
+
+    #[test]
+    fn previous_passwords_are_listed_without_being_shown() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+
+        press(&mut app, KeyCode::Char('h'));
+
+        assert_eq!(app.mode, Mode::History);
+        assert!(shows(&app, "replaced"));
+        for password in ["first-password", "second-password", "third-password"] {
+            assert!(!shows(&app, password), "'{password}' is on the screen");
+        }
+    }
+
+    #[test]
+    fn a_previous_password_is_copied_from_the_history_without_being_shown() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+        press(&mut app, KeyCode::Char('h'));
+
+        press(&mut app, KeyCode::Down); // number 2, the older one
+        press(&mut app, KeyCode::Char('c'));
+
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("first-password"));
+        assert!(!shows(&app, "first-password"));
+    }
+
+    #[test]
+    fn rolling_back_from_the_history_asks_first_and_any_other_key_cancels() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+        press(&mut app, KeyCode::Char('h'));
+
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.pending.is_some(), "it waits for a confirmation");
+        press(&mut app, KeyCode::Char('n'));
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "third-password");
+    }
+
+    #[test]
+    fn rolling_back_once_confirmed_returns_to_the_entry_with_its_previous_password() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+        press(&mut app, KeyCode::Char('h'));
+
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "second-password");
+        assert_eq!(app.mode, Mode::View);
+        assert_eq!(app.viewed.as_ref().map(|password| password.as_str()), Some("second-password"));
+        assert!(shows(&app, "Previous passwords: 2"), "the replaced one is kept, the restored one is not");
+    }
+
+    #[test]
+    fn an_entry_whose_password_was_never_replaced_has_no_history_to_open() {
+        let mut app = app_with_bank_password(2);
+        press(&mut app, KeyCode::Enter); // view "bank"
+
+        press(&mut app, KeyCode::Char('h'));
+
+        assert_eq!(app.mode, Mode::View);
+        assert!(app.status_message.contains("no previous passwords"), "{}", app.status_message);
+    }
+
+    #[test]
+    fn leaving_the_history_returns_to_the_entry() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+        press(&mut app, KeyCode::Char('h'));
+
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(app.mode, Mode::View);
+        assert!(app.viewed.is_some(), "the entry is still open");
     }
 
     #[test]

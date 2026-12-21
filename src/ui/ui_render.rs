@@ -55,6 +55,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Mode::Settings => render_settings(f, chunks[1], app),
         Mode::AutoLock => render_auto_lock(f, chunks[1], app),
         Mode::Details => render_details(f, chunks[1], app),
+        Mode::History => render_history(f, chunks[1], app),
     }
 
     render_footer(f, chunks[2], app);
@@ -76,7 +77,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Create => "Enter: Create | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List => "↑↓: Navigate | Enter: View | c: Copy | r: Refresh | Esc: Back",
-        Mode::View => "s: Show/Hide | c: Copy | e: Edit details | Enter/Esc: Back",
+        Mode::View => "s: Show/Hide | c: Copy | e: Edit details | h: History | Enter/Esc: Back",
         Mode::UpdateAuto => "↑↓: Navigate | Enter: Select/Save | r: Refresh | Esc: Back",
         Mode::UpdateCustom => "↑↓: Navigate | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back",
         Mode::Delete => "↑↓: Navigate | Enter: Delete | r: Refresh | Esc: Back",
@@ -87,6 +88,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Settings => "Enter: Save | Esc: Cancel",
         Mode::AutoLock => "Enter: Save | Esc: Cancel",
         Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
+        Mode::History => "↑↓: Navigate | c/Enter: Copy | r: Roll back | Esc: Back",
     };
 
     let footer = Paragraph::new(help_text)
@@ -481,7 +483,66 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
     }
     let date = |seconds: Option<u64>| seconds.map_or("unknown".to_string(), date_utc);
     lines.push(format!("Created: {}   Password changed: {}   (UTC)", date(record.created_at), date(record.changed_at)));
+    if !record.history.is_empty() {
+        lines.push(format!("Previous passwords: {}   (h: open the history)", record.history.len()));
+    }
     lines.join("\n")
+}
+
+/// Renders the previous passwords of the entry being viewed: when each was replaced, never
+/// the passwords themselves.
+fn render_history(f: &mut Frame, area: Rect, app: &App) {
+    let Some(record) = &app.viewed_record else {
+        return;
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(4)])
+        .margin(1)
+        .split(area);
+
+    // The most recent first, which is how they are numbered.
+    let items: Vec<ListItem> = record
+        .history
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(row, version)| {
+            let style = if row == app.selected_version {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let kind = match version.kind {
+                crate::app::index::Kind::Auto => "generated",
+                crate::app::index::Kind::Custom => "custom",
+                crate::app::index::Kind::Temporary => "temporary",
+            };
+            let text =
+                format!("  {}  replaced {} (UTC)  {}  {}", row + 1, date_utc(version.replaced_at), kind, PASSWORD_MASK);
+            ListItem::new(text).style(style)
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .title(format!("Previous passwords of '{}'", record.name))
+            .borders(Borders::ALL)
+            .style(Style::default().fg(Color::White)),
+    );
+    f.render_widget(list, chunks[0]);
+
+    let (text, color) = if app.status_message.is_empty() {
+        ("c or Enter copies the selected one; r brings it back as the current password.".to_string(), Color::Gray)
+    } else if app.status_message.starts_with('✓') {
+        (app.status_message.clone(), Color::Green)
+    } else {
+        (app.status_message.clone(), Color::Yellow)
+    };
+    let info = Paragraph::new(text)
+        .style(Style::default().fg(color))
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[1]);
 }
 
 /// A field of the details form as it is drawn: a line break in the notes is shown as a mark,

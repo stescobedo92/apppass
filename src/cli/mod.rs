@@ -6,7 +6,10 @@ mod output;
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{adopt, change_details, diagnose, list_applications, record_for, repair, Health};
+use crate::app::keyring::{
+    adopt, change_details, diagnose, history_of, list_applications, previous_password, record_for, repair, roll_back,
+    Health,
+};
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::otp::generate_otp;
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
@@ -16,8 +19,8 @@ use crate::app::password::{
 };
 use crate::app::transfer::{export_passwords, import_passwords, plan_import, OnConflict};
 use output::{
-    at_a_terminal, describe_details_briefly, describe_export, describe_import, describe_kind, describe_record,
-    read_new_password, Delivery, PLAIN_TEXT_WARNING,
+    at_a_terminal, describe_details_briefly, describe_export, describe_history, describe_import, describe_kind,
+    describe_record, read_new_password, Delivery, PLAIN_TEXT_WARNING,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -49,7 +52,7 @@ pub fn run() -> i32 {
 }
 
 /// Arguments that read or modify the vault.
-const VAULT_ACTIONS: [&str; 14] = [
+const VAULT_ACTIONS: [&str; 16] = [
     "app",
     "list",
     "get",
@@ -64,7 +67,30 @@ const VAULT_ACTIONS: [&str; 14] = [
     "adopt",
     "edit",
     "info",
+    "history",
+    "rollback",
 ];
+
+/// The previous password asked for with `--previous`, counting from 1 for the most recent.
+/// It is an error without one of the commands that use it.
+fn previous_requested(arguments: &clap::ArgMatches) -> AppResult<Option<usize>> {
+    let Some(text) = arguments.get_one::<String>("previous") else {
+        return Ok(None);
+    };
+    if arguments.get_one::<String>("get").is_none() && arguments.get_one::<String>("rollback").is_none() {
+        return Err(AppError::InvalidInput(
+            "--previous says which previous password to use: add --get to read it or --rollback to bring it back"
+                .to_string(),
+        ));
+    }
+    match text.parse::<usize>() {
+        Ok(number) if number > 0 => Ok(Some(number)),
+        _ => Err(AppError::InvalidInput(format!(
+            "'{}' is not the number of a previous password: use 1 for the most recent one",
+            printable(text)
+        ))),
+    }
+}
 
 /// Actions that create or change one application, which is the one that `--username`, `--url`,
 /// `--notes` and `--tags` describe.
@@ -206,7 +232,7 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
         return Ok(());
     }
 
-    let (mut missing, mut unreadable, mut weak) = (0, 0, 0);
+    let (mut missing, mut unreadable, mut weak, mut recoverable) = (0, 0, 0, 0);
     for (name, health) in &report {
         match health {
             Health::Ok => println!("  ok          {}", printable(name)),
@@ -217,6 +243,17 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
             Health::Missing => {
                 missing += 1;
                 println!("  missing     {}  (listed, but no password is stored)", printable(name));
+            }
+            Health::Recoverable(previous) => {
+                missing += 1;
+                recoverable += 1;
+                println!(
+                    "  missing     {}  (no password is stored, but {} previous {} kept: \
+                     `apppass --rollback NAME` brings the most recent back)",
+                    printable(name),
+                    previous,
+                    if *previous == 1 { "password is" } else { "passwords are" }
+                );
             }
             Health::Unreadable(error) => {
                 unreadable += 1;
@@ -235,8 +272,11 @@ fn run_doctor(repair_requested: bool) -> AppResult<()> {
     if weak > 0 {
         println!("Replace each weak password with `apppass --update <name>` and change it on the site.");
     }
-    if missing > 0 {
-        println!("Run `apppass --doctor --repair` to remove the missing ones from the list.");
+    if missing > recoverable {
+        println!("Run `apppass --doctor --repair` to remove from the list the ones that nothing can bring back.");
+    }
+    if recoverable > 0 {
+        println!("An entry with previous passwords is never removed by --repair: roll it back, or delete it.");
     }
     if weak + missing + unreadable > 0 {
         return Err(AppError::Inconsistent(format!(
@@ -261,6 +301,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     let delivery = Delivery::from(apppass)?;
     // Checked before anything is created, so that a detail that is not valid creates nothing.
     let details = details_requested(apppass)?;
+    let previous = previous_requested(apppass)?;
 
     if let Some(name) = apppass.get_one::<String>("app") {
         let password = generate_save_safety_password(name, length)?;
@@ -291,8 +332,24 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("get") {
-        let password = get_password_for_specify_app(name)?;
+        let password = match previous {
+            Some(number) => previous_password(name, number)?,
+            None => get_password_for_specify_app(name)?,
+        };
         delivery.requested(name, &password)?;
+    }
+
+    if let Some(name) = apppass.get_one::<String>("history") {
+        println!("{}", describe_history(name, &history_of(name)?));
+    }
+
+    if let Some(name) = apppass.get_one::<String>("rollback") {
+        roll_back(name, previous.unwrap_or(1))?;
+        println!(
+            "'{}' has a previous password again. The one it replaced is kept: \
+             `apppass --rollback NAME` with the same name undoes this.",
+            printable(name)
+        );
     }
 
     if let Some(name) = apppass.get_one::<String>("delete") {

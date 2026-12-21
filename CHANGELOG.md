@@ -60,6 +60,9 @@ changes how passwords are entered and shown, which is why it is a new major vers
   (`application,password,username,url,notes,tags`); files with only the first two columns are
   still imported.
 - Every entry records when it was created and when its password was last set.
+- Replacing a password keeps the previous one (the last five): `--history` lists them,
+  `--get <app> --previous <n>` reads one and `--rollback` makes one current again. In the
+  interactive interface, `h` on an open entry.
 - `--doctor` checks that every listed application still has its password, `--repair` fixes the
   list, and `--adopt` lists a password that is in the store but not in the list.
 - `--dry-run` for imports.

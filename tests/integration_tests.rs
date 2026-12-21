@@ -99,6 +99,12 @@ impl Sandbox {
         child.wait_with_output().unwrap()
     }
 
+    /// Removes a credential straight from the store, behind the back of apppass.
+    fn remove_directly(&self, service: &str, user: &str) {
+        let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+        std::fs::remove_file(self.dir.join("store").join(format!("{}.{}", hex(service), hex(user)))).unwrap();
+    }
+
     /// Writes a credential straight into the store, the way another program (or apppass 1.x)
     /// would have left it. The test store keeps one file per credential, named after the
     /// service and the user in hexadecimal.
@@ -1300,6 +1306,143 @@ fn a_file_with_details_that_are_not_valid_imports_nothing_and_names_the_line() {
     assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
     assert!(stderr_of(&output).contains("line 3"), "{}", stderr_of(&output));
     assert_eq!(sandbox.password_of("fine"), None, "nothing was imported");
+}
+
+// --- Previous passwords: a replaced password can be read and brought back -----------------
+
+/// Creates "gmail" and regenerates its password once. Returns the first and the second.
+fn gmail_with_one_previous_password(sandbox: &Sandbox) -> (String, String) {
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let first = sandbox.password_of("gmail").unwrap();
+    assert!(sandbox.run(&["--update", "gmail"]).status.success());
+    let second = sandbox.password_of("gmail").unwrap();
+    assert_ne!(first, second);
+    (first, second)
+}
+
+#[test]
+fn history_lists_the_previous_passwords_without_showing_them() {
+    let sandbox = Sandbox::new();
+    let (first, second) = gmail_with_one_previous_password(&sandbox);
+
+    let output = sandbox.run(&["--history", "gmail"]);
+
+    let history = stdout_of(&output);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(history.contains("  1  ") && history.contains("replaced 20"), "{history}");
+    assert!(!history.contains(&first) && !history.contains(&second), "{history}");
+    assert!(sandbox.stdout(&["--info", "gmail"]).contains("Previous passwords: 1"));
+}
+
+#[test]
+fn an_entry_whose_password_was_never_replaced_has_no_history() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let output = sandbox.run(&["--history", "gmail"]);
+
+    assert!(output.status.success());
+    assert!(stdout_of(&output).contains("no previous passwords"), "{}", stdout_of(&output));
+}
+
+#[test]
+fn a_previous_password_is_read_by_its_number() {
+    let sandbox = Sandbox::new();
+    let (first, _) = gmail_with_one_previous_password(&sandbox);
+
+    let output = sandbox.run(&["--get", "gmail", "--previous", "1"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert_eq!(stdout_of(&output).trim_end(), first);
+}
+
+#[test]
+fn rolling_back_brings_the_previous_password_back_and_can_itself_be_undone() {
+    let sandbox = Sandbox::new();
+    let (first, second) = gmail_with_one_previous_password(&sandbox);
+
+    let rolled_back = sandbox.run(&["--rollback", "gmail"]);
+    assert!(rolled_back.status.success(), "stderr={}", stderr_of(&rolled_back));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(first.as_str()));
+    assert!(!stdout_of(&rolled_back).contains(&first), "the password itself is not printed");
+
+    assert!(sandbox.run(&["--rollback", "gmail", "--previous", "1"]).status.success());
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(second.as_str()));
+}
+
+#[test]
+fn a_previous_password_that_does_not_exist_is_refused() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "fresh"]).status.success());
+    gmail_with_one_previous_password(&sandbox);
+
+    for arguments in [
+        vec!["--previous", "1"],                   // nothing to apply it to
+        vec!["--get", "gmail", "--previous", "2"], // there is only one
+        vec!["--get", "gmail", "--previous", "0"],
+        vec!["--get", "gmail", "--previous", "last"],
+        vec!["--rollback", "fresh"], // nothing to go back to
+    ] {
+        let output = sandbox.run(&arguments);
+        assert_eq!(output.status.code(), Some(5), "{arguments:?}: stderr={}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.run(&["--history", "nope"]).status.code(), Some(3));
+    assert_eq!(sandbox.run(&["--rollback", "nope"]).status.code(), Some(3));
+}
+
+#[test]
+fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() {
+    let sandbox = Sandbox::new();
+    let (first, _) = gmail_with_one_previous_password(&sandbox);
+    sandbox.remove_directly("apppass", "gmail");
+
+    let report = sandbox.run(&["--doctor", "--repair"]);
+
+    assert_eq!(report.status.code(), Some(1), "the vault still needs attention");
+    assert!(stdout_of(&report).contains("apppass --rollback"), "it says how to recover it:\n{}", stdout_of(&report));
+    assert_eq!(sandbox.stdout(&["--list"]).trim_end(), "gmail", "it is still listed");
+
+    assert!(sandbox.run(&["--rollback", "gmail"]).status.success());
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(first.as_str()));
+    assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
+}
+
+// --- A command that apppass suggests is safe to copy and paste -----------------------------
+
+/// The part of `text` between backticks that mentions `needle`, if there is one. That is
+/// how apppass writes the commands it suggests.
+fn suggested_command_with<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
+    text.split('`').skip(1).step_by(2).find(|command| command.contains(needle))
+}
+
+#[test]
+fn a_suggested_command_never_contains_a_name_taken_from_the_vault() {
+    // A name can hold anything a shell would act on, and it can arrive in an imported file.
+    // Pasting a suggestion that included it would run whatever the name says.
+    let sandbox = Sandbox::new();
+    let hostile = "$(reboot); echo x";
+    assert!(sandbox.run(&["--app", hostile]).status.success());
+    assert!(sandbox.run(&["--update", hostile]).status.success());
+    sandbox.store_directly("apppass", "$(reboot) unlisted", "a password that nothing lists");
+
+    let mut printed = String::new();
+    for arguments in [
+        vec!["--history", hostile],
+        vec!["--rollback", hostile],
+        vec!["--info", hostile],
+        vec!["--app", "$(reboot) unlisted"], // refused: it is in the store but not listed
+    ] {
+        let output = sandbox.run(&arguments);
+        printed.push_str(&stdout_of(&output));
+        printed.push_str(&stderr_of(&output));
+    }
+    sandbox.remove_directly("apppass", hostile);
+    let doctor = sandbox.run(&["--doctor"]);
+    printed.push_str(&stdout_of(&doctor));
+    printed.push_str(&stderr_of(&doctor));
+
+    assert!(printed.contains("apppass --rollback") && printed.contains("apppass --adopt"), "{printed}");
+    assert_eq!(suggested_command_with(&printed, "reboot"), None, "in:\n{printed}");
 }
 
 // --- The console menu duplicated the terminal interface and was retired --------------------

@@ -83,6 +83,7 @@ pub mod memory {
         static SECRETS: RefCell<BTreeMap<(String, String), Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
         static BLOB_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static DENY_READS_OF: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
+        static DENY_DELETES_OF: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Empties this thread's store and clears every emulated condition.
@@ -91,6 +92,18 @@ pub mod memory {
         SECRETS.with(|s| s.borrow_mut().clear());
         BLOB_LIMIT.with(|l| l.set(None));
         DENY_READS_OF.with(|d| *d.borrow_mut() = None);
+        DENY_DELETES_OF.with(|d| *d.borrow_mut() = None);
+    }
+
+    /// Makes every deletion under `service` fail with `NoStorageAccess`, leaving the entry
+    /// where it is: a store that became unavailable between two steps of an operation.
+    pub fn deny_deletes_of(service: &str) {
+        DENY_DELETES_OF.with(|d| *d.borrow_mut() = Some(service.to_string()));
+    }
+
+    /// Deletions work again.
+    pub fn allow_deletes() {
+        DENY_DELETES_OF.with(|d| *d.borrow_mut() = None);
     }
 
     /// Rejects secrets larger than `limit` bytes in UTF-16, like the Windows backend does.
@@ -152,6 +165,9 @@ pub mod memory {
         }
 
         fn delete_credential(&self) -> Result<()> {
+            if DENY_DELETES_OF.with(|d| d.borrow().as_deref() == Some(self.service.as_str())) {
+                return Err(Error::NoStorageAccess("test store: deleting is denied".into()));
+            }
             SECRETS.with(|s| s.borrow_mut().remove(&self.key())).map(|_| ()).ok_or(Error::NoEntry)
         }
 

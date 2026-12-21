@@ -6,9 +6,15 @@
 
 use crate::app::details::{Details, DetailsChange};
 use crate::app::error::{AppError, AppResult};
-use crate::app::index::{self, Kind, Record};
-use crate::app::{names, store, META_SERVICE, SECRET_SERVICE};
+use crate::app::index::{self, Kind, Record, Version};
+use crate::app::{names, store, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE};
 use keyring::Error as KeyringError;
+use std::cell::RefCell;
+use zeroize::Zeroizing;
+
+/// How many previous passwords are kept for each application. The oldest is dropped when a
+/// replacement would exceed it.
+pub const HISTORY_LIMIT: usize = 5;
 
 /// Key of the default password length among the settings.
 pub const PASSWORD_LENGTH_SETTING: &str = "password_length";
@@ -104,7 +110,8 @@ fn write_secret(name: &str, password: &str) -> AppResult<()> {
 /// [`AppError::NotFound`] if the application has no password (or only an expired one).
 pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
     check(name, password)?;
-    index::update_then(
+    let retired = RefCell::new(Retired::default());
+    let outcome = index::update_then(
         |index| {
             let existing = index.get(name).cloned();
             let alive = match &existing {
@@ -114,17 +121,203 @@ pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()>
             if !alive {
                 return Err(AppError::NotFound(name.to_string()));
             }
-            // What was recorded about the application stays: only its password is new.
-            index.upsert(Record {
-                kind,
-                expires_at: None,
-                changed_at: Some(now()),
-                ..existing.unwrap_or_else(|| Record::new(name, kind))
-            });
+            // What was recorded about the application stays: only its password is new, and
+            // the one it replaces becomes a previous version.
+            let mut record = existing.unwrap_or_else(|| Record::new(name, kind));
+            *retired.borrow_mut() = retire_current(&mut record, name, password)?;
+            index.upsert(Record { kind, expires_at: None, changed_at: Some(now()), ..record });
             Ok(())
         },
-        || write_secret(name, password),
-    )
+        || retired.borrow_mut().around(|| write_secret(name, password)),
+    );
+    retired.into_inner().settle(name, name, outcome)
+}
+
+/// What replacing a password has to do in the credential store besides writing the new one.
+///
+/// The credential store cannot be enumerated: a previous password that nothing lists could
+/// never be found or removed again. So one rule holds through every failure: a previous
+/// password stops being listed only after it is really gone from the store.
+#[derive(Default)]
+struct Retired {
+    /// The password that is being replaced, as the previous version it becomes.
+    kept: Option<(Version, Zeroizing<String>)>,
+    /// Whether the copy in `kept` was written and could then not be removed again.
+    stranded: bool,
+    /// Whether the history now holds more versions than [`HISTORY_LIMIT`].
+    over_the_limit: bool,
+}
+
+impl Retired {
+    /// Stores the replaced password as a previous version and runs `write`, which stores the
+    /// new one. If `write` fails, the copy just made is removed again, because the index is
+    /// about to be put back as it was and would not list it.
+    fn around(&mut self, write: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
+        if let Some((version, password)) = &self.kept {
+            write_previous(&version.id, password)?;
+        }
+        let written = write();
+        if let (Err(_), Some((version, _))) = (&written, &self.kept) {
+            self.stranded = delete_previous(&version.id).is_err();
+        }
+        written
+    }
+
+    /// Finishes a replacement whose result is `outcome`, with the lock released.
+    ///
+    /// After a failure, `listed_as` is the name under which the entry is still listed, and a
+    /// copy that could not be removed is listed there as a previous password. After a
+    /// success, `now_listed_as` is the name the entry has, and the versions beyond the limit
+    /// are dropped from it.
+    fn settle(self, listed_as: &str, now_listed_as: &str, outcome: AppResult<()>) -> AppResult<()> {
+        match (&outcome, self.kept) {
+            (Err(_), Some((version, _))) if self.stranded => {
+                // Best effort: if the index cannot be written either, there is nothing left
+                // to try, and the failure of the update is what gets reported.
+                let _ = index::update(|index| {
+                    if let Some(mut record) = index.get(listed_as).cloned() {
+                        record.history.push(version);
+                        index.upsert(record);
+                    }
+                    Ok(())
+                });
+            }
+            (Ok(()), _) if self.over_the_limit => trim_history(now_listed_as),
+            _ => {}
+        }
+        outcome
+    }
+}
+
+/// Drops the oldest previous passwords of `name` beyond [`HISTORY_LIMIT`].
+///
+/// Each is removed from the store first and from the list only then. One that cannot be
+/// removed stays listed, where the next replacement finds it and tries again.
+fn trim_history(name: &str) {
+    // A failure to save leaves the versions listed, which is the safe state.
+    let _ = index::update(|index| {
+        let Some(mut record) = index.get(name).cloned() else {
+            return Ok(());
+        };
+        while record.history.len() > HISTORY_LIMIT && delete_previous(&record.history[0].id).is_ok() {
+            record.history.remove(0);
+        }
+        index.upsert(record);
+        Ok(())
+    });
+}
+
+/// Notes in `record` that its password, stored under `stored_under`, is about to be replaced
+/// by `new_password`: the current one becomes the most recent previous version. Call it
+/// before changing the kind of the record. Temporary passwords keep no history.
+fn retire_current(record: &mut Record, stored_under: &str, new_password: &str) -> AppResult<Retired> {
+    let mut retired = Retired::default();
+    if record.kind == Kind::Temporary {
+        return Ok(retired);
+    }
+    let Some(current) = read_secret(stored_under)?.map(Zeroizing::new) else {
+        return Ok(retired);
+    };
+    if current.as_str() == new_password {
+        return Ok(retired);
+    }
+    let version = Version { id: crate::app::password::random_alphanumeric(24), kind: record.kind, replaced_at: now() };
+    record.history.push(version.clone());
+    // The versions beyond the limit are dropped once the new password is in place.
+    retired.over_the_limit = record.history.len() > HISTORY_LIMIT;
+    retired.kept = Some((version, current));
+    Ok(retired)
+}
+
+fn previous(id: &str) -> AppResult<keyring::Entry> {
+    store::entry(HISTORY_SERVICE, id).map_err(AppError::Store)
+}
+
+/// The previous password kept under `id`. `None` if the store has nothing there.
+fn read_previous(id: &str) -> AppResult<Option<String>> {
+    match previous(id)?.get_password() {
+        Ok(password) => Ok(Some(password)),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+fn write_previous(id: &str, password: &str) -> AppResult<()> {
+    previous(id)?.set_password(password).map_err(AppError::Store)
+}
+
+fn delete_previous(id: &str) -> AppResult<()> {
+    match previous(id)?.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+        Err(error) => Err(AppError::Store(error)),
+    }
+}
+
+/// The passwords `name` had before the current one, the most recent first: the first is
+/// number 1 for [`previous_password`] and [`roll_back`]. The passwords are not read.
+///
+/// # Errors
+///
+/// Those of [`record_for`].
+pub fn history_of(name: &str) -> AppResult<Vec<Version>> {
+    let mut versions = record_for(name)?.history;
+    versions.reverse();
+    Ok(versions)
+}
+
+/// Previous version `number` of `record`, counting from 1 for the most recent.
+fn nth_previous(record: &Record, number: usize) -> AppResult<&Version> {
+    let kept = record.history.len();
+    kept.checked_sub(number).filter(|_| number > 0).and_then(|at| record.history.get(at)).ok_or_else(|| {
+        let name = crate::app::display::printable(&record.name);
+        AppError::InvalidInput(match kept {
+            0 => format!("'{name}' has no previous passwords"),
+            1 => format!("'{name}' has 1 previous password: there is no number {number}"),
+            kept => format!(
+                "'{name}' has {kept} previous passwords, numbered from 1 (the most recent): there is no number {number}"
+            ),
+        })
+    })
+}
+
+/// Previous password `number` of `name`, counting from 1 for the most recent.
+///
+/// # Errors
+///
+/// Those of [`record_for`]; [`AppError::InvalidInput`] if there is no such version;
+/// [`AppError::Inconsistent`] if it is listed but no longer in the credential store.
+pub fn previous_password(name: &str, number: usize) -> AppResult<String> {
+    let record = record_for(name)?;
+    let version = nth_previous(&record, number)?;
+    read_previous(&version.id)?.ok_or_else(|| {
+        AppError::Inconsistent(format!(
+            "previous password {number} of '{}' is listed but is no longer in the credential store",
+            crate::app::display::printable(name)
+        ))
+    })
+}
+
+/// Makes previous password `number` of `name` its current password again, as the kind of
+/// password it was. The password it replaces becomes the most recent previous version, so a
+/// roll-back can itself be rolled back.
+///
+/// # Errors
+///
+/// Those of [`previous_password`] and of [`replace_password`].
+pub fn roll_back(name: &str, number: usize) -> AppResult<()> {
+    let version = nth_previous(&record_for(name)?, number)?.clone();
+    let password = Zeroizing::new(previous_password(name, number)?);
+    replace_password(name, &password, version.kind)?;
+
+    // The version that is in use again is no longer a previous one. It leaves the store
+    // first: if that fails it stays listed, as a previous password equal to the current one.
+    index::update(|index| {
+        let mut record = listed(index, name)?;
+        delete_previous(&version.id)?;
+        record.history.retain(|kept| kept.id != version.id);
+        index.upsert(record);
+        Ok(())
+    })
 }
 
 /// Moves the password of `old` to the name `new` and sets it to `password`, as a permanent
@@ -143,9 +336,10 @@ pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> A
         return replace_password(old, password, kind);
     }
     check(new, password)?;
-    index::update_then(
+    let retired = RefCell::new(Retired::default());
+    let outcome = index::update_then(
         |index| {
-            let Some(moved) = index.get(old).filter(|existing| !existing.is_expired(now())).cloned() else {
+            let Some(mut moved) = index.get(old).filter(|existing| !existing.is_expired(now())).cloned() else {
                 return Err(AppError::NotFound(old.to_string()));
             };
             match index.get(new) {
@@ -153,19 +347,23 @@ pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> A
                 None if read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
                 _ => {}
             }
+            *retired.borrow_mut() = retire_current(&mut moved, old, password)?;
             index.remove(old);
             index.upsert(Record { name: new.to_string(), kind, expires_at: None, changed_at: Some(now()), ..moved });
             Ok(())
         },
         || {
-            write_secret(new, password)?;
-            // The new name is complete. Whatever happens now, the password is not lost.
-            match secret(old)?.delete_credential() {
-                Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-                Err(error) => Err(AppError::Store(error)),
-            }
+            retired.borrow_mut().around(|| {
+                write_secret(new, password)?;
+                // The new name is complete. Whatever happens now, the password is not lost.
+                match secret(old)?.delete_credential() {
+                    Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+                    Err(error) => Err(AppError::Store(error)),
+                }
+            })
         },
-    )
+    );
+    retired.into_inner().settle(old, new, outcome)
 }
 
 fn check(name: &str, password: &str) -> AppResult<()> {
@@ -210,21 +408,22 @@ fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppRe
     // The index is loaded, and a 1.x vault migrated, before the password is written.
     // Written the other way round, a first password stored for an application called like
     // the old index would be mistaken for old bookkeeping.
-    index::update_then(
+    let retired = RefCell::new(Retired::default());
+    let outcome = index::update_then(
         |index| {
             let at = now();
             // An entry that is still alive keeps what was recorded about it.
             let kept = index.get(name).filter(|existing| !existing.is_expired(at)).cloned();
-            index.upsert(Record {
-                kind,
-                expires_at,
-                changed_at: Some(at),
-                ..kept.unwrap_or_else(|| Record { created_at: Some(at), ..Record::new(name, kind) })
-            });
+            let mut record = kept.unwrap_or_else(|| Record { created_at: Some(at), ..Record::new(name, kind) });
+            if expires_at.is_none() {
+                *retired.borrow_mut() = retire_current(&mut record, name, password)?;
+            }
+            index.upsert(Record { kind, expires_at, changed_at: Some(at), ..record });
             Ok(())
         },
-        || write_secret(name, password),
-    )
+        || retired.borrow_mut().around(|| write_secret(name, password)),
+    );
+    retired.into_inner().settle(name, name, outcome)
 }
 
 /// What the vault records about `name`.
@@ -294,6 +493,11 @@ pub fn get_from_keyring(name: &str) -> AppResult<String> {
 /// [`AppError::NotFound`] if the vault has neither a password nor a record for `name`.
 pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     let (had_password, had_record) = index::update(|index| {
+        // Its previous passwords go first, while the record still lists them: if one cannot
+        // be removed, the deletion fails with everything still listed and can be tried again.
+        for version in index.get(name).iter().flat_map(|record| &record.history) {
+            delete_previous(&version.id)?;
+        }
         let had_password = match secret(name)?.delete_credential() {
             Ok(()) => true,
             Err(KeyringError::NoEntry) => false,
@@ -361,6 +565,9 @@ pub enum Health {
     Weak(String),
     /// The store answered that there is no password under this name.
     Missing,
+    /// As [`Health::Missing`], but the entry still has this many previous passwords, so
+    /// `roll_back` can bring it back.
+    Recoverable(usize),
     /// The store could not be read, so nothing is known about this entry.
     Unreadable(AppError),
 }
@@ -375,6 +582,7 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
                     "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
                 ),
                 Ok(Some(_)) => Health::Ok,
+                Ok(None) if !record.history.is_empty() => Health::Recoverable(record.history.len()),
                 Ok(None) => Health::Missing,
                 Err(error) => Health::Unreadable(error),
             };
@@ -384,7 +592,10 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
 }
 
 /// Removes from the index the applications whose password is confirmed to be absent, and
-/// returns their names. Entries that merely could not be read are left untouched.
+/// returns their names. Entries that merely could not be read are left untouched, and so are
+/// those that still have previous passwords ([`Health::Recoverable`]): removing the record
+/// would leave those passwords in the store with nothing listing them, and they are also
+/// what can bring the entry back.
 pub fn repair() -> AppResult<Vec<String>> {
     let missing: Vec<String> =
         diagnose()?.into_iter().filter(|(_, health)| matches!(health, Health::Missing)).map(|(name, _)| name).collect();
@@ -1159,5 +1370,266 @@ mod tests {
         adopt("old").unwrap();
 
         assert_eq!(stored("old"), Record::new("old", Kind::Custom), "when it was made is not known");
+    }
+
+    // --- Previous passwords -------------------------------------------------------------------
+
+    use crate::app::HISTORY_SERVICE;
+
+    /// Creates `name` and replaces its password once for every other value given.
+    fn entry_with_passwords(name: &str, passwords: &[&str]) {
+        create_password(name, passwords[0], Kind::Custom).unwrap();
+        for password in &passwords[1..] {
+            replace_password(name, password, Kind::Custom).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacing_a_password_keeps_the_previous_one() {
+        fresh_store();
+        create_password("gmail", "first", Kind::Custom).unwrap();
+        let before = now();
+
+        replace_password("gmail", "second", Kind::Auto).unwrap();
+
+        let versions = history_of("gmail").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].kind, Kind::Custom, "the kind the replaced password had");
+        assert!(versions[0].replaced_at >= before);
+        assert_eq!(previous_password("gmail", 1).unwrap(), "first");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "second");
+    }
+
+    #[test]
+    fn previous_passwords_are_numbered_from_the_most_recent() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second", "third"]);
+
+        assert_eq!(previous_password("gmail", 1).unwrap(), "second");
+        assert_eq!(previous_password("gmail", 2).unwrap(), "first");
+    }
+
+    #[test]
+    fn only_the_most_recent_previous_passwords_are_kept() {
+        fresh_store();
+        let passwords: Vec<String> = (0..HISTORY_LIMIT + 4).map(|n| format!("password-{n}")).collect();
+        entry_with_passwords("gmail", &passwords.iter().map(String::as_str).collect::<Vec<_>>());
+
+        assert_eq!(history_of("gmail").unwrap().len(), HISTORY_LIMIT);
+        assert_eq!(previous_password("gmail", 1).unwrap(), format!("password-{}", HISTORY_LIMIT + 2));
+        assert_eq!(previous_password("gmail", HISTORY_LIMIT).unwrap(), "password-3", "the oldest one kept");
+        assert_eq!(memory::users_of(HISTORY_SERVICE).len(), HISTORY_LIMIT, "the dropped ones left the store");
+    }
+
+    #[test]
+    fn setting_the_same_password_again_adds_no_version() {
+        fresh_store();
+        entry_with_passwords("gmail", &["same", "same"]);
+
+        assert!(history_of("gmail").unwrap().is_empty());
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn saving_over_an_entry_keeps_the_previous_password_too() {
+        fresh_store();
+        create_password("gmail", "first", Kind::Custom).unwrap();
+
+        save_password("gmail", "second", Kind::Custom).unwrap();
+
+        assert_eq!(previous_password("gmail", 1).unwrap(), "first");
+    }
+
+    #[test]
+    fn previous_passwords_follow_a_rename() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+
+        rename_and_replace("gmail", "google", "third", Kind::Custom).unwrap();
+
+        assert_eq!(previous_password("google", 1).unwrap(), "second");
+        assert_eq!(previous_password("google", 2).unwrap(), "first");
+        assert!(matches!(history_of("gmail"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn previous_passwords_live_apart_from_the_passwords_in_use() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+
+        assert_eq!(memory::users_of(SECRET_SERVICE), ["gmail"]);
+        let kept = memory::users_of(HISTORY_SERVICE);
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].contains("gmail"), "the key is not made from the name: {kept:?}");
+    }
+
+    #[test]
+    fn deleting_an_entry_deletes_its_previous_passwords() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second", "third"]);
+
+        delete_from_keyring("gmail").unwrap();
+
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn a_temporary_password_keeps_no_history() {
+        fresh_store();
+        create_temporary("vpn", "first", now() + 60).unwrap();
+
+        create_temporary("vpn", "second", now() + 60).unwrap();
+
+        assert!(history_of("vpn").unwrap().is_empty());
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn asking_for_a_version_that_does_not_exist_is_refused() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+
+        assert!(matches!(previous_password("gmail", 2), Err(AppError::InvalidInput(_))));
+        assert!(matches!(previous_password("gmail", 0), Err(AppError::InvalidInput(_))));
+        assert!(matches!(previous_password("nope", 1), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn rolling_back_makes_a_previous_password_the_current_one() {
+        fresh_store();
+        create_password("gmail", "first", Kind::Auto).unwrap();
+        replace_password("gmail", "second", Kind::Custom).unwrap();
+        replace_password("gmail", "third", Kind::Custom).unwrap();
+
+        roll_back("gmail", 2).unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "first");
+        assert_eq!(stored("gmail").kind, Kind::Auto, "it is again the kind of password it was");
+        assert_eq!(previous_password("gmail", 1).unwrap(), "third", "what it replaced can be rolled back to");
+        assert_eq!(previous_password("gmail", 2).unwrap(), "second");
+        assert_eq!(history_of("gmail").unwrap().len(), 2, "the version in use is not also a previous one");
+    }
+
+    #[test]
+    fn a_replacement_the_store_rejects_leaves_no_previous_version_behind() {
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+
+        let result = replace_password("gmail", &"x".repeat(2000), Kind::Auto);
+
+        assert!(matches!(result, Err(AppError::Store(_))), "got {result:?}");
+        assert!(history_of("gmail").unwrap().is_empty());
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty(), "no copy of the password is left unreferenced");
+    }
+
+    #[test]
+    fn a_previous_password_missing_from_the_store_is_reported_as_such() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        let key = memory::users_of(HISTORY_SERVICE).remove(0);
+        store::entry(HISTORY_SERVICE, &key).unwrap().delete_credential().unwrap();
+
+        assert!(matches!(previous_password("gmail", 1), Err(AppError::Inconsistent(_))));
+    }
+
+    // --- A previous password is never left in the store with nothing listing it -------------
+    //
+    // The store cannot be enumerated: a copy that nothing lists could never be found or
+    // removed again. Whatever fails, a previous password stays listed until it is really gone.
+
+    /// How many previous passwords the store holds, and how many `name` lists.
+    fn kept_and_listed(name: &str) -> (usize, usize) {
+        (memory::users_of(HISTORY_SERVICE).len(), history_of(name).unwrap().len())
+    }
+
+    #[test]
+    fn an_entry_whose_previous_passwords_cannot_be_removed_is_not_forgotten() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        memory::deny_deletes_of(HISTORY_SERVICE);
+
+        let outcome = delete_from_keyring("gmail");
+
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        assert_eq!(names(), ["gmail"], "it stays listed, so that deleting can be tried again");
+        assert_eq!(kept_and_listed("gmail"), (1, 1));
+
+        memory::allow_deletes();
+        delete_from_keyring("gmail").unwrap();
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_dropped_from_a_full_history_stays_listed() {
+        fresh_store();
+        let passwords: Vec<String> = (0..=HISTORY_LIMIT).map(|n| format!("password-{n}")).collect();
+        entry_with_passwords("gmail", &passwords.iter().map(String::as_str).collect::<Vec<_>>());
+        let current = get_from_keyring("gmail").unwrap();
+        memory::deny_deletes_of(HISTORY_SERVICE);
+
+        replace_password("gmail", "one-more", Kind::Custom).unwrap();
+
+        // The update itself goes through. The oldest version could not be removed from the
+        // store, so it is still listed instead of being forgotten there.
+        assert_eq!(get_from_keyring("gmail").unwrap(), "one-more");
+        assert_eq!(previous_password("gmail", 1).unwrap(), current);
+        assert_eq!(kept_and_listed("gmail"), (HISTORY_LIMIT + 1, HISTORY_LIMIT + 1));
+
+        memory::allow_deletes();
+        replace_password("gmail", "and-another", Kind::Custom).unwrap();
+        assert_eq!(kept_and_listed("gmail"), (HISTORY_LIMIT, HISTORY_LIMIT), "the next update catches up");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_after_a_failed_update_stays_listed() {
+        // The new password is refused and, on top of that, the copy just made of the current
+        // one cannot be removed. It must end up listed, not stranded.
+        fresh_store();
+        create_password("gmail", "current", Kind::Custom).unwrap();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+        memory::deny_deletes_of(HISTORY_SERVICE);
+
+        let outcome = replace_password("gmail", &"x".repeat(2000), Kind::Auto);
+
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        memory::set_blob_limit(None);
+        assert_eq!(get_from_keyring("gmail").unwrap(), "current");
+        assert_eq!(kept_and_listed("gmail"), (1, 1));
+        assert_eq!(previous_password("gmail", 1).unwrap(), "current");
+    }
+
+    #[test]
+    fn rolling_back_keeps_listing_a_version_that_it_could_not_remove() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        memory::deny_deletes_of(HISTORY_SERVICE);
+
+        let outcome = roll_back("gmail", 1);
+
+        assert!(matches!(outcome, Err(AppError::Store(_))), "got {outcome:?}");
+        let (kept, listed) = kept_and_listed("gmail");
+        assert_eq!(kept, listed, "everything in the store is listed");
+    }
+
+    #[test]
+    fn repair_leaves_an_entry_that_its_previous_passwords_can_bring_back() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        save_to_keyring("ghost", "x").unwrap();
+        delete_secret_directly("ghost");
+        delete_secret_directly("gmail");
+
+        let report = diagnose().unwrap();
+        assert!(matches!(report[0], (ref name, Health::Missing) if name == "ghost"), "{report:?}");
+        assert!(matches!(report[1], (ref name, Health::Recoverable(1)) if name == "gmail"), "{report:?}");
+
+        assert_eq!(repair().unwrap(), ["ghost"], "only the one that nothing can bring back");
+        assert_eq!(names(), ["gmail"]);
+        assert_eq!(kept_and_listed("gmail"), (1, 1), "its previous password is still reachable");
+
+        roll_back("gmail", 1).unwrap();
+        assert_eq!(get_from_keyring("gmail").unwrap(), "first");
+        assert!(memory::users_of(HISTORY_SERVICE).is_empty());
     }
 }

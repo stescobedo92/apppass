@@ -209,6 +209,26 @@ or sent through standard input, for scripts:
 $ printf '%s\n' "$NEW_PASSWORD" | ./apppass --update-custom gmail
 ```
 
+#### Previous passwords
+
+Replacing a password does not lose the one it replaces: the last five are kept. That covers the
+usual accident, where the new password is saved here but the change on the site did not go
+through.
+
+```bash
+$ ./apppass --history gmail
+Previous passwords of 'gmail', the most recent first:
+  1  replaced 2026-12-21 (UTC)  generated
+  2  replaced 2026-11-02 (UTC)  custom
+
+$ ./apppass --get gmail --previous 1      # read one, like any other password
+$ ./apppass --rollback gmail              # make the most recent one current again
+```
+
+A roll-back keeps the password it replaces, so it can itself be undone. In the interactive
+interface, open an entry and press `h`. Previous passwords are removed when the entry is deleted,
+and they are not part of an export.
+
 ---
 
 ### 📂 **Export Passwords to a CSV File**
@@ -431,6 +451,9 @@ and no log. `apppass` has no network code, no telemetry and no update check.
   `apppass` refuses to return it and removes it the next time it runs. Nothing runs in the
   background, so until then the entry is still in the credential store, where another program
   could read it.
+- **Replaced passwords are kept.** The last five passwords of each entry stay in the credential
+  store, under keys of their own, until newer ones push them out or the entry is deleted. If a
+  password must be gone for good, delete the entry.
 - **Names are not secret in the same way.** The list of applications is kept in the same store as
   the passwords, but it is what `apppass --list` prints.
 - **On Linux the passwords travel encrypted** between `apppass` and the Secret Service. A Secret

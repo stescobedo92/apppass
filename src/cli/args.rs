@@ -218,6 +218,27 @@ pub fn command() -> Command {
                 .help("Show what is recorded about an application: never its password"),
         )
         .arg(
+            Arg::new("history")
+                .long("history")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("List the passwords an application had before the current one, the most recent first: never the passwords themselves"),
+        )
+        .arg(
+            Arg::new("previous")
+                .long("previous")
+                .action(ArgAction::Set)
+                .value_name("NUMBER")
+                .help("With --get or --rollback: use that previous password, counting from 1 for the most recent"),
+        )
+        .arg(
+            Arg::new("rollback")
+                .long("rollback")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("Make a previous password the current one again (the most recent unless --previous says otherwise); the one it replaces is kept"),
+        )
+        .arg(
             // Removed: see `refuse_interactive_argument`. Still parsed so that the refusal can
             // say what to use instead.
             Arg::new("interactive").short('i').long("interactive").action(ArgAction::SetTrue).hide(true),

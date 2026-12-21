@@ -60,10 +60,12 @@ impl fmt::Display for AppError {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{}'", printable(name)),
             AppError::AlreadyExists(name) => write!(f, "a password already exists for '{}'", printable(name)),
+            // The command is suggested with a placeholder: a name can hold anything a shell
+            // would act on, and a suggestion is something people paste.
             AppError::Unlisted(name) => write!(
                 f,
-                "a password for '{0}' is in the credential store but is not listed; \
-                 run `apppass --adopt {0}` to list it",
+                "a password for '{}' is in the credential store but is not listed; \
+                 run `apppass --adopt NAME` with that name to list it",
                 printable(name)
             ),
             AppError::ImportConflicts(names) => write!(
