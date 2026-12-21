@@ -1,10 +1,10 @@
 //! How the command line hands things over: secrets, prompts and summaries.
 
-use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
+use crate::app::clipboard::{copy_secret, parse_clear_after};
 use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record, Trashed, Version};
-use crate::app::keyring::TRASH_RETENTION_SECONDS;
+use crate::app::settings::{configured_clear_after, trash_retention_seconds};
 use crate::app::transfer::{ExportSummary, ImportSummary};
 
 /// Whether standard output is a terminal, where someone can read it and where it stays in the
@@ -27,18 +27,26 @@ pub(super) fn at_a_terminal() -> bool {
 /// requested secret is written to it exactly, and nothing else is.
 pub(super) struct Delivery {
     pub(super) show: bool,
-    clear_after: u64,
+    /// What `--clipboard-timeout` said, if it was given.
+    clear_after_requested: Option<u64>,
 }
 
 impl Delivery {
     pub(super) fn from(arguments: &clap::ArgMatches) -> AppResult<Self> {
         Ok(Self {
             show: *arguments.get_one::<bool>("show").unwrap_or(&false),
-            clear_after: match arguments.get_one::<String>("clipboard-timeout") {
-                Some(seconds) => parse_clear_after(seconds)?,
-                None => DEFAULT_CLEAR_AFTER,
-            },
+            clear_after_requested: arguments
+                .get_one::<String>("clipboard-timeout")
+                .map(|seconds| parse_clear_after(seconds))
+                .transpose()?,
         })
+    }
+
+    /// How long a copied password stays on the clipboard: what the command said, or the
+    /// setting. The setting is read only here, when something is about to be copied, so that
+    /// a command that copies nothing does not reach the credential store for it.
+    fn clear_after(&self) -> u64 {
+        self.clear_after_requested.unwrap_or_else(configured_clear_after)
     }
 
     /// Hands over the password the user asked for with `--get`.
@@ -49,11 +57,12 @@ impl Delivery {
             println!("Application Name: {}", printable(name));
             println!("Password: {}", printable(secret));
         } else {
-            copy_secret(secret, self.clear_after)?;
+            let clear_after = self.clear_after();
+            copy_secret(secret, clear_after)?;
             println!(
                 "Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
                 printable(name),
-                self.clear_after
+                clear_after
             );
         }
         Ok(())
@@ -71,10 +80,11 @@ impl Delivery {
             println!("{made} It was not saved.");
             println!("Password: {}", printable(secret));
         } else {
-            copy_secret(secret, self.clear_after)?;
+            let clear_after = self.clear_after();
+            copy_secret(secret, clear_after)?;
             println!(
                 "{made} It is on the clipboard, which will be cleared in {} seconds. It was not saved.",
-                self.clear_after
+                clear_after
             );
         }
         Ok(())
@@ -96,7 +106,7 @@ impl Delivery {
             println!("Password: {}", printable(secret));
         } else {
             println!("{done}");
-            copy_and_report(secret, self.clear_after);
+            copy_and_report(secret, self.clear_after());
         }
     }
 }
@@ -184,11 +194,6 @@ pub(super) fn confirmed(question: &str, assume_yes: bool) -> AppResult<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// How many days a deleted entry stays in the trash.
-pub(super) fn trash_days() -> u64 {
-    TRASH_RETENTION_SECONDS / (24 * 60 * 60)
-}
-
 /// What is in the trash (see `keyring::trash`), one deleted entry per line. Never a password.
 pub(super) fn describe_trash(deleted: &[Trashed]) -> String {
     if deleted.is_empty() {
@@ -200,7 +205,7 @@ pub(super) fn describe_trash(deleted: &[Trashed]) -> String {
             "  {}  deleted {} (UTC), kept until {}",
             printable(&entry.record.name),
             date_utc(entry.deleted_at),
-            date_utc(entry.deleted_at.saturating_add(TRASH_RETENTION_SECONDS))
+            date_utc(entry.deleted_at.saturating_add(trash_retention_seconds()))
         ));
     }
     lines.push(

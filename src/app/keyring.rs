@@ -12,8 +12,9 @@ use keyring::Error as KeyringError;
 use std::cell::RefCell;
 use zeroize::Zeroizing;
 
-/// How many previous passwords are kept for each application. The oldest is dropped when a
-/// replacement would exceed it.
+/// How many previous passwords are kept for each application unless the settings say
+/// otherwise (see `settings::history_limit`). The oldest is dropped when a replacement would
+/// exceed the limit.
 pub const HISTORY_LIMIT: usize = 5;
 
 /// Key of the default password length among the settings.
@@ -144,7 +145,7 @@ struct Retired {
     kept: Option<(Version, Zeroizing<String>)>,
     /// Whether the copy in `kept` was written and could then not be removed again.
     stranded: bool,
-    /// Whether the history now holds more versions than [`HISTORY_LIMIT`].
+    /// Whether the history now holds more versions than the limit.
     over_the_limit: bool,
 }
 
@@ -189,7 +190,7 @@ impl Retired {
     }
 }
 
-/// Drops the oldest previous passwords of `name` beyond [`HISTORY_LIMIT`].
+/// Drops the oldest previous passwords of `name` beyond the limit.
 ///
 /// Each is removed from the store first and from the list only then. One that cannot be
 /// removed stays listed, where the next replacement finds it and tries again.
@@ -199,7 +200,8 @@ fn trim_history(name: &str) {
         let Some(mut record) = index.get(name).cloned() else {
             return Ok(());
         };
-        while record.history.len() > HISTORY_LIMIT && delete_previous(&record.history[0].id).is_ok() {
+        let limit = crate::app::settings::history_limit();
+        while record.history.len() > limit && delete_previous(&record.history[0].id).is_ok() {
             record.history.remove(0);
         }
         index.upsert(record);
@@ -221,11 +223,15 @@ fn retire_current(record: &mut Record, stored_under: &str, new_password: &str) -
     if current.as_str() == new_password {
         return Ok(retired);
     }
-    let version = Version { id: crate::app::password::random_alphanumeric(24), kind: record.kind, replaced_at: now() };
-    record.history.push(version.clone());
+    let limit = crate::app::settings::history_limit();
+    if limit > 0 {
+        let version =
+            Version { id: crate::app::password::random_alphanumeric(24), kind: record.kind, replaced_at: now() };
+        record.history.push(version.clone());
+        retired.kept = Some((version, current));
+    }
     // The versions beyond the limit are dropped once the new password is in place.
-    retired.over_the_limit = record.history.len() > HISTORY_LIMIT;
-    retired.kept = Some((version, current));
+    retired.over_the_limit = record.history.len() > limit;
     Ok(retired)
 }
 
@@ -513,7 +519,8 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     }
 }
 
-/// How long a deleted entry stays in the trash before it is destroyed, in seconds (30 days).
+/// How long a deleted entry stays in the trash before it is destroyed, in seconds (30 days),
+/// unless the settings say otherwise (see `settings::trash_retention_seconds`).
 pub const TRASH_RETENTION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// What became of an entry that was deleted.
@@ -550,7 +557,9 @@ fn delete_trashed(id: &str) -> AppResult<()> {
 /// password; [`AppError::Store`] if the credential store fails, in which case the entry is
 /// still in the vault.
 pub fn move_to_trash(name: &str) -> AppResult<Disposal> {
-    if record_for(name)?.kind == Kind::Temporary {
+    // A temporary password is not kept, and neither is anything when the settings give the
+    // trash no days.
+    if record_for(name)?.kind == Kind::Temporary || crate::app::settings::trash_retention_seconds() == 0 {
         delete_from_keyring(name)?;
         return Ok(Disposal::Destroyed);
     }
@@ -662,12 +671,13 @@ pub fn empty_trash() -> AppResult<usize> {
     destroy_trashed(|_| true)
 }
 
-/// Destroys the entries that have been in the trash for [`TRASH_RETENTION_SECONDS`] or
-/// longer, and returns how many that was. A failure is not reported: they stay listed and
+/// Destroys the entries that have been in the trash for as long as the settings keep them
+/// (see `settings::trash_retention_seconds`), and returns how many that was. A failure is not reported: they stay listed and
 /// are tried again the next time.
 pub fn purge_old_trash() -> usize {
     let now = now();
-    destroy_trashed(|deleted| now.saturating_sub(deleted.deleted_at) >= TRASH_RETENTION_SECONDS).unwrap_or(0)
+    let retention = crate::app::settings::trash_retention_seconds();
+    destroy_trashed(|deleted| now.saturating_sub(deleted.deleted_at) >= retention).unwrap_or(0)
 }
 
 /// Destroys the trashed entries that `doomed` selects: the password of each and its previous
@@ -873,6 +883,14 @@ pub fn setting(key: &str) -> Option<String> {
 pub fn set_setting(key: &str, value: &str) -> AppResult<()> {
     let entry = store::entry(META_SERVICE, key).map_err(AppError::Store)?;
     entry.set_password(value).map_err(AppError::Store)
+}
+
+/// Removes the stored value of a setting, so that its default applies again.
+pub fn unset_setting(key: &str) -> AppResult<()> {
+    match store::entry(META_SERVICE, key).map_err(AppError::Store)?.delete_credential() {
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+        Err(error) => Err(AppError::Store(error)),
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,8 @@
 use crate::app::display::is_unsafe_to_print;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record, Trashed, Version};
-use crate::app::keyring::{Health, TRASH_RETENTION_SECONDS};
+use crate::app::keyring::Health;
+use crate::app::settings::{trash_retention_seconds, Setting};
 use serde::Serialize;
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -97,14 +98,31 @@ pub(super) struct Deleted<'a> {
 }
 
 pub(super) fn trash(deleted: &[Trashed]) -> Vec<Deleted<'_>> {
+    let retention = trash_retention_seconds();
     deleted
         .iter()
         .map(|entry| Deleted {
             name: &entry.record.name,
             deleted_at: entry.deleted_at,
-            kept_until: entry.deleted_at.saturating_add(TRASH_RETENTION_SECONDS),
+            kept_until: entry.deleted_at.saturating_add(retention),
         })
         .collect()
+}
+
+/// The settings, as `--config --json` describes them: a number where the setting is one, a
+/// switch as true or false, and the symbols as `off`, `on` or the ones chosen.
+pub(super) fn settings() -> serde_json::Value {
+    let mut document = serde_json::Map::new();
+    for setting in Setting::ALL {
+        let value = setting.value();
+        let typed = match setting {
+            Setting::Symbols => serde_json::Value::String(value),
+            Setting::NoAmbiguous => serde_json::Value::Bool(value == "on"),
+            _ => value.parse::<u64>().map(serde_json::Value::from).unwrap_or(serde_json::Value::String(value)),
+        };
+        document.insert(setting.name().to_string(), typed);
+    }
+    serde_json::Value::Object(document)
 }
 
 /// One application in the report of `--doctor --json`.

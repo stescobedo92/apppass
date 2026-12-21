@@ -62,6 +62,11 @@ changes how passwords are entered and shown, which is why it is a new major vers
   (`application,password,username,url,notes,tags`); files with only the first two columns are
   still imported.
 - Every entry records when it was created and when its password was last set.
+- `--config` shows and changes the settings from the command line: the length and the symbols of
+  generated passwords, the look-alike characters, how long the clipboard keeps a password, the
+  auto-lock time, how many previous passwords are kept and how many days the trash keeps a
+  deleted entry. Until now only the length and the auto-lock time could be set, and only from the
+  interactive interface.
 - `--symbols` (optionally with the symbols to use) and `--no-ambiguous` choose what a generated
   password is made of, and `--generate` makes one without saving it. Every generated password
   has a lower-case letter, an upper-case letter and a digit, and says how many bits of entropy

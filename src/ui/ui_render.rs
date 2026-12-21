@@ -1,7 +1,7 @@
 use crate::app::display::date_utc;
-use crate::app::keyring::TRASH_RETENTION_SECONDS;
 use crate::app::keyring::{has_auto_passwords, has_custom_passwords};
-use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD, TRASH_DAYS};
+use crate::app::settings::{trash_days, trash_retention_seconds};
+use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -508,7 +508,7 @@ fn render_trash(f: &mut Frame, area: Rect, app: &App) {
         .margin(1)
         .split(area);
 
-    let title = format!("Trash ({} entries, each kept for {} days)", app.trash_list.len(), TRASH_DAYS);
+    let title = format!("Trash ({} entries, each kept for {} days)", app.trash_list.len(), trash_days());
     if app.trash_list.is_empty() {
         let empty = Paragraph::new("The trash is empty.")
             .style(Style::default().fg(Color::Yellow))
@@ -530,7 +530,7 @@ fn render_trash(f: &mut Frame, area: Rect, app: &App) {
                     "  {}  deleted {} (UTC), kept until {}",
                     deleted.record.name,
                     date_utc(deleted.deleted_at),
-                    date_utc(deleted.deleted_at.saturating_add(TRASH_RETENTION_SECONDS))
+                    date_utc(deleted.deleted_at.saturating_add(trash_retention_seconds()))
                 );
                 ListItem::new(text).style(style)
             })

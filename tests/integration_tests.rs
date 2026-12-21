@@ -1452,6 +1452,174 @@ fn doctor_does_not_remove_an_entry_that_its_previous_passwords_can_bring_back() 
     assert!(sandbox.run(&["--doctor"]).status.success(), "and the vault is healthy again");
 }
 
+// --- Settings: what is chosen once instead of in every command ------------------------------
+
+/// The value of one setting, as `apppass --config NAME` prints it for a program.
+fn setting(sandbox: &Sandbox, name: &str) -> String {
+    let output = sandbox.run(&["--config", name]);
+    assert!(output.status.success(), "{name}: stderr={}", stderr_of(&output));
+    stdout_of(&output).trim_end().to_string()
+}
+
+fn set(sandbox: &Sandbox, assignment: &str) {
+    let output = sandbox.run(&["--config", assignment]);
+    assert!(output.status.success(), "{assignment}: stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn config_lists_every_setting_with_its_default() {
+    let listed = Sandbox::new().stdout(&["--config"]);
+
+    let expected = [
+        "length = 30",
+        "symbols = off",
+        "no-ambiguous = off",
+        "clipboard-timeout = 45",
+        "auto-lock = 300",
+        "history = 5",
+        "trash-days = 30",
+    ];
+    assert_eq!(listed.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_setting_is_changed_remembered_and_put_back() {
+    let sandbox = Sandbox::new();
+
+    set(&sandbox, "length=12");
+    assert_eq!(setting(&sandbox, "length"), "12");
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    assert_eq!(sandbox.password_of("gmail").unwrap().len(), 12);
+
+    set(&sandbox, "length=");
+    assert_eq!(setting(&sandbox, "length"), "30", "an empty value puts the default back");
+}
+
+#[test]
+fn a_value_that_is_not_valid_or_a_setting_that_does_not_exist_is_refused() {
+    let sandbox = Sandbox::new();
+
+    for assignment in [
+        "length=4",
+        "length=many",
+        "auto-lock=5",
+        "history=99",
+        "trash-days=-1",
+        "clipboard-timeout=0",
+        "symbols=abc",
+        "no-ambiguous=maybe",
+        "colour=blue",
+        "colour",
+    ] {
+        let output = sandbox.run(&["--config", assignment]);
+        assert_eq!(output.status.code(), Some(5), "{assignment}: stderr={}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.stdout(&["--config"]), Sandbox::new().stdout(&["--config"]), "nothing was changed");
+}
+
+#[test]
+fn the_symbols_setting_shapes_generated_passwords_and_a_command_can_override_it() {
+    let sandbox = Sandbox::new();
+    let has_symbol = |password: &String| password.chars().any(|c| c.is_ascii_punctuation());
+
+    set(&sandbox, "symbols=on");
+    assert!(generated(&sandbox, &["--length", "8"], 10).iter().all(has_symbol));
+    assert!(!generated(&sandbox, &["--length", "8", "--no-symbols"], 10).iter().any(has_symbol));
+
+    set(&sandbox, "symbols=#");
+    assert!(generated(&sandbox, &["--length", "8"], 10).iter().all(|password| password.contains('#')));
+    assert_eq!(setting(&sandbox, "symbols"), "#");
+
+    set(&sandbox, "symbols=off");
+    assert!(!generated(&sandbox, &["--length", "8"], 10).iter().any(has_symbol));
+}
+
+#[test]
+fn the_no_ambiguous_setting_shapes_generated_passwords_and_a_command_can_override_it() {
+    let sandbox = Sandbox::new();
+    let ambiguous = |password: &String| password.contains(|c| AMBIGUOUS.contains(c));
+
+    set(&sandbox, "no-ambiguous=on");
+    assert!(!generated(&sandbox, &["--length", "128"], 5).iter().any(ambiguous));
+    assert!(generated(&sandbox, &["--length", "128", "--ambiguous"], 5).iter().any(ambiguous));
+}
+
+#[test]
+fn the_history_setting_limits_the_previous_passwords_that_are_kept() {
+    let sandbox = Sandbox::new();
+    let previous =
+        |sandbox: &Sandbox| json_of(&sandbox.run(&["--history", "gmail", "--json"])).as_array().unwrap().len();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    set(&sandbox, "history=2");
+    for _ in 0..4 {
+        assert!(sandbox.run(&["--update", "gmail"]).status.success());
+    }
+    assert_eq!(previous(&sandbox), 2);
+
+    set(&sandbox, "history=0");
+    assert!(sandbox.run(&["--update", "gmail"]).status.success());
+    assert_eq!(previous(&sandbox), 0, "nothing is kept, and what was kept is dropped");
+}
+
+#[test]
+fn with_no_days_in_the_trash_a_deleted_entry_is_destroyed() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    set(&sandbox, "trash-days=0");
+    let deleted = sandbox.run(&["--delete", "gmail", "--yes"]);
+
+    assert!(stdout_of(&deleted).contains("permanently"), "{}", stdout_of(&deleted));
+    assert!(sandbox.stdout(&["--trash"]).contains("The trash is empty"));
+}
+
+#[test]
+fn the_days_in_the_trash_are_those_of_the_setting() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    set(&sandbox, "trash-days=7");
+    assert!(stdout_of(&sandbox.run(&["--delete", "gmail", "--yes"])).contains("7 days"));
+
+    let trash = json_of(&sandbox.run(&["--trash", "--json"]));
+    let kept = trash[0]["kept_until"].as_u64().unwrap() - trash[0]["deleted_at"].as_u64().unwrap();
+    assert_eq!(kept, 7 * 24 * 60 * 60);
+}
+
+#[test]
+fn the_clipboard_timeout_setting_is_used_unless_the_command_says_otherwise() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    set(&sandbox, "clipboard-timeout=7");
+
+    assert!(stdout_of(&sandbox.at_a_terminal(&["--get", "gmail"])).contains("7 seconds"));
+    let overridden = sandbox.at_a_terminal(&["--get", "gmail", "--clipboard-timeout", "9"]);
+    assert!(stdout_of(&overridden).contains("9 seconds"));
+}
+
+#[test]
+fn the_settings_have_a_json_form() {
+    let sandbox = Sandbox::new();
+    set(&sandbox, "symbols=on");
+
+    let settings = json_of(&sandbox.run(&["--config", "--json"]));
+
+    assert_eq!(settings["length"], 30);
+    assert_eq!(settings["symbols"], "on");
+    assert_eq!(settings["no-ambiguous"], false);
+    assert_eq!(settings["trash-days"], 30);
+}
+
+#[test]
+fn at_a_terminal_the_settings_are_explained() {
+    let explained = stdout_of(&Sandbox::new().at_a_terminal(&["--config"]));
+
+    assert!(explained.contains("length = 30") && explained.contains("from 8 to 128"), "{explained}");
+    assert!(explained.contains("--config NAME=VALUE"), "it says how to change one: {explained}");
+}
+
 // --- What a generated password is made of ---------------------------------------------------
 
 const AMBIGUOUS: &str = "0Oo1lI|";

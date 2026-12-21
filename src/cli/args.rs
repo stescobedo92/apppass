@@ -49,6 +49,29 @@ pub fn command() -> Command {
                 .help("Leave out of the generated password the characters that look alike: 0 O o 1 l I |"),
         )
         .arg(
+            Arg::new("no-symbols")
+                .long("no-symbols")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("symbols")
+                .help("Use no symbols in the generated password, whatever the settings say"),
+        )
+        .arg(
+            Arg::new("ambiguous")
+                .long("ambiguous")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("no-ambiguous")
+                .help("Allow the characters that look alike in the generated password, whatever the settings say"),
+        )
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .action(ArgAction::Set)
+                .num_args(0..=1)
+                .default_missing_value("")
+                .value_name("NAME[=VALUE]")
+                .help("Show the settings, show one (NAME), change one (NAME=VALUE) or put its default back (NAME=)"),
+        )
+        .arg(
             Arg::new("generate")
                 .long("generate")
                 .action(ArgAction::SetTrue)

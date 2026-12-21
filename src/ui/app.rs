@@ -4,8 +4,9 @@ use crate::app::index::{Kind, Record, Trashed};
 use crate::app::keyring::{
     change_details, create_password, empty_trash, get_from_keyring, has_any_passwords, has_auto_passwords,
     has_custom_passwords, move_to_trash, previous_password, record_for, records, rename_and_replace, restore_trashed,
-    roll_back, set_setting, trash, Disposal, PASSWORD_LENGTH_SETTING, TRASH_RETENTION_SECONDS,
+    roll_back, set_setting, trash, Disposal, PASSWORD_LENGTH_SETTING,
 };
+use crate::app::settings::{configured_clear_after, configured_no_ambiguous, configured_symbols, trash_days};
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
 use std::time::{Duration, Instant};
@@ -52,9 +53,6 @@ pub enum Mode {
     /// The deleted entries that can still be restored
     Trash,
 }
-
-/// How many days a deleted entry stays in the trash.
-pub const TRASH_DAYS: u64 = TRASH_RETENTION_SECONDS / (24 * 60 * 60);
 
 /// The fields of the details form, in the order they are walked.
 pub const DETAIL_FIELDS: [&str; 4] = ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)"];
@@ -224,6 +222,8 @@ pub struct App {
     pub selected_version: usize,
     /// Whether generated passwords have symbols (F3 in the create screen)
     pub with_symbols: bool,
+    /// The symbols they have then: the ones of the settings, or the usual ones
+    symbol_set: String,
     /// Whether generated passwords leave out the characters that look alike (F4)
     pub no_ambiguous: bool,
     /// The deleted entries shown in the trash screen, the most recently deleted first
@@ -265,8 +265,9 @@ impl App {
             viewed_record: None,
             detail_inputs: std::array::from_fn(|_| InputField::new()),
             selected_version: 0,
-            with_symbols: false,
-            no_ambiguous: false,
+            with_symbols: configured_symbols().is_some(),
+            symbol_set: configured_symbols().unwrap_or_else(|| DEFAULT_SYMBOLS.to_string()),
+            no_ambiguous: configured_no_ambiguous(),
             trash_list: Vec::new(),
             selected_trash: 0,
             reveal: false,
@@ -320,15 +321,16 @@ impl App {
 
     /// What the passwords generated from this interface are made of.
     pub fn recipe(&self) -> Recipe {
-        // The default symbols survive leaving out the ambiguous ones, so this cannot fail.
-        Recipe::new(self.with_symbols.then_some(DEFAULT_SYMBOLS), self.no_ambiguous).unwrap_or_default()
+        // A set of symbols that does not survive leaving out the ambiguous ones (it was only
+        // "|") falls back to letters and digits rather than failing in the middle of a screen.
+        Recipe::new(self.with_symbols.then_some(self.symbol_set.as_str()), self.no_ambiguous).unwrap_or_default()
     }
 
     /// Copies `secret` to the clipboard and returns what to tell the user about it.
     fn copy(&self, secret: &str) -> String {
-        use crate::app::clipboard::{copy_secret, DEFAULT_CLEAR_AFTER};
-        match copy_secret(secret, DEFAULT_CLEAR_AFTER) {
-            Ok(()) => format!("Copied to the clipboard, which will be cleared in {} seconds.", DEFAULT_CLEAR_AFTER),
+        let clear_after = configured_clear_after();
+        match crate::app::clipboard::copy_secret(secret, clear_after) {
+            Ok(()) => format!("Copied to the clipboard, which will be cleared in {} seconds.", clear_after),
             Err(_) => "The clipboard is not available: open it from the list to see it.".to_string(),
         }
     }
@@ -395,7 +397,8 @@ impl App {
         self.status_message = match &pending {
             Pending::Delete(name) => format!(
                 "Delete '{}'? It goes to the trash, where it is kept for {} days. Press y to confirm",
-                name, TRASH_DAYS
+                name,
+                trash_days()
             ),
             Pending::EmptyTrash => {
                 "Destroy everything in the trash? This cannot be undone. Press y to confirm".to_string()
@@ -423,9 +426,9 @@ impl App {
                 Ok(disposal) => {
                     self.status_message = match disposal {
                         Disposal::Trashed => {
-                            format!("✓ '{}' moved to the trash, where it is kept for {} days", name, TRASH_DAYS)
+                            format!("✓ '{}' moved to the trash, where it is kept for {} days", name, trash_days())
                         }
-                        Disposal::Destroyed => format!("✓ Temporary password of '{}' destroyed", name),
+                        Disposal::Destroyed => format!("✓ '{}' was deleted permanently", name),
                     };
                     self.load_passwords();
                 }

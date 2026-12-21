@@ -415,8 +415,8 @@ closes, so that nothing is left on an unattended screen:
 apppass closed after 300 seconds without input (auto-lock).
 ```
 
-Change the idle time, or turn it off with `0`, from the **Auto-Lock** entry of the menu. The value
-is remembered.
+Change the idle time, or turn it off with `0`, from the **Auto-Lock** entry of the menu or with
+`apppass --config auto-lock=120`. The value is remembered.
 
 Two things it is not:
 
@@ -424,6 +424,32 @@ Two things it is not:
   unlock: the interface closes, and you start it again.
 - It does not apply to single commands such as `apppass --get gmail`, which end as soon as they
   have answered. The old `--lock` option printed a message and did nothing; it has been removed.
+
+---
+
+### ⚙️ **Settings**
+
+What you would otherwise repeat in every command can be set once:
+
+```bash
+$ ./apppass --config
+length = 30                 Length of generated passwords, from 8 to 128
+symbols = off               Symbols in generated passwords: off, on (!@#$%^&*-_=+?) or the symbols to use
+no-ambiguous = off          Leave the characters that look alike (0Oo1lI|) out of generated passwords: on or off
+clipboard-timeout = 45      Seconds a copied password stays on the clipboard, from 1 to 600
+auto-lock = 300             Seconds without input after which the interactive interface locks, from 10 to 86400, or 0 for never
+history = 5                 Previous passwords kept for each application, from 0 (none) to 20
+trash-days = 30             Days a deleted application stays in the trash, from 0 (destroyed at once) to 365
+
+$ ./apppass --config symbols=on      # change one
+$ ./apppass --config length          # read one: prints 30
+$ ./apppass --config length=         # put its default back
+```
+
+A command can still say otherwise for once: `--length`, `--symbols` or `--no-symbols`,
+`--no-ambiguous` or `--ambiguous`, `--clipboard-timeout`. The settings are stored in the
+credential store of your system, next to the list of applications, and a value that is not valid
+is refused instead of being replaced by a default.
 
 ---
 
