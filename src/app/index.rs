@@ -5,13 +5,19 @@
 //! never holds a user-supplied name. Passwords live under [`SECRET_SERVICE`] keyed by the
 //! application name. The two cannot collide, whatever an application is called.
 
+use crate::app::details::Details;
 use crate::app::error::{AppError, AppResult};
 use crate::app::{guard, store, META_SERVICE};
 use keyring::Error as KeyringError;
 use serde::{Deserialize, Serialize};
 
-/// Version of the index format written by this build.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version of the index format written by this build: the list is one JSON document, cut
+/// into pieces wherever the size limit falls.
+pub const FORMAT_VERSION: u32 = 3;
+
+/// The format in which every piece was a complete JSON array of records. It could not hold a
+/// record larger than a piece. Still read; never written.
+const FORMAT_OF_WHOLE_RECORDS: u32 = 2;
 
 /// Key of the head of the index inside [`META_SERVICE`].
 const HEAD_KEY: &str = "index";
@@ -21,7 +27,7 @@ const HEAD_KEY: &str = "index";
 /// The Windows credential store rejects a secret over 2560 bytes and measures it in UTF-16,
 /// which is 1280 units. A single entry holding the whole list would therefore stop growing
 /// after a few dozen applications. The list is stored in pieces that stay well below that.
-const MAX_PIECE_UNITS: usize = 1000;
+pub const MAX_PIECE_UNITS: usize = 1000;
 
 /// How a password came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,9 +49,31 @@ pub struct Record {
     /// Seconds since the Unix epoch after which a temporary password is no longer valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// What the user recorded about the entry: user name, address, notes and tags.
+    #[serde(flatten)]
+    pub details: Details,
+    /// When the entry was created, in seconds since the Unix epoch. `None` for an entry made
+    /// before this was recorded, or adopted from the credential store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    /// When the password was last set, in seconds since the Unix epoch. `None` as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<u64>,
 }
 
 impl Record {
+    /// A permanent entry about which nothing else is known yet.
+    pub fn new(name: &str, kind: Kind) -> Self {
+        Self {
+            name: name.to_string(),
+            kind,
+            expires_at: None,
+            details: Details::default(),
+            created_at: None,
+            changed_at: None,
+        }
+    }
+
     /// Whether this is a temporary password whose time is up at `now`.
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|expires_at| now >= expires_at)
@@ -234,17 +262,29 @@ fn read_pieces(
     head: &Head,
     read: &mut dyn FnMut(&str) -> AppResult<Option<String>>,
 ) -> AppResult<AppResult<Vec<Record>>> {
-    let mut entries = Vec::new();
+    let mut pieces = Vec::with_capacity(head.pieces);
     for number in 0..head.pieces {
         let Some(piece) = read(&head.slot.piece_key(number))? else {
             return Ok(Err(damaged(format!("piece {} of {} is missing", number + 1, head.pieces))));
         };
-        match serde_json::from_str::<Vec<Record>>(&piece) {
-            Ok(records) => entries.extend(records),
-            Err(error) => return Ok(Err(damaged(error))),
-        }
+        pieces.push(piece);
     }
-    Ok(Ok(entries))
+    Ok(records_in(head.version, &pieces))
+}
+
+/// The records stored in `pieces`, which were written in the given format.
+fn records_in(version: u32, pieces: &[String]) -> AppResult<Vec<Record>> {
+    if version <= FORMAT_OF_WHOLE_RECORDS {
+        let mut entries = Vec::new();
+        for piece in pieces {
+            entries.extend(serde_json::from_str::<Vec<Record>>(piece).map_err(damaged)?);
+        }
+        return Ok(entries);
+    }
+    if pieces.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&pieces.concat()).map_err(damaged)
 }
 
 /// Reads the index, migrating a 1.x vault if there is one. The caller must hold the lock.
@@ -256,27 +296,36 @@ fn load_locked() -> AppResult<(Option<Head>, Index)> {
     }
 }
 
-/// Splits the records into pieces of at most [`MAX_PIECE_UNITS`], each a JSON array.
+/// The records as one JSON document, cut into pieces of at most [`MAX_PIECE_UNITS`]. An
+/// empty list takes no pieces.
 fn pieces_of(records: &[Record]) -> AppResult<Vec<String>> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let document = serde_json::to_string(records)
+        .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
+    Ok(split(&document, MAX_PIECE_UNITS))
+}
+
+/// Cuts `text` into pieces of at most `max_units` UTF-16 code units, never inside a
+/// character. Joining the pieces gives `text` back.
+pub fn split(text: &str, max_units: usize) -> Vec<String> {
     let mut pieces = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut units = 2; // the brackets
-    for record in records {
-        let json = serde_json::to_string(record)
-            .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
-        let needed = json.encode_utf16().count() + usize::from(!current.is_empty());
-        if !current.is_empty() && units + needed > MAX_PIECE_UNITS {
-            pieces.push(format!("[{}]", current.join(",")));
-            current.clear();
-            units = 2;
+    let mut current = String::new();
+    let mut units = 0;
+    for character in text.chars() {
+        let needed = character.len_utf16();
+        if units + needed > max_units && !current.is_empty() {
+            pieces.push(std::mem::take(&mut current));
+            units = 0;
         }
-        units += json.encode_utf16().count() + usize::from(!current.is_empty());
-        current.push(json);
+        current.push(character);
+        units += needed;
     }
     if !current.is_empty() {
-        pieces.push(format!("[{}]", current.join(",")));
+        pieces.push(current);
     }
-    Ok(pieces)
+    pieces
 }
 
 /// Writes the index and returns its new head. The caller must hold the lock.
@@ -433,7 +482,7 @@ mod legacy {
                 made_permanent.push(name.to_string());
             }
 
-            index.upsert(Record { name: name.to_string(), kind, expires_at: None });
+            index.upsert(Record::new(name, kind));
         }
         // An old index always lists at least one application that still has its password.
         // Anything else stored under that name is not an old index: it may be the password of
@@ -476,7 +525,7 @@ mod tests {
     use crate::app::{store, META_SERVICE, SECRET_SERVICE};
 
     fn record(name: &str, kind: Kind) -> Record {
-        Record { name: name.to_string(), kind, expires_at: None }
+        Record::new(name, kind)
     }
 
     fn raw_set(service: &str, user: &str, value: &str) {
@@ -501,7 +550,7 @@ mod tests {
 
         update(|index| {
             index.upsert(record("gmail", Kind::Custom));
-            index.upsert(Record { name: "vpn".into(), kind: Kind::Temporary, expires_at: Some(1_797_791_520) });
+            index.upsert(Record { expires_at: Some(1_797_791_520), ..record("vpn", Kind::Temporary) });
             Ok(())
         })
         .unwrap();
@@ -615,7 +664,75 @@ mod tests {
 
         store_all(&records);
 
-        assert_eq!(load().unwrap().records().len(), 60);
+        assert_eq!(load().unwrap().records(), records.as_slice());
+    }
+
+    #[test]
+    fn a_record_larger_than_one_piece_is_stored_and_read_back() {
+        // Details can be longer than what one credential holds. The index is one document cut
+        // into pieces wherever the limit falls, so no single record has to fit in a piece.
+        memory::fresh();
+        memory::set_blob_limit(Some(WINDOWS_LIMIT));
+        let mut big = record("bank", Kind::Custom);
+        big.details.url = format!("https://example.com/{}", "a".repeat(2000));
+        big.details.notes = "ñandú 🔐 ".repeat(250);
+        let records = vec![record("alpha", Kind::Auto), big, record("zeta", Kind::Auto)];
+
+        store_all(&records);
+
+        assert_eq!(load().unwrap().records(), records.as_slice());
+    }
+
+    #[test]
+    fn the_index_is_written_in_the_current_format() {
+        memory::fresh();
+        store_all(&many_records(2));
+
+        let head = raw_get(META_SERVICE, "index").unwrap();
+        assert!(head.contains(&format!(r#""version":{FORMAT_VERSION}"#)), "{head}");
+    }
+
+    #[test]
+    fn an_index_in_the_format_of_whole_records_per_piece_is_still_read() {
+        // Format 2 stored a complete JSON array in every piece. A vault written that way is
+        // read as it is, and rewritten in the current format the next time it changes.
+        memory::fresh();
+        raw_set(META_SERVICE, "index", &head_json("a", 2, 7));
+        raw_set(META_SERVICE, "index.a.0", &piece_json(&["alpha"]));
+        raw_set(META_SERVICE, "index.a.1", &piece_json(&["beta"]));
+
+        assert_eq!(names_of(&load().unwrap()), ["alpha", "beta"]);
+
+        store_all(&[record("gamma", Kind::Auto)]);
+
+        assert_eq!(names_of(&load().unwrap()), ["alpha", "beta", "gamma"]);
+        let head = raw_get(META_SERVICE, "index").unwrap();
+        assert!(
+            head.contains(&format!(r#""version":{FORMAT_VERSION}"#)) && head.contains(r#""generation":8"#),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn a_record_without_details_reads_as_one_with_none() {
+        let stored: Record = serde_json::from_str(r#"{"name":"gmail","kind":"auto"}"#).unwrap();
+
+        assert_eq!(stored, record("gmail", Kind::Auto));
+        assert_eq!(serde_json::to_string(&stored).unwrap(), r#"{"name":"gmail","kind":"auto"}"#);
+    }
+
+    #[test]
+    fn details_and_dates_are_stored_with_the_record() {
+        memory::fresh();
+        let mut gmail = record("gmail", Kind::Custom);
+        gmail.details.username = "me@example.com".into();
+        gmail.details.tags = vec!["mail".into(), "personal".into()];
+        gmail.created_at = Some(1_797_000_000);
+        gmail.changed_at = Some(1_797_500_000);
+
+        store_all(std::slice::from_ref(&gmail));
+
+        assert_eq!(load().unwrap().get("gmail"), Some(&gmail));
     }
 
     #[test]

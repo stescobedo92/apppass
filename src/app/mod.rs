@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod details;
 pub mod display;
 pub mod error;
 pub mod guard;

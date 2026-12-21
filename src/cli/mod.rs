@@ -3,9 +3,10 @@
 mod args;
 mod output;
 
+use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{adopt, diagnose, list_applications, repair, Health};
+use crate::app::keyring::{adopt, change_details, diagnose, list_applications, record_for, repair, Health};
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::otp::generate_otp;
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
@@ -15,7 +16,8 @@ use crate::app::password::{
 };
 use crate::app::transfer::{export_passwords, import_passwords, plan_import, OnConflict};
 use output::{
-    at_a_terminal, describe_export, describe_import, describe_kind, read_new_password, Delivery, PLAIN_TEXT_WARNING,
+    at_a_terminal, describe_details_briefly, describe_export, describe_import, describe_kind, describe_record,
+    read_new_password, Delivery, PLAIN_TEXT_WARNING,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -47,7 +49,7 @@ pub fn run() -> i32 {
 }
 
 /// Arguments that read or modify the vault.
-const VAULT_ACTIONS: [&str; 12] = [
+const VAULT_ACTIONS: [&str; 14] = [
     "app",
     "list",
     "get",
@@ -60,7 +62,49 @@ const VAULT_ACTIONS: [&str; 12] = [
     "memorizable",
     "doctor",
     "adopt",
+    "edit",
+    "info",
 ];
+
+/// Actions that create or change one application, which is the one that `--username`, `--url`,
+/// `--notes` and `--tags` describe.
+const DETAIL_TARGETS: [&str; 6] = ["app", "update", "update-custom", "otp", "memorizable", "edit"];
+
+/// The details given on the command line, checked. They are an error unless the command
+/// names exactly one application for them.
+fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
+    let text = |id: &str| arguments.get_one::<String>(id).cloned();
+    let change = DetailsChange {
+        username: text("username"),
+        url: text("url"),
+        notes: text("notes"),
+        tags: text("tags").map(|tags| parse_tags(&tags)),
+    }
+    .validated()?;
+
+    let targets = DETAIL_TARGETS.iter().filter(|id| arguments.get_one::<String>(id).is_some()).count();
+    let problem = match (change.is_empty(), targets) {
+        (true, _) if arguments.get_one::<String>("edit").is_some() => {
+            "--edit needs something to change: add --username, --url, --notes or --tags \
+             (an empty value clears what was recorded)"
+        }
+        (true, _) | (false, 1) => return Ok(change),
+        (false, 0) => {
+            "--username, --url, --notes and --tags describe an application: use them with --app, \
+             --memorizable, --temporary, --update, --update-custom or --edit"
+        }
+        (false, _) => "--username, --url, --notes and --tags can describe only one application in a command",
+    };
+    Err(AppError::InvalidInput(problem.to_string()))
+}
+
+/// Records `details` about `name`, if any were given.
+fn record_details(name: &str, details: &DetailsChange) -> AppResult<()> {
+    if !details.is_empty() {
+        change_details(name, details.clone())?;
+    }
+    Ok(())
+}
 
 /// Housekeeping done once before a command works with the vault.
 fn prepare_vault() {
@@ -132,7 +176,13 @@ fn print_applications(show: bool) -> AppResult<()> {
             println!();
         } else if at_a_terminal() {
             let missing = if password.is_none() { ", MISSING: run `apppass --doctor`" } else { "" };
-            println!("  {}  ({}{})", printable(&record.name), describe_kind(&record), missing);
+            println!(
+                "  {}  ({}{}){}",
+                printable(&record.name),
+                describe_kind(&record),
+                missing,
+                describe_details_briefly(&record)
+            );
         } else {
             println!("{}", printable(&record.name));
         }
@@ -209,10 +259,22 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     refuse_interactive_argument(apppass)?;
     let length = apppass.get_one::<String>("length").map(|l| parse_length(l)).transpose()?;
     let delivery = Delivery::from(apppass)?;
+    // Checked before anything is created, so that a detail that is not valid creates nothing.
+    let details = details_requested(apppass)?;
 
     if let Some(name) = apppass.get_one::<String>("app") {
         let password = generate_save_safety_password(name, length)?;
+        record_details(name, &details)?;
         delivery.produced(&password, &format!("Password saved securely for '{}'.", printable(name)));
+    }
+
+    if let Some(name) = apppass.get_one::<String>("edit") {
+        change_details(name, details.clone())?;
+        println!("What is recorded about '{}' was updated.", printable(name));
+    }
+
+    if let Some(name) = apppass.get_one::<String>("info") {
+        println!("{}", describe_record(&record_for(name)?));
     }
 
     if *apppass.get_one::<bool>("list").unwrap_or(&false) {
@@ -241,6 +303,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     // Update command - regenerates a new secure password
     if let Some(name) = apppass.get_one::<String>("update") {
         let new_password = update_password_regenerate(name, length)?;
+        record_details(name, &details)?;
         delivery.produced(&new_password, &format!("Password updated successfully for '{}'.", printable(name)));
     }
 
@@ -248,6 +311,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     if let Some(name) = apppass.get_one::<String>("update-custom") {
         let new_password = read_new_password(&format!("New password for '{}'", printable(name)))?;
         update_password(name, &new_password)?;
+        record_details(name, &details)?;
         println!("Password updated successfully for '{}'.", printable(name));
     }
 
@@ -283,6 +347,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         };
 
         let otp = generate_otp(name, ttl, length.unwrap_or_else(configured_length))?;
+        record_details(name, &details)?;
         delivery.produced(
             &otp,
             &format!(
@@ -297,6 +362,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     if let Some(name) = apppass.get_one::<String>("memorizable") {
         let words = apppass.get_one::<String>("words").map(|w| parse_words(w)).transpose()?;
         let (password, bits) = generate_memorizable_password(name, words)?;
+        record_details(name, &details)?;
         delivery.produced(
             &password,
             &format!(

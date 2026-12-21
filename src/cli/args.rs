@@ -172,6 +172,52 @@ pub fn command() -> Command {
                 .help("List a password that is in the credential store but that apppass does not list"),
         )
         .arg(
+            Arg::new("username")
+                .long("username")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .value_name("TEXT")
+                .help("Record who signs in with the password. With --app, --memorizable, --temporary, --update, --update-custom or --edit; an empty value clears it"),
+        )
+        .arg(
+            Arg::new("url")
+                .long("url")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .value_name("ADDRESS")
+                .help("Record where the password is used (same rules as --username)"),
+        )
+        .arg(
+            Arg::new("notes")
+                .long("notes")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .value_name("TEXT")
+                .help("Record notes about the application (same rules as --username)"),
+        )
+        .arg(
+            Arg::new("tags")
+                .long("tags")
+                .action(ArgAction::Set)
+                .allow_hyphen_values(true)
+                .value_name("TAG,TAG")
+                .help("Record tags to find the application by, separated by commas (same rules as --username)"),
+        )
+        .arg(
+            Arg::new("edit")
+                .long("edit")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("Change what is recorded about an application (--username, --url, --notes, --tags) without touching its password"),
+        )
+        .arg(
+            Arg::new("info")
+                .long("info")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("Show what is recorded about an application: never its password"),
+        )
+        .arg(
             // Removed: see `refuse_interactive_argument`. Still parsed so that the refusal can
             // say what to use instead.
             Arg::new("interactive").short('i').long("interactive").action(ArgAction::SetTrue).hide(true),

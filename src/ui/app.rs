@@ -1,7 +1,8 @@
-use crate::app::index::Kind;
+use crate::app::details::{parse_tags, DetailsChange};
+use crate::app::index::{Kind, Record};
 use crate::app::keyring::{
-    create_password, delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords,
-    has_custom_passwords, records, rename_and_replace, set_setting, PASSWORD_LENGTH_SETTING,
+    change_details, create_password, delete_from_keyring, get_from_keyring, has_any_passwords, has_auto_passwords,
+    has_custom_passwords, record_for, records, rename_and_replace, set_setting, PASSWORD_LENGTH_SETTING,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use std::io;
@@ -42,7 +43,14 @@ pub enum Mode {
     Settings,
     /// Auto-lock (idle time after which the interface closes)
     AutoLock,
+    /// Edit what is recorded about the entry being viewed (user name, address, tags, notes)
+    Details,
 }
+
+/// The fields of the details form, in the order they are walked.
+pub const DETAIL_FIELDS: [&str; 4] = ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)"];
+/// Position of the notes among [`DETAIL_FIELDS`]: the only field that can have several lines.
+pub const NOTES_FIELD: usize = 3;
 
 /// Something that destroys a password and therefore waits for an explicit "y".
 #[derive(Debug, Clone, PartialEq)]
@@ -112,11 +120,15 @@ impl InputField {
         }
     }
 
+    /// The text before the cursor.
+    pub fn before_cursor(&self) -> &str {
+        &self.value[..self.byte_offset(self.cursor_position)]
+    }
+
     /// Screen column of the cursor: the width of the text before it. Some characters are two
     /// cells wide and some are none, so this is neither the byte nor the character count.
     pub fn cursor_column(&self) -> u16 {
-        let before = &self.value[..self.byte_offset(self.cursor_position)];
-        ratatui::text::Line::from(before).width().min(u16::MAX as usize) as u16
+        ratatui::text::Line::from(self.before_cursor()).width().min(u16::MAX as usize) as u16
     }
 }
 
@@ -191,6 +203,10 @@ pub struct App {
     pub pending: Option<Pending>,
     /// The password being viewed, held only while its screen is open
     pub viewed: Option<Zeroizing<String>>,
+    /// What is recorded about the entry being viewed, held only while its screen is open
+    pub viewed_record: Option<Record>,
+    /// The fields of the details form, in the order of [`DETAIL_FIELDS`]
+    pub detail_inputs: [InputField; 4],
     /// Whether the password on screen (viewed or being typed) is shown instead of masked
     pub reveal: bool,
 }
@@ -220,6 +236,8 @@ impl App {
             closed_for_inactivity: false,
             pending: None,
             viewed: None,
+            viewed_record: None,
+            detail_inputs: std::array::from_fn(|_| InputField::new()),
             reveal: false,
         }
     }
@@ -262,6 +280,8 @@ impl App {
         self.length_input.clear();
         self.status_message.zeroize();
         self.viewed = None;
+        self.viewed_record = None;
+        self.detail_inputs.iter_mut().for_each(InputField::clear);
         self.reveal = false;
         self.pending = None;
     }
@@ -325,6 +345,7 @@ impl App {
             Mode::Import => self.handle_import_key(key),
             Mode::Settings => self.handle_settings_key(key),
             Mode::AutoLock => self.handle_auto_lock_key(key),
+            Mode::Details => self.handle_details_key(key),
         }
     }
 
@@ -670,6 +691,7 @@ impl App {
                     match get_from_keyring(&name) {
                         Ok(password) => {
                             self.viewed = Some(Zeroizing::new(password));
+                            self.viewed_record = record_for(&name).ok();
                             self.reveal = false;
                             self.mode = Mode::View;
                         }
@@ -697,11 +719,24 @@ impl App {
             KeyCode::Esc | KeyCode::Enter => {
                 // Leaving the screen forgets the password.
                 self.viewed = None;
+                self.viewed_record = None;
                 self.reveal = false;
                 self.mode = Mode::List;
             }
             KeyCode::Char('s') => {
                 self.reveal = !self.reveal;
+            }
+            KeyCode::Char('e') => {
+                if let Some(record) = &self.viewed_record {
+                    let details = &record.details;
+                    let values = [&details.username, &details.url, &details.tags.join(", "), &details.notes];
+                    for (input, value) in self.detail_inputs.iter_mut().zip(values) {
+                        input.set(value.clone());
+                    }
+                    self.active_input = 0;
+                    self.status_message.clear();
+                    self.mode = Mode::Details;
+                }
             }
             KeyCode::Char('c') => {
                 if let Some(password) = self.viewed.take() {
@@ -710,6 +745,56 @@ impl App {
                     self.viewed = Some(password);
                 }
             }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Handles keys in the details form: what is recorded about the entry being viewed
+    fn handle_details_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let fields = self.detail_inputs.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.detail_inputs.iter_mut().for_each(InputField::clear);
+                self.status_message.clear();
+                self.mode = Mode::View;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                self.active_input = (self.active_input + 1) % fields;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.active_input = (self.active_input + fields - 1) % fields;
+            }
+            KeyCode::Enter => {
+                let Some(name) = self.viewed_record.as_ref().map(|record| record.name.clone()) else {
+                    return Ok(());
+                };
+                let [username, url, tags, notes] = &self.detail_inputs;
+                // Every field is sent: what the form shows is what gets recorded.
+                let change = DetailsChange {
+                    username: Some(username.value.clone()),
+                    url: Some(url.value.clone()),
+                    notes: Some(notes.value.clone()),
+                    tags: Some(parse_tags(&tags.value)),
+                };
+                match change_details(&name, change) {
+                    Ok(record) => {
+                        self.viewed_record = Some(record);
+                        self.detail_inputs.iter_mut().for_each(InputField::clear);
+                        self.status_message = format!("✓ What is recorded about '{}' was updated", name);
+                        self.mode = Mode::View;
+                    }
+                    Err(e) => self.status_message = format!("✗ Error: {}", e),
+                }
+            }
+            // A line break, in the only field that can have several lines.
+            KeyCode::F(3) if self.active_input == NOTES_FIELD => {
+                self.detail_inputs[NOTES_FIELD].insert_char('\n');
+            }
+            KeyCode::Char(c) => self.detail_inputs[self.active_input % fields].insert_char(c),
+            KeyCode::Backspace => self.detail_inputs[self.active_input % fields].delete_char(),
+            KeyCode::Left => self.detail_inputs[self.active_input % fields].move_cursor_left(),
+            KeyCode::Right => self.detail_inputs[self.active_input % fields].move_cursor_right(),
             _ => {}
         }
         Ok(())
@@ -1386,6 +1471,7 @@ mod tests {
             Mode::Import,
             Mode::Settings,
             Mode::AutoLock,
+            Mode::Details,
         ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
@@ -1856,6 +1942,138 @@ mod tests {
         assert_eq!(app.mode, Mode::AutoLock, "the screen stays open: {}", app.status_message);
         assert!(app.status_message.contains("between 10 and"), "status: {}", app.status_message);
         assert_eq!(crate::app::keyring::setting(crate::app::keyring::AUTO_LOCK_SETTING), None);
+    }
+
+    // --- What is recorded about an entry besides its password -------------------------------
+
+    fn app_viewing_gmail() -> App {
+        crate::app::teststore::memory::fresh();
+        let details = crate::app::details::Details {
+            username: "me@example.com".into(),
+            url: "https://mail.example.com".into(),
+            notes: "first line\nsecond line".into(),
+            tags: vec!["mail".into()],
+        };
+        crate::app::keyring::create_password_with_details("gmail", "s3cret-password", Kind::Custom, details).unwrap();
+        let mut app = App::new();
+        app.selected_menu = 2;
+        press(&mut app, KeyCode::Enter); // the list
+        press(&mut app, KeyCode::Enter); // view "gmail"
+        app
+    }
+
+    fn details_of_gmail() -> crate::app::details::Details {
+        crate::app::keyring::record_of("gmail").unwrap().unwrap().details
+    }
+
+    #[test]
+    fn viewing_an_entry_shows_what_is_recorded_about_it() {
+        let app = app_viewing_gmail();
+
+        assert_eq!(app.mode, Mode::View);
+        for expected in ["me@example.com", "https://mail.example.com", "mail", "first line", "second line"] {
+            assert!(shows(&app, expected), "'{expected}' is not on the screen");
+        }
+        assert!(!shows(&app, "s3cret-password"), "the password stays masked");
+    }
+
+    #[test]
+    fn the_details_are_edited_from_the_view_without_touching_the_password() {
+        let mut app = app_viewing_gmail();
+
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.mode, Mode::Details);
+        assert_eq!(app.detail_inputs[0].value, "me@example.com", "the form starts with what is recorded");
+        for _ in 0.."me@example.com".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "other@example.com");
+        press(&mut app, KeyCode::Tab); // address
+        press(&mut app, KeyCode::Tab); // tags
+        type_text(&mut app, ", work");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::View, "{}", app.status_message);
+        let details = details_of_gmail();
+        assert_eq!(details.username, "other@example.com");
+        assert_eq!(details.tags, ["mail", "work"]);
+        assert_eq!(details.url, "https://mail.example.com");
+        assert_eq!(details.notes, "first line\nsecond line", "a field that was not edited keeps its line breaks");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret-password");
+        assert!(shows(&app, "other@example.com"), "the view shows the new details");
+    }
+
+    #[test]
+    fn leaving_the_details_form_with_esc_changes_nothing() {
+        let mut app = app_viewing_gmail();
+        let before = details_of_gmail();
+
+        press(&mut app, KeyCode::Char('e'));
+        type_text(&mut app, "-edited");
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(app.mode, Mode::View);
+        assert_eq!(details_of_gmail(), before);
+    }
+
+    #[test]
+    fn details_that_are_not_valid_are_reported_and_the_form_stays_open() {
+        let mut app = app_viewing_gmail();
+        let before = details_of_gmail();
+
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab); // tags
+        type_text(&mut app, &format!(", {}", "x".repeat(41)));
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::Details);
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        assert_eq!(details_of_gmail(), before);
+    }
+
+    #[test]
+    fn a_line_break_can_be_typed_in_the_notes_and_nowhere_else() {
+        let mut app = app_viewing_gmail();
+
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::F(3)); // in the user name: ignored
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Tab);
+        }
+        press(&mut app, KeyCode::F(3));
+        type_text(&mut app, "third line");
+        press(&mut app, KeyCode::Enter);
+
+        let details = details_of_gmail();
+        assert_eq!(details.notes, "first line\nsecond line\nthird line");
+        assert_eq!(details.username, "me@example.com");
+    }
+
+    #[test]
+    fn the_fields_of_the_details_form_are_walked_in_both_directions() {
+        let mut app = app_viewing_gmail();
+        press(&mut app, KeyCode::Char('e'));
+
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.active_input, 3, "from the first field back to the last");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.active_input, 0);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.active_input, 1);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.active_input, 0);
+    }
+
+    #[test]
+    fn closing_for_inactivity_forgets_the_details_on_screen() {
+        let mut app = app_viewing_gmail();
+        press(&mut app, KeyCode::Char('e'));
+
+        idle_for(&mut app, 300);
+
+        assert!(app.viewed_record.is_none());
+        assert!(app.detail_inputs.iter().all(|input| input.value.is_empty()));
     }
 
     #[test]

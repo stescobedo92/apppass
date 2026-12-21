@@ -65,6 +65,7 @@ $ cargo install apppass --no-default-features --features tui
 - ⏰ **Temporary Passwords**: Generate random passwords that expire after a time-to-live.
 - 🤓 **Memorable Passwords**: Diceware passphrases of six random words (about 84 bits of entropy).
 - 🔄 **Full Password Management**: List, update, delete, import, and export passwords.
+- 📝 **More Than a Password**: Record the user name, the address, tags and notes of each entry.
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password and closes after a period of inactivity.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
@@ -135,13 +136,40 @@ $ export GMAIL_PASSWORD="$(./apppass --get gmail)"
 
 ```bash
 $ ./apppass --list
-  github  (generated)
-  gmail  (custom)
+  github  (generated)  octocat  [work, code]
+  gmail  (custom)  me@example.com
   vpn  (temporary, expires in 240 seconds)
 ```
 
 `--list --show` includes the passwords. When the output is captured, `--list` prints just the
 names, one per line.
+
+---
+
+### 📝 **Record Who Signs In and Where**
+
+An entry can hold more than its password: the user name, the address, tags and notes. Give them
+when you create or replace a password, or later with `--edit`, which never touches the password:
+
+```bash
+$ ./apppass --app gmail --username me@example.com --url https://mail.example.com --tags "mail, personal"
+$ ./apppass --edit gmail --notes "Recovery codes are in the safe"
+$ ./apppass --edit gmail --url ""        # an empty value clears a field
+
+$ ./apppass --info gmail
+Application: gmail
+Kind: generated
+Username: me@example.com
+Tags: mail, personal
+Notes:
+  Recovery codes are in the safe
+Created: 2026-12-21 (UTC)
+Password changed: 2026-12-21 (UTC)
+```
+
+`--info` never shows the password. These details live in the credential store of your system,
+next to the list of applications, and are included in exports. In the interactive interface, open
+an entry and press `e` to edit them.
 
 ---
 
@@ -203,16 +231,17 @@ What to expect from an export:
 - **It is complete or it is not written.** If any listed password cannot be read, no file is
   created and the problem is reported.
 - **It round-trips exactly.** The file is standard CSV (RFC 4180) with the header
-  `application,password`; commas, quotes, spaces and line breaks are preserved. Values that a
-  spreadsheet would run as a formula are written with a leading apostrophe, which `--import`
-  removes again.
+  `application,password,username,url,notes,tags`; commas, quotes, spaces and line breaks are
+  preserved. Values that a spreadsheet would run as a formula are written with a leading
+  apostrophe, which `--import` removes again.
 - Temporary passwords are left out.
 
 ---
 
 ### 📂 **Import Passwords from a CSV File**
 
-Import passwords from a CSV file with two columns, application and password:
+Import passwords from a CSV file written by `--export`. A file with just two columns, application
+and password, works too:
 
 ```bash
 $ ./apppass --import passwords.csv
@@ -221,6 +250,7 @@ Passwords imported from 'passwords.csv': 12 created, 0 replaced, 0 skipped.
 
 The whole file is checked before anything is written. If any row is malformed, has an invalid name
 or an empty password, or repeats a name, nothing is imported and every offending line is reported.
+When a password is replaced, an empty cell leaves that detail of the entry as it was.
 
 An import never replaces a password you already have unless you say so:
 

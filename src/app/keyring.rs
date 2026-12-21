@@ -4,6 +4,7 @@
 //! in 1.x. What the vault knows about it (that it exists, how it was made, when it expires)
 //! is a [`Record`] in the index, which lives in a separate namespace. See [`crate::app::index`].
 
+use crate::app::details::{Details, DetailsChange};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{self, Kind, Record};
 use crate::app::{names, store, META_SERVICE, SECRET_SERVICE};
@@ -43,17 +44,28 @@ fn read_secret(name: &str) -> AppResult<Option<String>> {
 /// [`AppError::AlreadyExists`] if the application is listed; [`AppError::Unlisted`] if the
 /// credential store holds a password under that name that the vault does not list.
 pub fn create_password(name: &str, password: &str, kind: Kind) -> AppResult<()> {
-    create(name, password, kind, None)
+    create(name, password, kind, None, Details::default())
+}
+
+/// Like [`create_password`], recording `details` about the new application in the same step.
+///
+/// # Errors
+///
+/// Those of [`create_password`], and [`AppError::InvalidInput`] if the details are not
+/// acceptable (see [`DetailsChange::validated`]); nothing is stored in that case.
+pub fn create_password_with_details(name: &str, password: &str, kind: Kind, details: Details) -> AppResult<()> {
+    create(name, password, kind, None, details)
 }
 
 /// Stores `password` as a temporary password, valid until `expires_at`, for a new application
 /// or in place of another temporary password. It never replaces a permanent password.
 pub fn create_temporary(name: &str, password: &str, expires_at: u64) -> AppResult<()> {
-    create(name, password, Kind::Temporary, Some(expires_at))
+    create(name, password, Kind::Temporary, Some(expires_at), Details::default())
 }
 
-fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppResult<()> {
+fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>, details: Details) -> AppResult<()> {
     check(name, password)?;
+    let details = details.validated()?;
     index::update_then(
         |index| {
             match index.get(name) {
@@ -64,7 +76,14 @@ fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> Ap
                 None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
                 None => {}
             }
-            index.upsert(Record { name: name.to_string(), kind, expires_at });
+            let at = now();
+            index.upsert(Record {
+                expires_at,
+                details,
+                created_at: Some(at),
+                changed_at: Some(at),
+                ..Record::new(name, kind)
+            });
             Ok(())
         },
         || write_secret(name, password),
@@ -87,14 +106,21 @@ pub fn replace_password(name: &str, password: &str, kind: Kind) -> AppResult<()>
     check(name, password)?;
     index::update_then(
         |index| {
-            let alive = match index.get(name) {
+            let existing = index.get(name).cloned();
+            let alive = match &existing {
                 Some(existing) => !existing.is_expired(now()),
                 None => read_secret(name)?.is_some(),
             };
             if !alive {
                 return Err(AppError::NotFound(name.to_string()));
             }
-            index.upsert(Record { name: name.to_string(), kind, expires_at: None });
+            // What was recorded about the application stays: only its password is new.
+            index.upsert(Record {
+                kind,
+                expires_at: None,
+                changed_at: Some(now()),
+                ..existing.unwrap_or_else(|| Record::new(name, kind))
+            });
             Ok(())
         },
         || write_secret(name, password),
@@ -119,16 +145,16 @@ pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> A
     check(new, password)?;
     index::update_then(
         |index| {
-            if !index.get(old).is_some_and(|existing| !existing.is_expired(now())) {
+            let Some(moved) = index.get(old).filter(|existing| !existing.is_expired(now())).cloned() else {
                 return Err(AppError::NotFound(old.to_string()));
-            }
+            };
             match index.get(new) {
                 Some(existing) if !existing.is_expired(now()) => return Err(AppError::AlreadyExists(new.to_string())),
                 None if read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
                 _ => {}
             }
             index.remove(old);
-            index.upsert(Record { name: new.to_string(), kind, expires_at: None });
+            index.upsert(Record { name: new.to_string(), kind, expires_at: None, changed_at: Some(now()), ..moved });
             Ok(())
         },
         || {
@@ -186,11 +212,57 @@ fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppRe
     // the old index would be mistaken for old bookkeeping.
     index::update_then(
         |index| {
-            index.upsert(Record { name: name.to_string(), kind, expires_at });
+            let at = now();
+            // An entry that is still alive keeps what was recorded about it.
+            let kept = index.get(name).filter(|existing| !existing.is_expired(at)).cloned();
+            index.upsert(Record {
+                kind,
+                expires_at,
+                changed_at: Some(at),
+                ..kept.unwrap_or_else(|| Record { created_at: Some(at), ..Record::new(name, kind) })
+            });
             Ok(())
         },
         || write_secret(name, password),
     )
+}
+
+/// What the vault records about `name`.
+///
+/// # Errors
+///
+/// [`AppError::NotFound`] if the application is not listed or its temporary password has
+/// expired; [`AppError::Unlisted`] if the credential store holds a password under that name
+/// that the vault does not list.
+pub fn record_for(name: &str) -> AppResult<Record> {
+    listed(&index::load()?, name)
+}
+
+/// The record of `name` in `index`, if it is listed and alive.
+fn listed(index: &index::Index, name: &str) -> AppResult<Record> {
+    match index.get(name) {
+        Some(record) if !record.is_expired(now()) => Ok(record.clone()),
+        Some(_) => Err(AppError::NotFound(name.to_string())),
+        None if read_secret(name)?.is_some() => Err(AppError::Unlisted(name.to_string())),
+        None => Err(AppError::NotFound(name.to_string())),
+    }
+}
+
+/// Changes what is recorded about `name` (user name, address, notes, tags) and returns the
+/// record as it is afterwards. The password is not read or written.
+///
+/// # Errors
+///
+/// Those of [`record_for`], and [`AppError::InvalidInput`] if the change is not acceptable
+/// (see [`DetailsChange::validated`]); nothing changes in that case.
+pub fn change_details(name: &str, change: DetailsChange) -> AppResult<Record> {
+    let change = change.validated()?;
+    index::update(|index| {
+        let mut record = listed(index, name)?;
+        change.apply_to(&mut record.details);
+        index.upsert(record.clone());
+        Ok(record)
+    })
 }
 
 /// Retrieves the password of an application.
@@ -365,7 +437,8 @@ pub fn adopt(name: &str) -> AppResult<()> {
         if read_secret(name)?.is_none() {
             return Err(AppError::NotFound(name.to_string()));
         }
-        index.upsert(Record { name: name.to_string(), kind: Kind::Custom, expires_at: None });
+        // When it was made is not known, so no date is recorded.
+        index.upsert(Record::new(name, Kind::Custom));
         Ok(())
     })
 }
@@ -403,6 +476,7 @@ pub fn set_setting(key: &str, value: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::details::MAX_NOTES_CHARS;
     use crate::app::teststore::memory;
 
     fn fresh_store() {
@@ -432,7 +506,9 @@ mod tests {
         save_password("gmail", "s3cret", Kind::Custom).unwrap();
 
         assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret");
-        assert_eq!(records().unwrap(), [Record { name: "gmail".into(), kind: Kind::Custom, expires_at: None }]);
+        let listed = records().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].name.as_str(), listed[0].kind, listed[0].expires_at), ("gmail", Kind::Custom, None));
     }
 
     #[test]
@@ -910,5 +986,178 @@ mod tests {
 
         assert!(repair().unwrap().is_empty());
         assert_eq!(get_from_keyring("legacy").unwrap(), "Tiger-85-Cloud");
+    }
+
+    // --- Details and dates ------------------------------------------------------------------
+
+    fn details_of_gmail() -> Details {
+        Details {
+            username: "me@example.com".into(),
+            url: "https://mail.example.com".into(),
+            notes: "recovery codes in the safe".into(),
+            tags: vec!["mail".into(), "personal".into()],
+        }
+    }
+
+    /// Moves the dates of `name` back, as if it had been created `seconds` ago.
+    fn age(name: &str, seconds: u64) {
+        index::update(|index| {
+            let mut record = index.get(name).cloned().unwrap();
+            record.created_at = record.created_at.map(|at| at - seconds);
+            record.changed_at = record.changed_at.map(|at| at - seconds);
+            index.upsert(record);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn stored(name: &str) -> Record {
+        record_of(name).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_new_password_records_when_it_was_created() {
+        fresh_store();
+        let before = now();
+
+        create_password("gmail", "s3cret", Kind::Custom).unwrap();
+
+        let record = stored("gmail");
+        assert!(record.created_at.is_some_and(|at| at >= before), "{record:?}");
+        assert_eq!(record.changed_at, record.created_at);
+        assert!(record.details.is_empty());
+    }
+
+    #[test]
+    fn a_password_can_be_created_together_with_its_details() {
+        fresh_store();
+
+        create_password_with_details("gmail", "s3cret", Kind::Custom, details_of_gmail()).unwrap();
+
+        assert_eq!(stored("gmail").details, details_of_gmail());
+        assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn a_password_is_not_created_with_details_that_are_not_valid() {
+        fresh_store();
+        let hostile = Details { username: "\u{1b}[2J".into(), ..Details::default() };
+
+        let outcome = create_password_with_details("gmail", "s3cret", Kind::Custom, hostile);
+
+        assert!(matches!(outcome, Err(AppError::InvalidInput(_))), "{outcome:?}");
+        assert!(names().is_empty() && memory::users_of(SECRET_SERVICE).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_password_keeps_the_details_and_the_creation_date() {
+        fresh_store();
+        create_password_with_details("gmail", "first", Kind::Custom, details_of_gmail()).unwrap();
+        age("gmail", 1000);
+        let created = stored("gmail").created_at;
+
+        replace_password("gmail", "second", Kind::Auto).unwrap();
+
+        let record = stored("gmail");
+        assert_eq!(record.details, details_of_gmail());
+        assert_eq!(record.created_at, created);
+        assert!(record.changed_at > created, "the password was set now: {record:?}");
+        assert_eq!(record.kind, Kind::Auto);
+    }
+
+    #[test]
+    fn saving_over_an_entry_keeps_its_details_and_its_creation_date() {
+        fresh_store();
+        create_password_with_details("gmail", "first", Kind::Custom, details_of_gmail()).unwrap();
+        age("gmail", 1000);
+        let created = stored("gmail").created_at;
+
+        save_password("gmail", "second", Kind::Custom).unwrap();
+
+        let record = stored("gmail");
+        assert_eq!((record.details, record.created_at), (details_of_gmail(), created));
+        assert!(record.changed_at > created);
+    }
+
+    #[test]
+    fn renaming_keeps_the_details_and_the_creation_date() {
+        fresh_store();
+        create_password_with_details("gmail", "first", Kind::Custom, details_of_gmail()).unwrap();
+        age("gmail", 1000);
+        let created = stored("gmail").created_at;
+
+        rename_and_replace("gmail", "google", "second", Kind::Custom).unwrap();
+
+        let record = stored("google");
+        assert_eq!((record.details, record.created_at), (details_of_gmail(), created));
+        assert!(record_of("gmail").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_details_can_be_changed_without_touching_the_password() {
+        fresh_store();
+        create_password_with_details("gmail", "s3cret", Kind::Auto, details_of_gmail()).unwrap();
+        age("gmail", 1000);
+        let before = stored("gmail");
+
+        let after = change_details(
+            "gmail",
+            DetailsChange { url: Some(String::new()), tags: Some(vec!["work".into()]), ..DetailsChange::default() },
+        )
+        .unwrap();
+
+        assert_eq!(after, stored("gmail"));
+        assert_eq!(after.details.username, "me@example.com", "not named by the change");
+        assert_eq!(after.details.url, "", "cleared");
+        assert_eq!(after.details.tags, ["work"]);
+        assert_eq!((after.kind, after.changed_at), (Kind::Auto, before.changed_at), "the password is the same");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn details_that_are_not_valid_are_rejected_and_nothing_changes() {
+        fresh_store();
+        create_password_with_details("gmail", "s3cret", Kind::Auto, details_of_gmail()).unwrap();
+
+        let outcome = change_details(
+            "gmail",
+            DetailsChange { notes: Some("x".repeat(MAX_NOTES_CHARS + 1)), ..DetailsChange::default() },
+        );
+
+        assert!(matches!(outcome, Err(AppError::InvalidInput(_))), "{outcome:?}");
+        assert_eq!(stored("gmail").details, details_of_gmail());
+    }
+
+    #[test]
+    fn the_details_of_an_entry_that_does_not_exist_cannot_be_changed() {
+        fresh_store();
+        save_temporary("expired", "x", now() - 1).unwrap();
+        store_secret_directly("unlisted", "x");
+        let change = || DetailsChange { username: Some("me".into()), ..DetailsChange::default() };
+
+        assert!(matches!(change_details("nope", change()), Err(AppError::NotFound(_))));
+        assert!(matches!(change_details("expired", change()), Err(AppError::NotFound(_))));
+        assert!(matches!(change_details("unlisted", change()), Err(AppError::Unlisted(_))));
+    }
+
+    #[test]
+    fn what_is_recorded_about_an_entry_can_be_read() {
+        fresh_store();
+        create_password_with_details("gmail", "s3cret", Kind::Auto, details_of_gmail()).unwrap();
+        save_temporary("expired", "x", now() - 1).unwrap();
+
+        assert_eq!(record_for("gmail").unwrap().details, details_of_gmail());
+        assert!(matches!(record_for("nope"), Err(AppError::NotFound(_))));
+        assert!(matches!(record_for("expired"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_password_adopted_from_the_store_has_no_dates() {
+        fresh_store();
+        store_secret_directly("old", "x");
+
+        adopt("old").unwrap();
+
+        assert_eq!(stored("old"), Record::new("old", Kind::Custom), "when it was made is not known");
     }
 }

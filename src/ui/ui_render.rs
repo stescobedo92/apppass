@@ -1,5 +1,6 @@
+use crate::app::display::date_utc;
 use crate::app::keyring::{has_auto_passwords, has_custom_passwords};
-use crate::ui::app::{App, Mode};
+use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -53,6 +54,7 @@ pub fn render(f: &mut Frame, app: &App) {
         Mode::Import => render_import(f, chunks[1], app),
         Mode::Settings => render_settings(f, chunks[1], app),
         Mode::AutoLock => render_auto_lock(f, chunks[1], app),
+        Mode::Details => render_details(f, chunks[1], app),
     }
 
     render_footer(f, chunks[2], app);
@@ -74,7 +76,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Create => "Enter: Create | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List => "↑↓: Navigate | Enter: View | c: Copy | r: Refresh | Esc: Back",
-        Mode::View => "s: Show/Hide | c: Copy | Enter/Esc: Back",
+        Mode::View => "s: Show/Hide | c: Copy | e: Edit details | Enter/Esc: Back",
         Mode::UpdateAuto => "↑↓: Navigate | Enter: Select/Save | r: Refresh | Esc: Back",
         Mode::UpdateCustom => "↑↓: Navigate | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back",
         Mode::Delete => "↑↓: Navigate | Enter: Delete | r: Refresh | Esc: Back",
@@ -84,6 +86,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Import => "Enter: Import | Esc: Back",
         Mode::Settings => "Enter: Save | Esc: Cancel",
         Mode::AutoLock => "Enter: Save | Esc: Cancel",
+        Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
     };
 
     let footer = Paragraph::new(help_text)
@@ -413,8 +416,8 @@ fn render_view(f: &mut Frame, area: Rect, app: &App) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Length(5), Constraint::Min(0)])
-        .margin(2)
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Min(3), Constraint::Length(4)])
+        .margin(1)
         .split(area);
 
     let app_name = Paragraph::new(entry.app_name.as_str())
@@ -445,7 +448,93 @@ fn render_view(f: &mut Frame, area: Rect, app: &App) {
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
-    f.render_widget(info, chunks[2]);
+    f.render_widget(info, chunks[3]);
+
+    let details = Paragraph::new(recorded_about_the_viewed_entry(app))
+        .style(Style::default().fg(Color::White))
+        .block(Block::default().title("Details (e: edit)").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
+    f.render_widget(details, chunks[2]);
+}
+
+/// What is recorded about the entry on the view screen, one fact per line.
+fn recorded_about_the_viewed_entry(app: &App) -> String {
+    let Some(record) = &app.viewed_record else {
+        return String::new();
+    };
+    let details = &record.details;
+    let mut lines = Vec::new();
+    if !details.username.is_empty() {
+        lines.push(format!("User name: {}", details.username));
+    }
+    if !details.url.is_empty() {
+        lines.push(format!("Address:   {}", details.url));
+    }
+    if !details.tags.is_empty() {
+        lines.push(format!("Tags:      {}", details.tags.join(", ")));
+    }
+    for (number, line) in details.notes.lines().enumerate() {
+        lines.push(format!("{} {}", if number == 0 { "Notes:    " } else { "          " }, line));
+    }
+    if details.is_empty() {
+        lines.push("Nothing else is recorded. Press e to add a user name, an address, tags or notes.".to_string());
+    }
+    let date = |seconds: Option<u64>| seconds.map_or("unknown".to_string(), date_utc);
+    lines.push(format!("Created: {}   Password changed: {}   (UTC)", date(record.created_at), date(record.changed_at)));
+    lines.join("\n")
+}
+
+/// A field of the details form as it is drawn: a line break in the notes is shown as a mark,
+/// because the field is one line high.
+fn shown_in_details_form(text: &str) -> String {
+    text.replace('\n', "⏎")
+}
+
+/// Renders the form that edits what is recorded about an entry
+fn render_details(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(0),
+        ])
+        .margin(1)
+        .split(area);
+
+    for (number, (input, title)) in app.detail_inputs.iter().zip(DETAIL_FIELDS).enumerate() {
+        let style = if app.active_input == number {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let field = Paragraph::new(shown_in_details_form(&input.value))
+            .style(style)
+            .block(Block::default().title(title).borders(Borders::ALL));
+        f.render_widget(field, chunks[number]);
+    }
+
+    let name = app.viewed_record.as_ref().map_or("", |record| record.name.as_str());
+    let (text, color) = if app.status_message.is_empty() {
+        (format!("What is recorded about '{name}'. Leave a field empty to clear it."), Color::Cyan)
+    } else if app.status_message.starts_with('✓') {
+        (app.status_message.clone(), Color::Green)
+    } else {
+        (app.status_message.clone(), Color::Red)
+    };
+    let status = Paragraph::new(text)
+        .style(Style::default().fg(color))
+        .block(Block::default().borders(Borders::ALL).title("Info"))
+        .wrap(Wrap { trim: false });
+    f.render_widget(status, chunks[4]);
+
+    let active = app.active_input.min(NOTES_FIELD);
+    let before = shown_in_details_form(app.detail_inputs[active].before_cursor());
+    let column = ratatui::text::Line::from(before).width().min(u16::MAX as usize) as u16;
+    let cursor_x = chunks[active].x + column.min(chunks[active].width.saturating_sub(2)) + 1;
+    f.set_cursor_position((cursor_x, chunks[active].y + 1));
 }
 
 /// Renders the update password form

@@ -53,6 +53,13 @@ changes how passwords are entered and shown, which is why it is a new major vers
 
 ### Added
 
+- An entry can record more than its password: `--username`, `--url`, `--notes` and `--tags` when
+  creating or replacing a password, `--edit` to change them later without touching the password,
+  and `--info` to read them. The interactive interface shows them when an entry is opened and
+  edits them with `e`. Exports and imports carry them
+  (`application,password,username,url,notes,tags`); files with only the first two columns are
+  still imported.
+- Every entry records when it was created and when its password was last set.
 - `--doctor` checks that every listed application still has its password, `--repair` fixes the
   list, and `--adopt` lists a password that is in the store but not in the list.
 - `--dry-run` for imports.

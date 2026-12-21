@@ -1109,6 +1109,199 @@ fn the_lock_option_that_did_nothing_is_refused_with_an_explanation() {
     assert_eq!(stdout_of(&output), "", "it must not claim that anything was locked");
 }
 
+// --- Details: what is recorded about an entry besides its password -------------------------
+
+#[test]
+fn details_given_when_creating_are_shown_by_info() {
+    let sandbox = Sandbox::new();
+
+    let created = sandbox.run(&[
+        "--app",
+        "gmail",
+        "--username",
+        "me@example.com",
+        "--url",
+        "https://mail.example.com",
+        "--tags",
+        "mail, personal",
+        "--notes",
+        "recovery codes in the safe",
+    ]);
+    assert!(created.status.success(), "stderr={}", stderr_of(&created));
+
+    let info = sandbox.stdout(&["--info", "gmail"]);
+    for expected in
+        ["gmail", "me@example.com", "https://mail.example.com", "mail, personal", "recovery codes in the safe"]
+    {
+        assert!(info.contains(expected), "'{expected}' is missing from:\n{info}");
+    }
+    assert!(info.contains("Created: 20") && info.contains("Password changed: 20"), "the dates are shown:\n{info}");
+    assert!(!info.contains(&sandbox.password_of("gmail").unwrap()), "info never shows the password");
+}
+
+#[test]
+fn details_can_be_edited_and_cleared_without_changing_the_password() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "first-user", "--notes", "to be removed"]).status.success());
+    let password = sandbox.password_of("gmail");
+
+    let edited = sandbox.run(&["--edit", "gmail", "--username", "second-user", "--notes", ""]);
+
+    assert!(edited.status.success(), "stderr={}", stderr_of(&edited));
+    let info = sandbox.stdout(&["--info", "gmail"]);
+    assert!(info.contains("second-user") && !info.contains("first-user"), "{info}");
+    assert!(!info.contains("to be removed") && !info.contains("Notes"), "an empty value clears the field:\n{info}");
+    assert_eq!(sandbox.password_of("gmail"), password);
+}
+
+#[test]
+fn regenerating_a_password_keeps_the_details() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "me@example.com"]).status.success());
+
+    assert!(sandbox.run(&["--update", "gmail"]).status.success());
+
+    assert!(sandbox.stdout(&["--info", "gmail"]).contains("me@example.com"));
+}
+
+#[test]
+fn details_can_be_set_while_replacing_a_password() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+
+    let updated = sandbox.run(&["--update", "gmail", "--url", "https://mail.example.com"]);
+
+    assert!(updated.status.success(), "stderr={}", stderr_of(&updated));
+    assert!(sandbox.stdout(&["--info", "gmail"]).contains("https://mail.example.com"));
+}
+
+#[test]
+fn details_need_exactly_one_application_to_apply_to() {
+    let sandbox = Sandbox::new();
+
+    let nowhere = sandbox.run(&["--username", "me"]);
+    assert_eq!(nowhere.status.code(), Some(5), "stderr={}", stderr_of(&nowhere));
+
+    let ambiguous = sandbox.run(&["--app", "one", "--memorizable", "two", "--username", "me"]);
+    assert_eq!(ambiguous.status.code(), Some(5), "stderr={}", stderr_of(&ambiguous));
+    assert_eq!(sandbox.stdout(&["--list"]), "", "nothing was created");
+
+    assert!(sandbox.run(&["--app", "gmail"]).status.success());
+    let nothing_to_change = sandbox.run(&["--edit", "gmail"]);
+    assert_eq!(nothing_to_change.status.code(), Some(5), "stderr={}", stderr_of(&nothing_to_change));
+}
+
+#[test]
+fn details_that_are_not_valid_create_nothing() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run(&["--app", "gmail", "--username", "\u{1b}[2J"]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert!(!has_control_characters(&stderr_of(&output)), "the refusal itself is safe to print");
+    assert_eq!(sandbox.password_of("gmail"), None);
+}
+
+#[test]
+fn info_and_edit_of_an_application_that_does_not_exist_are_not_found() {
+    let sandbox = Sandbox::new();
+
+    assert_eq!(sandbox.run(&["--info", "nope"]).status.code(), Some(3));
+    assert_eq!(sandbox.run(&["--edit", "nope", "--username", "me"]).status.code(), Some(3));
+}
+
+#[test]
+fn at_a_terminal_the_list_shows_who_signs_in_and_a_script_still_gets_only_names() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "me@example.com", "--tags", "mail"]).status.success());
+
+    let at_a_terminal = stdout_of(&sandbox.at_a_terminal(&["--list"]));
+    assert!(at_a_terminal.contains("me@example.com") && at_a_terminal.contains("mail"), "{at_a_terminal}");
+
+    assert_eq!(sandbox.stdout(&["--list"]).trim_end(), "gmail");
+}
+
+#[test]
+fn details_survive_an_export_and_an_import() {
+    let (origin, destination) = (Sandbox::new(), Sandbox::new());
+    let notes = "line one\nline two, with a comma and \"quotes\"";
+    assert!(origin
+        .run(&[
+            "--app",
+            "gmail",
+            "--username",
+            "=me",
+            "--url",
+            "https://mail.example.com",
+            "--tags",
+            "a, b",
+            "--notes",
+            notes
+        ])
+        .status
+        .success());
+    assert!(origin.run(&["--app", "plain"]).status.success());
+    let file = origin.file("vault.csv");
+    assert!(origin.run(&["--export", &file]).status.success());
+
+    let imported = destination.run(&["--import", &file]);
+
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    assert_eq!(destination.password_of("gmail"), origin.password_of("gmail"));
+    let info = destination.stdout(&["--info", "gmail"]);
+    for expected in
+        ["Username: =me", "https://mail.example.com", "a, b", "line one", "line two, with a comma and \"quotes\""]
+    {
+        assert!(info.contains(expected), "'{expected}' is missing from:\n{info}");
+    }
+    assert!(!destination.stdout(&["--info", "plain"]).contains("Username"));
+}
+
+#[test]
+fn a_file_exported_before_entries_had_details_is_still_imported() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("old.csv");
+    std::fs::write(&file, "application,password\r\ngmail,s3cret\r\n").unwrap();
+
+    let imported = sandbox.run(&["--import", &file]);
+
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some("s3cret"));
+}
+
+#[test]
+fn importing_over_an_entry_replaces_only_the_details_the_file_has() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["--app", "gmail", "--username", "kept-user", "--url", "kept.example.com"]).status.success());
+    let file = sandbox.file("new.csv");
+    std::fs::write(&file, "application,password,username,url,notes,tags\r\ngmail,s3cret,file-user,,,\r\n").unwrap();
+
+    let imported = sandbox.run(&["--import", &file, "--on-conflict", "overwrite"]);
+
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    let info = sandbox.stdout(&["--info", "gmail"]);
+    assert!(info.contains("file-user") && !info.contains("kept-user"), "{info}");
+    assert!(info.contains("kept.example.com"), "an empty cell leaves what was there:\n{info}");
+}
+
+#[test]
+fn a_file_with_details_that_are_not_valid_imports_nothing_and_names_the_line() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("bad.csv");
+    let long_tag = "x".repeat(41);
+    std::fs::write(
+        &file,
+        format!("application,password,username,url,notes,tags\r\nfine,pw1,,,,\r\nbroken,pw2,,,,{long_tag}\r\n"),
+    )
+    .unwrap();
+
+    let output = sandbox.run(&["--import", &file]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("line 3"), "{}", stderr_of(&output));
+    assert_eq!(sandbox.password_of("fine"), None, "nothing was imported");
+}
+
 // --- The console menu duplicated the terminal interface and was retired --------------------
 
 #[test]

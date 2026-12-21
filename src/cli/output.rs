@@ -1,7 +1,7 @@
 //! How the command line hands things over: secrets, prompts and summaries.
 
 use crate::app::clipboard::{copy_secret, parse_clear_after, DEFAULT_CLEAR_AFTER};
-use crate::app::display::printable;
+use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record};
 use crate::app::transfer::{ExportSummary, ImportSummary};
@@ -120,6 +120,47 @@ pub(super) fn describe_kind(record: &Record) -> String {
         }
         (Kind::Temporary, None) => "temporary".to_string(),
     }
+}
+
+/// Who signs in and the tags of an application, as shown next to its name in a list. Empty
+/// when neither was recorded.
+pub(super) fn describe_details_briefly(record: &Record) -> String {
+    let mut shown = String::new();
+    if !record.details.username.is_empty() {
+        shown.push_str(&format!("  {}", printable(&record.details.username)));
+    }
+    if !record.details.tags.is_empty() {
+        shown.push_str(&format!("  [{}]", printable(&record.details.tags.join(", "))));
+    }
+    shown
+}
+
+/// Everything the vault records about an application, one fact per line. The password is not
+/// part of a record, so it cannot appear here.
+pub(super) fn describe_record(record: &Record) -> String {
+    let details = &record.details;
+    let mut lines =
+        vec![format!("Application: {}", printable(&record.name)), format!("Kind: {}", describe_kind(record))];
+    if !details.username.is_empty() {
+        lines.push(format!("Username: {}", printable(&details.username)));
+    }
+    if !details.url.is_empty() {
+        lines.push(format!("URL: {}", printable(&details.url)));
+    }
+    if !details.tags.is_empty() {
+        lines.push(format!("Tags: {}", printable(&details.tags.join(", "))));
+    }
+    if !details.notes.is_empty() {
+        lines.push("Notes:".to_string());
+        lines.extend(details.notes.lines().map(|line| format!("  {}", printable(line))));
+    }
+    if let Some(created_at) = record.created_at {
+        lines.push(format!("Created: {} (UTC)", date_utc(created_at)));
+    }
+    if let Some(changed_at) = record.changed_at {
+        lines.push(format!("Password changed: {} (UTC)", date_utc(changed_at)));
+    }
+    lines.join("\n")
 }
 
 /// Shown after every export that wrote a file. It says who can read the file, which depends on

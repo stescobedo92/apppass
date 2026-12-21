@@ -1,12 +1,17 @@
 //! Exporting passwords to a file and importing them back.
 //!
-//! The file is CSV as defined by RFC 4180 with two columns: application name and password.
+//! The file is CSV as defined by RFC 4180.
 //!
-//! * The current format starts with the header row `application,password`. A value that a
-//!   spreadsheet would run as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
-//!   carriage return) is written with a leading apostrophe, and so is a value that itself
-//!   starts with an apostrophe, which makes the mark unambiguous. Importing removes it.
-//! * A file without that header is an export from 1.x, where every value is literal.
+//! * The current format starts with the header row
+//!   `application,password,username,url,notes,tags`. A value that a spreadsheet would run as
+//!   a formula (it starts with `=`, `+`, `-`, `@`, a tab or a carriage return) is written
+//!   with a leading apostrophe, and so is a value that itself starts with an apostrophe,
+//!   which makes the mark unambiguous. Importing removes it. Tags share one cell, separated
+//!   by commas, and notes keep their line breaks inside a quoted cell.
+//! * A file that starts with `application,password` was written before entries had details.
+//!   Its values are marked the same way.
+//! * A file without a header is an export from 1.x, with two columns where every value is
+//!   literal.
 //!
 //! An export is a plain-text copy of the vault. It never replaces an existing file unless
 //! asked, and it is all or nothing: if any password cannot be read, no file is written.
@@ -21,6 +26,7 @@
 //! every name is checked against the vault, before a single password is written. A file with
 //! any problem imports nothing.
 
+use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::Kind;
@@ -28,7 +34,10 @@ use crate::app::{keyring, names};
 use std::collections::HashSet;
 
 /// First row of a file in the current format.
-pub const HEADER: [&str; 2] = ["application", "password"];
+pub const HEADER: [&str; 6] = ["application", "password", "username", "url", "notes", "tags"];
+
+/// First row of a file written before entries had details.
+const HEADER_WITHOUT_DETAILS: [&str; 2] = ["application", "password"];
 
 /// How many problems of a file are spelled out before summarising the rest.
 const PROBLEMS_SHOWN: usize = 8;
@@ -62,6 +71,9 @@ impl OnConflict {
 struct Row {
     name: String,
     password: String,
+    /// What the file says about the application. A cell that is empty, or a column the file
+    /// does not have, leaves that detail as it is.
+    details: DetailsChange,
     /// Whether the vault already has a password under this name.
     exists: bool,
 }
@@ -122,7 +134,7 @@ fn protect(value: &str) -> std::borrow::Cow<'_, str> {
 /// [`AppError::File`] if `path` exists and `force` is false, or cannot be written.
 pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
     let mut summary = ExportSummary::default();
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut rows: Vec<[String; 6]> = Vec::new();
     let mut without_password: Vec<String> = Vec::new();
 
     keyring::purge_expired();
@@ -132,7 +144,10 @@ pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
             continue;
         }
         match password {
-            Some(password) => rows.push((record.name, password)),
+            Some(password) => {
+                let details = record.details;
+                rows.push([record.name, password, details.username, details.url, details.notes, details.tags.join(",")])
+            }
             None => without_password.push(record.name),
         }
     }
@@ -151,8 +166,8 @@ pub fn export_passwords(path: &str, force: bool) -> AppResult<ExportSummary> {
     let file_error = |error: std::io::Error| AppError::file(path, error);
     let csv_error = |error: csv::Error| AppError::file(path, std::io::Error::other(error));
     writer.write_record(HEADER).map_err(csv_error)?;
-    for (name, password) in &rows {
-        writer.write_record([protect(name).as_ref(), protect(password).as_ref()]).map_err(csv_error)?;
+    for row in &rows {
+        writer.write_record(row.iter().map(|value| protect(value).into_owned())).map_err(csv_error)?;
     }
     let content = writer.into_inner().map_err(|error| file_error(error.into_error()))?;
 
@@ -225,6 +240,19 @@ fn restore(value: &str) -> &str {
     value.strip_prefix('\'').unwrap_or(value)
 }
 
+/// The line of the file, counting from 1, on which the record that the reader places at
+/// `byte` begins.
+///
+/// The reader's own line count is one short for every record after a CRLF: it notes where a
+/// record starts before it has consumed the line feed that ended the previous one. Files
+/// written by apppass end their rows with CRLF, so the count is done here instead.
+fn line_of(content: &[u8], byte: u64) -> u64 {
+    let reported = usize::try_from(byte).unwrap_or(content.len()).min(content.len());
+    let line_breaks_left = content[reported..].iter().take_while(|byte| matches!(byte, b'\r' | b'\n')).count();
+    let start = reported + line_breaks_left;
+    1 + content[..start].iter().filter(|byte| **byte == b'\n').count() as u64
+}
+
 /// Reads and validates `path` and classifies every row against the vault, without writing
 /// anything.
 ///
@@ -240,7 +268,9 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
     let mut rows: Vec<Row> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut problems: Vec<String> = Vec::new();
-    let mut current_format = false;
+    // What the first row says about the file: how many columns every row has, and whether
+    // values carry the apostrophe mark. Without a header it is a 1.x export.
+    let (mut columns, mut marked) = (HEADER_WITHOUT_DETAILS.len(), false);
 
     for (number, record) in reader.records().enumerate() {
         let record = match record {
@@ -250,18 +280,35 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
                 break;
             }
         };
-        let line = record.position().map_or(number as u64 + 1, |position| position.line());
+        let line = record.position().map_or(number as u64 + 1, |position| line_of(&content, position.byte()));
 
-        if number == 0 && record.iter().eq(HEADER) {
-            current_format = true;
+        if number == 0 && (record.iter().eq(HEADER) || record.iter().eq(HEADER_WITHOUT_DETAILS)) {
+            (columns, marked) = (record.len(), true);
             continue;
         }
-        if record.len() != 2 {
-            problems.push(format!("line {line}: expected 2 fields (application,password), found {}", record.len()));
+        if record.len() != columns {
+            problems.push(format!(
+                "line {line}: expected {columns} fields ({}), found {}",
+                HEADER[..columns].join(","),
+                record.len()
+            ));
             continue;
         }
-        let (name, password) =
-            if current_format { (restore(&record[0]), restore(&record[1])) } else { (&record[0], &record[1]) };
+        let cell = |column: usize| match record.get(column) {
+            Some(value) if marked => restore(value),
+            Some(value) => value,
+            None => "",
+        };
+        let (name, password) = (cell(0), cell(1));
+        // An empty cell says nothing about that detail: it does not clear what the vault has.
+        let detail = |column: usize| Some(cell(column)).filter(|value| !value.is_empty()).map(String::from);
+        let details = DetailsChange {
+            username: detail(2),
+            url: detail(3),
+            notes: detail(4),
+            tags: detail(5).map(|tags| parse_tags(&tags)),
+        }
+        .validated();
 
         if let Err(error) = names::validate(name) {
             problems.push(format!("line {line}: {error}"));
@@ -270,7 +317,12 @@ pub fn plan_import(path: &str) -> AppResult<ImportPlan> {
         } else if !seen.insert(name.to_string()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
-            rows.push(Row { name: name.to_string(), password: password.to_string(), exists: false });
+            match details {
+                Ok(details) => {
+                    rows.push(Row { name: name.to_string(), password: password.to_string(), details, exists: false })
+                }
+                Err(error) => problems.push(format!("line {line}: '{name}': {error}")),
+            }
         }
     }
 
@@ -314,8 +366,16 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict) -> AppResult<Import
                 summary.skipped += 1;
                 continue;
             }
-            (true, _) => keyring::save_password(&row.name, &row.password, Kind::Custom).map(|()| true),
-            (false, _) => keyring::create_password(&row.name, &row.password, Kind::Custom).map(|()| false),
+            (true, _) => keyring::save_password(&row.name, &row.password, Kind::Custom)
+                .and_then(|()| match row.details.is_empty() {
+                    true => Ok(()),
+                    false => keyring::change_details(&row.name, row.details.clone()).map(|_| ()),
+                })
+                .map(|()| true),
+            (false, _) => {
+                let details = row.details.clone().into_details();
+                keyring::create_password_with_details(&row.name, &row.password, Kind::Custom, details).map(|()| false)
+            }
         };
         match written {
             Ok(true) => summary.replaced += 1,
@@ -334,6 +394,7 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict) -> AppResult<Import
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::details::Details;
     use crate::app::error::AppError;
     use crate::app::index::Kind;
     use crate::app::keyring::{get_from_keyring, purge_expired, record_of, records, save_password};
@@ -388,6 +449,21 @@ mod tests {
     }
 
     #[test]
+    fn line_numbers_are_right_whatever_ends_the_lines() {
+        for line_break in ["\n", "\r\n"] {
+            let content = ["one,1", "two,2", "", "four,4"].join(line_break);
+            let mut reader = csv::ReaderBuilder::new().has_headers(false).from_reader(content.as_bytes());
+
+            let lines: Vec<u64> = reader
+                .records()
+                .map(|record| line_of(content.as_bytes(), record.unwrap().position().unwrap().byte()))
+                .collect();
+
+            assert_eq!(lines, [1, 2, 4], "with {line_break:?}: an empty line is skipped but counted");
+        }
+    }
+
+    #[test]
     fn the_export_starts_with_the_header_of_the_current_format() {
         memory::fresh();
         save_password("gmail", "s3cret", Kind::Auto).unwrap();
@@ -395,15 +471,22 @@ mod tests {
 
         export_passwords(file.as_str(), false).unwrap();
 
-        assert_eq!(read(&file), "application,password\r\ngmail,s3cret\r\n");
+        assert_eq!(read(&file), "application,password,username,url,notes,tags\r\ngmail,s3cret,,,,\r\n");
     }
 
     #[test]
     fn values_a_spreadsheet_would_run_as_formulas_are_neutralised_and_restored_on_import() {
         memory::fresh();
         let dangerous = [("=cmd|calc", "=1+1"), ("+plus", "+SUM(A1)"), ("-minus", "-2+3"), ("@at", "@import")];
+        // The details are as much a way into a spreadsheet as the name and the password.
+        let details = Details {
+            username: "=HYPERLINK(1)".into(),
+            url: "+1".into(),
+            notes: "-1".into(),
+            tags: vec!["@tag".into()],
+        };
         for (name, password) in dangerous {
-            save_password(name, password, Kind::Custom).unwrap();
+            keyring::create_password_with_details(name, password, Kind::Custom, details.clone()).unwrap();
         }
         let file = TempPath::new("formulas.csv");
 
@@ -411,6 +494,7 @@ mod tests {
 
         let exported = read(&file);
         for line in exported.lines().skip(1) {
+            assert_eq!(line.split(',').count(), HEADER.len(), "{line}");
             for field in line.split(',') {
                 let field = field.trim_matches('"');
                 assert!(field.starts_with('\''), "a field that looks like a formula is not protected: {line}");
@@ -422,6 +506,7 @@ mod tests {
         import_passwords(file.as_str(), OnConflict::Fail).unwrap();
         for (name, password) in dangerous {
             assert_eq!(get_from_keyring(name).unwrap(), password, "{name}");
+            assert_eq!(record_of(name).unwrap().unwrap().details, details, "{name}");
         }
     }
 
