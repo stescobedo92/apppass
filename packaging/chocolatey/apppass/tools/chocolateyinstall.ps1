@@ -2,8 +2,8 @@
 
 $packageName = $env:ChocolateyPackageName
 $toolsDir    = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
-$url64       = 'https://github.com/stescobedo92/apppass/releases/download/v1.0.0/apppass-x86_64-pc-windows-msvc.zip'
-$checksum64  = 'f086e11f6ad4b3460f35d9c54d13aa42299abd7622b10d4dc739d16a77015c34'
+$url64       = 'https://github.com/stescobedo92/apppass/releases/download/v2.0.0/apppass-x86_64-pc-windows-msvc.zip'
+$checksum64  = '5276a7641bafb3b93aff4b160916982660f1018497f862cba6eeccc2a5285d54'
 
 $packageArgs = @{
   packageName   = $packageName

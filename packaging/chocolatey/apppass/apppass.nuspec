@@ -2,7 +2,7 @@
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>apppass</id>
-    <version>1.0.0</version>
+    <version>2.0.0</version>
     <title>apppass (Install)</title>
     <authors>Sergio Triana Escobedo</authors>
     <owners>stescobedo92</owners>
@@ -24,7 +24,7 @@
       - Highly secure and optimized for performance.
     </description>
     
-    <releaseNotes>https://github.com/stescobedo92/apppass/releases/tag/v1.0.0</releaseNotes>
+    <releaseNotes>https://github.com/stescobedo92/apppass/releases/tag/v2.0.0</releaseNotes>
     <copyright>Copyright 2026 Sergio Triana Escobedo</copyright>
     
     <tags>apppass password-generator security cli tui rust cross-platform utility</tags>

@@ -1,8 +1,8 @@
 class Apppass < Formula
   desc "Generate secure passwords for your applications."
   homepage "https://github.com/stescobedo92/apppass"
-  url "https://github.com/stescobedo92/apppass/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "ddeef950f2e12fc83e3d1633ff911ff5db2e768e1c2d7fa44097520f0a9fe0b0"
+  url "https://github.com/stescobedo92/apppass/archive/refs/tags/v2.0.0.tar.gz"
+  sha256 "a23eac65158e4a6447ab09202adc43c7a5a6656b024fd3ded672fd24628b09bf"
   license "GPL-3.0-only"
 
   depends_on "rust" => :build
