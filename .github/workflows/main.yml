@@ -231,3 +231,36 @@ jobs:
             --title "Release $TAG" \
             --notes-file notes.md \
             --verify-tag
+
+  # The manifests of the package managers, written from what was just published: its version,
+  # its addresses and its checksums. They are left as an artifact of this run for a maintainer
+  # to commit and to submit. This job can only read the repository, and it runs after the
+  # release exists: if it fails, the release is still there.
+  manifests:
+    name: Package Manifests
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write the manifests from the release
+        shell: bash
+        run: sh packaging/update-manifests.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Show what changed
+        shell: bash
+        run: git diff -- packaging
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-manifests
+          path: |
+            packaging/winget
+            packaging/scoop
+            packaging/chocolatey
+            packaging/homebrew
+          if-no-files-found: error

@@ -2826,6 +2826,214 @@ fn no_template_placeholders_are_left_in_the_project() {
 }
 
 // ---------------------------------------------------------------------------------------
+// The package manifests are written from a published release, not by hand.
+// `packaging/update-manifests.sh` is a shell script: these run where there is a shell, which
+// includes the two kinds of `sed` it must work with (GNU on Linux, BSD on macOS).
+// ---------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod manifests {
+    use super::{project_files_under, Sandbox};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const WINDOWS_ARCHIVE: &str = "apppass-x86_64-pc-windows-msvc.zip";
+    const WINDOWS_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const SOURCE_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    /// A copy of `packaging/` in a directory of its own, for the script to rewrite.
+    fn copy_of_packaging(sandbox: &Sandbox) -> PathBuf {
+        let copy = sandbox.dir.join("packaging");
+        for (name, _) in project_files_under("packaging") {
+            let from = Path::new(env!("CARGO_MANIFEST_DIR")).join(&name);
+            let to = sandbox.dir.join(&name);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(from, to).unwrap();
+        }
+        copy
+    }
+
+    /// The `sha256sums.txt` of a release, as the workflow writes it: one line per archive.
+    /// The runner of the Windows build marks its file as binary with an asterisk.
+    fn checksums(sandbox: &Sandbox, lines: &[(&str, &str)]) -> String {
+        let text: String = lines.iter().map(|(sum, name)| format!("{sum}  {name}\n")).collect();
+        let path = sandbox.dir.join("sha256sums.txt");
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn a_release(sandbox: &Sandbox) -> String {
+        checksums(
+            sandbox,
+            &[
+                (
+                    "3333333333333333333333333333333333333333333333333333333333333333",
+                    "apppass-aarch64-apple-darwin.tar.gz",
+                ),
+                (WINDOWS_SHA, &format!("*{WINDOWS_ARCHIVE}")),
+                (
+                    "4444444444444444444444444444444444444444444444444444444444444444",
+                    "apppass-x86_64-unknown-linux-gnu.tar.gz",
+                ),
+            ],
+        )
+    }
+
+    fn update(packaging: &Path, arguments: &[&str]) -> Output {
+        Command::new("sh").arg(packaging.join("update-manifests.sh")).args(arguments).output().unwrap()
+    }
+
+    fn read(packaging: &Path, file: &str) -> String {
+        std::fs::read_to_string(packaging.join(file)).unwrap()
+    }
+
+    /// Every file of the copy, to tell whether anything was touched.
+    fn snapshot(packaging: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else {
+                    found.push((path.clone(), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(packaging, &mut found);
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn the_manifests_are_written_for_a_release_from_its_checksums() {
+        let sandbox = Sandbox::new();
+        let packaging = copy_of_packaging(&sandbox);
+        let lines_before: Vec<usize> =
+            snapshot(&packaging).iter().map(|(_, bytes)| bytes.split(|b| *b == b'\n').count()).collect();
+
+        let output = update(&packaging, &["9.8.7", &a_release(&sandbox), SOURCE_SHA]);
+        assert!(output.status.success(), "stderr={}", String::from_utf8_lossy(&output.stderr));
+
+        let download = format!("/releases/download/v9.8.7/{WINDOWS_ARCHIVE}");
+        let winget = read(&packaging, "winget/apppass.yaml");
+        assert!(winget.contains("PackageVersion: 9.8.7"), "{winget}");
+        assert!(winget.contains(&download), "{winget}");
+        assert!(winget.contains(&format!("InstallerSha256: {WINDOWS_SHA}")), "{winget}");
+
+        let scoop = read(&packaging, "scoop/apppass.json");
+        assert!(scoop.contains("\"version\": \"9.8.7\""), "{scoop}");
+        assert!(scoop.contains(&download), "{scoop}");
+        assert!(scoop.contains(&format!("\"hash\": \"sha256:{WINDOWS_SHA}\"")), "{scoop}");
+        assert!(
+            scoop.contains("/releases/download/v$version/"),
+            "the address that Scoop fills in was rewritten: {scoop}"
+        );
+
+        let nuspec = read(&packaging, "chocolatey/apppass/apppass.nuspec");
+        assert!(nuspec.contains("<version>9.8.7</version>"), "{nuspec}");
+        assert!(nuspec.contains("/releases/tag/v9.8.7</releaseNotes>"), "{nuspec}");
+
+        let install = read(&packaging, "chocolatey/apppass/tools/chocolateyinstall.ps1");
+        assert!(install.contains(&download), "{install}");
+        assert!(install.contains(&format!("'{WINDOWS_SHA}'")), "{install}");
+
+        let formula = read(&packaging, "homebrew/apppass.rb");
+        assert!(formula.contains("/archive/refs/tags/v9.8.7.tar.gz"), "{formula}");
+        assert!(formula.contains(&format!("sha256 \"{SOURCE_SHA}\"")), "{formula}");
+
+        // Nothing of the release they described before is left, and nothing else moved.
+        let after = snapshot(&packaging);
+        for (path, bytes) in &after {
+            let text = String::from_utf8_lossy(bytes);
+            if path.extension().is_some_and(|extension| extension == "sh" || extension == "md") {
+                continue;
+            }
+            for old in [
+                "f086e11f6ad4b3460f35d9c54d13aa42299abd7622b10d4dc739d16a77015c34",
+                "ddeef950f2e12fc83e3d1633ff911ff5db2e768e1c2d7fa44097520f0a9fe0b0",
+            ] {
+                assert!(!text.contains(old), "{} still has a checksum of the release before", path.display());
+            }
+        }
+        let lines_after: Vec<usize> = after.iter().map(|(_, bytes)| bytes.split(|b| *b == b'\n').count()).collect();
+        assert_eq!(lines_after, lines_before, "lines were added or removed");
+    }
+
+    #[test]
+    fn writing_them_again_for_the_same_release_changes_nothing() {
+        let sandbox = Sandbox::new();
+        let packaging = copy_of_packaging(&sandbox);
+        let release = a_release(&sandbox);
+        assert!(update(&packaging, &["9.8.7", &release, SOURCE_SHA]).status.success());
+        let once = snapshot(&packaging);
+
+        assert!(update(&packaging, &["9.8.7", &release, SOURCE_SHA]).status.success());
+
+        assert!(snapshot(&packaging) == once);
+    }
+
+    #[test]
+    fn a_release_without_the_windows_archive_leaves_the_manifests_as_they_were() {
+        let sandbox = Sandbox::new();
+        let packaging = copy_of_packaging(&sandbox);
+        let before = snapshot(&packaging);
+        let release = checksums(&sandbox, &[(WINDOWS_SHA, "apppass-x86_64-unknown-linux-gnu.tar.gz")]);
+
+        let output = update(&packaging, &["9.8.7", &release, SOURCE_SHA]);
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(WINDOWS_ARCHIVE));
+        assert!(snapshot(&packaging) == before, "something was rewritten");
+    }
+
+    #[test]
+    fn what_is_not_a_version_or_a_checksum_is_refused_and_nothing_is_rewritten() {
+        let sandbox = Sandbox::new();
+        let packaging = copy_of_packaging(&sandbox);
+        let before = snapshot(&packaging);
+        let release = a_release(&sandbox);
+        let not_a_file = sandbox.file("no-such-file.txt");
+
+        let refused: [[&str; 3]; 7] = [
+            ["v9.8.7", &release, SOURCE_SHA],
+            ["9.8", &release, SOURCE_SHA],
+            ["latest", &release, SOURCE_SHA],
+            ["9.8.7|e touch x|", &release, SOURCE_SHA],
+            ["9.8.7\n1.0.0", &release, SOURCE_SHA],
+            ["9.8.7", &release, "abc123"],
+            ["9.8.7", &not_a_file, SOURCE_SHA],
+        ];
+        for arguments in refused {
+            let output = update(&packaging, &arguments);
+            assert!(!output.status.success(), "{arguments:?} was accepted");
+            assert!(snapshot(&packaging) == before, "{arguments:?} rewrote something");
+        }
+
+        // A checksum in the list that is not one is no better than none.
+        let damaged = checksums(&sandbox, &[("not-a-checksum", WINDOWS_ARCHIVE)]);
+        assert!(!update(&packaging, &["9.8.7", &damaged, SOURCE_SHA]).status.success());
+        assert!(snapshot(&packaging) == before);
+        // Neither is one that is there twice.
+        let twice = checksums(&sandbox, &[(WINDOWS_SHA, WINDOWS_ARCHIVE), (SOURCE_SHA, WINDOWS_ARCHIVE)]);
+        assert!(!update(&packaging, &["9.8.7", &twice, SOURCE_SHA]).status.success());
+        assert!(snapshot(&packaging) == before);
+    }
+
+    #[test]
+    fn it_says_how_it_is_used_when_the_arguments_are_not_what_it_takes() {
+        let sandbox = Sandbox::new();
+        let packaging = copy_of_packaging(&sandbox);
+
+        for arguments in [vec![], vec!["9.8.7", "only-two"]] {
+            let output = update(&packaging, &arguments);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Usage"), "{arguments:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Build hardening that nothing else would notice being removed.
 // ---------------------------------------------------------------------------------------
 

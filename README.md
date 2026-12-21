@@ -9,7 +9,15 @@
 
 ## 🔧 **Installation**
 
-Install `apppass` easily with:
+### **Release archives**
+
+Every [release](https://github.com/stescobedo92/apppass/releases) has an archive for Linux
+(x86_64), macOS (Apple silicon) and Windows (x86_64), with one file in it: the program. Put it
+somewhere on your `PATH`. [Verifying a Release](#verifying-a-release) says how to check that an
+archive is the one the project built.
+
+The package managers below are updated after each release, each at its own pace, and may still
+offer the one before: `apppass --version` says which you have.
 
 ### **Homebrew (macOS & Linux)**
 
@@ -47,6 +55,13 @@ $ cargo install apppass --no-default-features --features console
 
 # Install with only TUI (interactive UI) support  
 $ cargo install apppass --no-default-features --features tui
+```
+
+`cargo install apppass` installs what is published on crates.io. To build a release from its
+tag instead, with the dependency versions it was tested with:
+
+```bash
+$ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --locked
 ```
 
 ### **Available Features**
@@ -728,6 +743,7 @@ line feed. Any implementation of those two algorithms, libsodium for one, opens 
 ---
 
 <a id="verifying-a-release"></a>
+<a id="verifying-a-release"></a>
 ## 🔏 **Verifying a Release**
 
 Every archive attached to a release is built by the project's GitHub Actions workflow from the
@@ -740,7 +756,8 @@ gh attestation verify apppass-x86_64-unknown-linux-gnu.tar.gz --repo stescobedo9
 
 The SHA-256 checksums are listed in the release notes and in `sha256sums.txt`. The binaries are not
 code-signed with an operating-system certificate, so Windows SmartScreen and macOS Gatekeeper may
-still warn the first time you run them.
+still warn the first time you run them. [`packaging/README.md`](packaging/README.md#code-signing)
+says what signing them would take.
 
 When installing with Cargo, use `cargo install apppass --locked` to build with the same audited
 dependency versions.

@@ -1,9 +1,11 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-21)
 
 A security release. It resolves the 26 findings of the security review of December 2026, and
-changes how passwords are entered and shown, which is why it is a new major version.
+changes how passwords are entered and shown, which is why it is a new major version. It also adds
+an optional master password, a trash, a history of previous passwords, encrypted exports and
+imports from other password managers.
 
 ### Upgrading from 1.x
 
@@ -102,6 +104,10 @@ changes how passwords are entered and shown, which is why it is a new major vers
 - `--dry-run` for imports.
 - A security model in the README and a security policy in `SECURITY.md`.
 - Release archives carry a signed build provenance attestation.
+- The package manifests (Winget, Scoop, Chocolatey, Homebrew) are written from a published
+  release by `packaging/update-manifests.sh`: its version, its addresses and its checksums. The
+  release workflow runs it and leaves the result as an artifact. `packaging/README.md` says what
+  signing the binaries for Windows and macOS would take.
 
 ### Fixed
 
