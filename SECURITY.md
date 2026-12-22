@@ -46,6 +46,7 @@ These are known limits of the design, documented in the same section, and not vu
 - a program that can write to the credential store can delete a vault, or put back an older copy
   of it, and one that watches you type the master password, or reads the memory of `apppass`
   while the vault is unlocked, is not stopped by it;
+- while `apppass unlock` keeps a vault open, any program running as you can get its key;
 - changing the master password does not make a new encryption key;
 - an exported CSV file contains the passwords in plain text, unless it was exported with
   `--encrypt`;

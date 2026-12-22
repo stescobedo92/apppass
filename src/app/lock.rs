@@ -336,6 +336,30 @@ pub fn unlock(master_password: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Unlocks the vault with its data key, which another process of apppass kept. Returns whether
+/// it is the key of the vault: called as the store says, and able to read the list, which a
+/// protected vault always has. If it is not, the vault stays locked.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the credential store cannot be read.
+pub fn unlock_with_key(key: Key, id: &str) -> AppResult<bool> {
+    if Descriptor::read()?.is_none_or(|descriptor| descriptor.id != id) {
+        return Ok(false);
+    }
+    with_state(|state| *state = State::Unlocked { key, id: id.to_string(), converting: None });
+    match index::load() {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            lock();
+            match error {
+                AppError::Store(_) => Err(error),
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
 /// Checks that `master_password` is the master password of the vault, without changing
 /// anything. It is asked for again before it is changed or removed from a session that was
 /// left unlocked: whoever finds it open must not be able to lock its owner out.
@@ -487,7 +511,12 @@ pub fn change_master_password(new_master_password: &str) -> AppResult<()> {
             State::Unlocked { id: current, .. } if current == id => descriptor.write(),
             _ => Err(AppError::Locked),
         }
-    })
+    })?;
+    // Whoever changes it expects to be asked for the new one from now on.
+    match crate::app::session::end() {
+        Ok(_) => Ok(()),
+        Err(error) => Err(AppError::Inconsistent(format!("the master password was changed, but {error}"))),
+    }
 }
 
 /// Removes the master password of an unlocked vault: everything is decrypted and stored as
@@ -499,11 +528,19 @@ pub fn change_master_password(new_master_password: &str) -> AppResult<()> {
 /// master password; [`AppError::Inconsistent`] if the list of the vault does not decrypt, in
 /// which case nothing is changed.
 pub fn unprotect() -> AppResult<()> {
-    converting(Direction::Unseal).map(|_| ())
+    converting(Direction::Unseal)?;
+    // The key that a session has reads nothing any more.
+    let _ = crate::app::session::end();
+    Ok(())
 }
 
 /// The data key of a vault that is protected and unlocked, and its name.
-fn unlocked_key() -> AppResult<(Key, String)> {
+///
+/// # Errors
+///
+/// [`AppError::Locked`] if it is not unlocked; [`AppError::InvalidInput`] if it has no master
+/// password.
+pub fn unlocked_key() -> AppResult<(Key, String)> {
     match state()? {
         State::Unlocked { key, id, .. } => Ok((key, id)),
         State::Locked | State::Unknown => Err(AppError::Locked),

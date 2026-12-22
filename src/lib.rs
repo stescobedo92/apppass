@@ -34,6 +34,12 @@ pub fn run() -> i32 {
         return app::clipboard::run_helper(clear_after);
     }
 
+    // The process that keeps a vault unlocked is also this same program.
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(app::session::HELPER_FLAG) {
+        return app::session::run_helper(arguments.next().and_then(|seconds| seconds.parse().ok()).unwrap_or(0));
+    }
+
     #[cfg(feature = "console")]
     {
         cli::run()

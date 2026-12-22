@@ -89,6 +89,10 @@ pub fn answer(words: &[String]) -> i32 {
     if vaults::select_asked(vault_in(before)).is_err() {
         return 0; // a vault that does not exist has nothing to offer
     }
+    // A vault that `apppass unlock` left open has names to offer.
+    if crate::app::lock::is_locked().unwrap_or(false) {
+        let _ = crate::app::session::attach();
+    }
     for candidate in candidates(&super::commands::command(), before, current, &Vault) {
         println!("{candidate}");
     }

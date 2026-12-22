@@ -757,6 +757,35 @@ What it means in practice:
   nothing names any more. `--master-password repair` starts an empty list, and `--adopt NAME`
   lists again an entry whose name you remember.
 
+<a id="unlock-session"></a>
+#### Not typing it every time
+
+`unlock` keeps the vault open for a while, for the commands that come after:
+
+```bash
+$ ./apppass unlock --for 15m             # s, m or h; 15 minutes if not said, 12 hours at most
+Master password:
+The vault is unlocked for 15 minutes. `apppass lock` locks it before.
+
+$ ./apppass get gmail
+(unlocked for 14 minutes more; `apppass lock` ends it)
+Password for 'gmail' copied to the clipboard. It will be cleared in 45 seconds.
+
+$ ./apppass lock
+The vault is locked.
+```
+
+A process that stays in the background keeps the key in its memory, and it is written nowhere. It
+ends when the time is up, with `apppass lock`, or when you turn the computer off. Closing the
+terminal does not end it.
+
+**While it lasts, any program that runs as you can get into the vault**, as if it had no master
+password: ask for no more time than you need. Even then the master password is needed to change it,
+to remove it and to destroy a vault, so whoever finds your terminal open cannot lock you out. The
+interactive interface does not use the session: it asks when it starts and has its own auto-lock.
+
+#### How it is stored
+
 The data is encrypted with a random 256-bit key and XChaCha20-Poly1305. That key is stored wrapped
 with a key derived from the master password by Argon2id (64 MiB, three passes), so changing the
 master password does not rewrite the vault. Each value is tied to the entry it belongs to, and a
@@ -882,7 +911,9 @@ passwords and deleted entries are under `apppass-history` and `apppass-trash`, a
 `apppass-meta` holds the list of applications with what is recorded about each, and your settings.
 A [separate vault](#separate-vaults) called `work` uses the same names followed by `@work`.
 Nothing is written anywhere else: there is no database file, no configuration file and no log.
-`apppass` has no network code, no telemetry and no update check.
+`apppass` never connects to another computer: it has no telemetry and no update check. The only
+thing that listens is the process of an [`unlock` session](#unlock-session), while one lasts, and
+only this computer can reach it.
 
 ### What this protects you from
 

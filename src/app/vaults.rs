@@ -199,6 +199,7 @@ pub fn destroy() -> AppResult<usize> {
     let Some(name) = current() else {
         return Err(AppError::InvalidInput("the default vault cannot be deleted".to_string()));
     };
+    crate::app::session::end()?;
     let destroyed = index::transaction(|vault| {
         let applications = vault.index().records().len();
         lock::destroy_values(vault.index())?;

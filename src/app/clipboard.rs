@@ -108,7 +108,7 @@ pub fn last_copied() -> Option<String> {
 
 /// Keeps the helper running after this process has ended and its terminal has closed.
 #[cfg(not(test))]
-fn detach(command: &mut std::process::Command) {
+pub fn detach(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -138,7 +138,7 @@ fn detach(command: &mut std::process::Command) {
 /// This is the only `unsafe` code in the application.
 #[cfg(all(windows, not(test)))]
 #[allow(unsafe_code)]
-fn keep_standard_streams_out_of_children() {
+pub fn keep_standard_streams_out_of_children() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
 

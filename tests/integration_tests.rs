@@ -3278,3 +3278,100 @@ fn completing_looks_in_the_vault_that_the_line_names() {
     assert_eq!(sandbox.stdout(&["__complete", ":", "get"]), "");
     assert_eq!(sandbox.stdout(&["__complete", ":", "--vault", "work", "get"]), "vpn\n");
 }
+
+// ---------------------------------------------------------------------------------------
+// A session: a vault with a master password that stays unlocked for a while.
+// ---------------------------------------------------------------------------------------
+
+/// A protected vault that `unlock` opened for `time`.
+fn vault_with_a_session(time: &str) -> (Sandbox, String) {
+    let (sandbox, password) = protected_vault();
+    let opened = sandbox.unlocked(&["unlock", "--for", time]);
+    assert!(opened.status.success(), "stderr={}", stderr_of(&opened));
+    (sandbox, password)
+}
+
+#[test]
+fn while_a_session_lasts_the_master_password_is_not_asked_for() {
+    let (sandbox, password) = vault_with_a_session("30s");
+
+    assert_eq!(sandbox.password_of("gmail").as_deref(), Some(password.as_str()));
+    assert!(sandbox.run(&["add", "bank"]).status.success(), "and it can be written to");
+    assert_eq!(sandbox.stdout(&["list"]), "bank\ngmail\n");
+    assert_eq!(sandbox.stdout(&["__complete", ":g", "get"]), "gmail\n", "and its names completed");
+    assert!(sandbox.stdout(&["master-password", "status"]).contains("unlocked for"));
+
+    let locked = sandbox.run(&["lock"]);
+    assert!(locked.status.success(), "stderr={}", stderr_of(&locked));
+    assert_eq!(sandbox.run(&["get", "gmail"]).status.code(), Some(7), "it is locked again");
+    assert!(stdout_of(&sandbox.run(&["lock"])).contains("already locked"));
+}
+
+#[test]
+fn a_session_ends_when_its_time_is_up() {
+    let (sandbox, _) = vault_with_a_session("2s");
+    assert!(sandbox.run(&["list"]).status.success());
+
+    std::thread::sleep(std::time::Duration::from_millis(3200));
+
+    assert_eq!(sandbox.run(&["list"]).status.code(), Some(7));
+    assert!(!sandbox.stored_file("apppass-meta", "session").exists(), "what was recorded of it is gone too");
+}
+
+#[test]
+fn the_key_of_a_session_is_written_nowhere() {
+    let (sandbox, password) = vault_with_a_session("30s");
+
+    let stored = sandbox.everything_stored();
+    sandbox.run(&["lock"]);
+
+    assert!(!stored.contains(&password) && !stored.contains(MASTER));
+    let record: serde_json::Value =
+        serde_json::from_str(stored.lines().find(|line| line.contains("\"token\"")).expect("the session is recorded"))
+            .unwrap();
+    let fields: Vec<&String> = record.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "port", "token", "until", "version"], "and nothing else about it");
+}
+
+#[test]
+fn whoever_finds_a_session_open_cannot_change_or_remove_the_master_password() {
+    let (sandbox, _) = vault_with_a_session("30s");
+
+    for action in ["change", "remove", "repair"] {
+        let output = sandbox.run_with_input(&["master-password", action], "another horse entirely\n");
+        assert_eq!(output.status.code(), Some(7), "{action}: stderr={}", stderr_of(&output));
+    }
+
+    assert!(sandbox.unlocked(&["master-password", "remove", "--yes"]).status.success(), "its owner can");
+    assert!(!sandbox.stored_file("apppass-meta", "session").exists(), "and the session goes with it");
+    assert!(sandbox.run(&["list"]).status.success());
+}
+
+#[test]
+fn a_session_needs_a_master_password_and_the_right_one() {
+    let unprotected = Sandbox::new();
+    assert_eq!(unprotected.run(&["unlock"]).status.code(), Some(5));
+    assert!(stdout_of(&unprotected.run(&["lock"])).contains("no master password"));
+
+    let (sandbox, _) = protected_vault();
+    let wrong = sandbox.run_with_env(&[("APPPASS_MASTER_PASSWORD", "correct horse battery stapl3")], &["unlock"]);
+    assert_eq!(wrong.status.code(), Some(7));
+    assert_eq!(sandbox.unlocked(&["unlock", "--for", "13h"]).status.code(), Some(5));
+    assert_eq!(sandbox.run(&["list"]).status.code(), Some(7), "nothing was opened");
+}
+
+#[test]
+fn a_session_is_of_one_vault() {
+    let sandbox = Sandbox::new();
+    for vault in ["one", "two"] {
+        assert!(sandbox.run(&["vault", "create", vault]).status.success());
+        let set = sandbox.run_with_input(&["--vault", vault, "master-password", "set"], &format!("{MASTER}\n"));
+        assert!(set.status.success(), "stderr={}", stderr_of(&set));
+    }
+
+    assert!(sandbox.unlocked(&["--vault", "one", "unlock", "--for", "30s"]).status.success());
+
+    assert!(sandbox.run(&["--vault", "one", "list"]).status.success());
+    assert_eq!(sandbox.run(&["--vault", "two", "list"]).status.code(), Some(7));
+    assert!(sandbox.run(&["--vault", "one", "lock"]).status.success());
+}

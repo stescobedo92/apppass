@@ -16,7 +16,7 @@ use crate::app::keyring::{
     list_applications, move_to_trash, previous_password, record_for, repair, restore, roll_back, trash, Disposal,
     Health,
 };
-use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
+use crate::app::limits::{configured_length, parse_length, parse_session, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::lock;
 use crate::app::otp::generate_temporary;
 use crate::app::passphrase::{parse_words, DEFAULT_WORDS};
@@ -24,13 +24,14 @@ use crate::app::password::{
     create_generated, generate, generate_memorizable_password, get_password_for_specify_app, regenerate,
     update_password,
 };
+use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
-    describe_kind, describe_record, describe_trash, export_warning, read_master_password, read_new_password,
-    read_passphrase, strength, Delivery,
+    describe_kind, describe_record, describe_time, describe_trash, export_warning, read_master_password,
+    read_new_password, read_passphrase, strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -104,6 +105,8 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         }
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
+        "unlock" => open_session(parse_session(text("for").unwrap_or_default())?),
+        "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
 }
@@ -138,7 +141,7 @@ fn manage_vaults(given: &clap::ArgMatches) -> AppResult<()> {
         return Ok(());
     }
     vaults::select(name)?;
-    unlock_vault()?;
+    unlock_with_the_master_password()?;
     let applications = list_applications()?.len();
     let question = format!(
         "Destroy the vault '{}' and the {applications} {} in it, with its trash and its settings? This cannot be undone.",
@@ -259,16 +262,56 @@ fn prepare_vault() {
     crate::app::keyring::purge_old_trash();
 }
 
-/// Unlocks the vault if it has a master password and this process has not unlocked it yet.
+/// Unlocks the vault if it has a master password and this process has not unlocked it yet:
+/// with the one that a script gives, with the session that `apppass unlock` opened or, if
+/// there is neither, asking for it.
 ///
 /// A script that gives a master password says that the vault has one. If the vault says
 /// that it has none, what the credential store kept about it is gone: the command stops
 /// rather than read and write things unencrypted with nobody there to notice.
 fn unlock_vault() -> AppResult<()> {
+    if lock::is_locked()? && std::env::var_os(lock::MASTER_PASSWORD_VARIABLE).is_none() {
+        if let Some(seconds) = session::attach()? {
+            // Whoever did not open a session must not go without noticing that there is one.
+            if at_a_terminal() {
+                eprintln!("(unlocked for {} more; `apppass lock` ends it)", describe_time(seconds));
+            }
+            return Ok(());
+        }
+    }
+    unlock_with_the_master_password()
+}
+
+/// Unlocks the vault with its master password, even if there is a session: for what whoever
+/// finds a session open must not be able to do, such as locking its owner out.
+fn unlock_with_the_master_password() -> AppResult<()> {
     if lock::is_locked()? {
         lock::unlock(&read_master_password()?)?;
     }
     lock::check_what_the_environment_says()
+}
+
+/// `apppass unlock`: keeps the vault unlocked for `seconds`.
+fn open_session(seconds: u64) -> AppResult<()> {
+    if !lock::is_protected()? {
+        return Err(AppError::InvalidInput(
+            "the vault has no master password, so there is nothing to unlock".to_string(),
+        ));
+    }
+    unlock_with_the_master_password()?;
+    session::start(seconds)?;
+    println!("The vault is unlocked for {}. `apppass lock` locks it before.", describe_time(seconds));
+    Ok(())
+}
+
+/// `apppass lock`: ends the session of the vault.
+fn close_session() -> AppResult<()> {
+    match session::end()? {
+        true => println!("The vault is locked."),
+        false if lock::is_protected()? => println!("The vault was already locked."),
+        false => println!("The vault has no master password, so it cannot be locked."),
+    }
+    Ok(())
 }
 
 /// What can be done with the master password.
@@ -281,6 +324,9 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
         "status" => {
             if lock::is_protected()? {
                 println!("The vault has a master password: everything in it is stored encrypted.");
+                if let Some(seconds) = session::seconds_left()? {
+                    println!("It is unlocked for {} more; `apppass lock` ends it.", describe_time(seconds));
+                }
             } else {
                 println!(
                     "The vault has no master password: it is protected by the credential store of your system \
@@ -303,7 +349,7 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
             );
         }
         "change" => {
-            unlock_vault()?;
+            unlock_with_the_master_password()?;
             let new = zeroize::Zeroizing::new(read_new_password("New master password")?);
             lock::change_master_password(&new)?;
             println!("The master password was changed. The old one no longer opens the vault.");
@@ -314,7 +360,7 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
             );
         }
         "remove" => {
-            unlock_vault()?;
+            unlock_with_the_master_password()?;
             let question = "Remove the master password? Everything in the vault will be stored unencrypted, \
                             protected by the credential store of your system alone.";
             if !confirmed(question, assume_yes)? {
@@ -325,7 +371,7 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
             println!("The vault has no master password any more.");
         }
         "repair" => {
-            unlock_vault()?;
+            unlock_with_the_master_password()?;
             let question = "Encrypt whatever in the vault is not encrypted? Do it only if setting the master \
                             password was interrupted: what is found unencrypted is taken as yours, and apppass \
                             cannot tell whether it is.";
@@ -435,7 +481,8 @@ fn refuse_lock_argument(arguments: &clap::ArgMatches) -> AppResult<()> {
     Err(AppError::InvalidInput(
         "--lock was removed because it never locked anything: a command ends as soon as it has answered. \
          Auto-lock belongs to the interactive interface (`apppass --ui`), which closes itself after a \
-         time without input; set that time from its \"Auto-Lock\" menu entry"
+         time without input; set that time from its \"Auto-Lock\" menu entry. `apppass lock` ends what \
+         `apppass unlock` started"
             .to_string(),
     ))
 }

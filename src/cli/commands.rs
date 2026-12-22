@@ -293,6 +293,21 @@ pub fn command() -> Command {
     for alias in &ALIASES {
         command = command.subcommand(alias.command(&options));
     }
+    command = command
+        .subcommand(
+            Command::new("unlock")
+                .about(
+                    "Keep a vault with a master password unlocked for a while, so that it is not asked for each time",
+                )
+                .arg(
+                    Arg::new("for")
+                        .long("for")
+                        .value_name("TIME")
+                        .default_value("15m")
+                        .help("How long: a number followed by s, m or h, up to 12h"),
+                ),
+        )
+        .subcommand(Command::new("lock").about("Lock the vault again before the time given to unlock is up"));
     let named = |help: &'static str| Arg::new("name").value_name("NAME").required(true).help(help);
     command = command.subcommand(
         Command::new("vault")

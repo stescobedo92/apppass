@@ -79,6 +79,27 @@ pub fn check_ttl(ttl: u64) -> AppResult<u64> {
     }
 }
 
+/// Parses how long the vault is to stay unlocked, as in `90s`, `15m` or `2h`, into seconds.
+pub fn parse_session(text: &str) -> AppResult<u64> {
+    use crate::app::session::{MAX_SECONDS, MIN_SECONDS};
+    let seconds = text.trim().char_indices().last().and_then(|(at, unit)| {
+        let each = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 60 * 60,
+            _ => return None,
+        };
+        text.trim()[..at].parse::<u64>().ok()?.checked_mul(each)
+    });
+    seconds.filter(|seconds| (MIN_SECONDS..=MAX_SECONDS).contains(seconds)).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "'{}' is not how long to stay unlocked: write a number followed by s, m or h, as in 15m, up to {}h",
+            printable(text),
+            MAX_SECONDS / 3600
+        ))
+    })
+}
+
 /// Parses a time-to-live in seconds typed by the user.
 pub fn parse_ttl(text: &str) -> AppResult<u64> {
     let ttl = text.parse::<u64>().map_err(|_| {
@@ -174,5 +195,15 @@ mod tests {
 
         set_setting(PASSWORD_LENGTH_SETTING, "64").unwrap();
         assert_eq!(configured_length(), 64);
+    }
+
+    #[test]
+    fn how_long_to_stay_unlocked_needs_a_unit_and_has_a_limit() {
+        for (text, seconds) in [("90s", 90), ("15m", 900), ("2h", 7200), (" 12h ", 43200)] {
+            assert_eq!(parse_session(text).unwrap(), seconds, "{text}");
+        }
+        for text in ["", "15", "m", "0m", "13h", "1d", "-5m", "1.5h", "99999999999999999999h", "15é"] {
+            assert!(matches!(parse_session(text), Err(AppError::InvalidInput(_))), "'{text}' was accepted");
+        }
     }
 }

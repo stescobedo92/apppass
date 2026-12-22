@@ -317,6 +317,28 @@ pub(super) fn export_warning(summary: &ExportSummary) -> &'static str {
 /// Where a script puts the master password of the vault.
 pub(super) use crate::app::lock::MASTER_PASSWORD_VARIABLE;
 
+/// A length of time for a person: the two largest units that say something.
+pub(super) fn describe_time(seconds: u64) -> String {
+    let units = [(86_400, "day"), (3600, "hour"), (60, "minute"), (1, "second")];
+    let mut left = seconds;
+    let mut said = Vec::new();
+    for (size, unit) in units {
+        let count = left / size;
+        left %= size;
+        if count > 0 {
+            said.push(format!("{count} {unit}{}", if count == 1 { "" } else { "s" }));
+        }
+        // Seconds say nothing once there are hours.
+        if said.len() == 2 || (unit == "minute" && said.len() == 1 && seconds >= 600) {
+            break;
+        }
+    }
+    if said.is_empty() {
+        return "0 seconds".to_string();
+    }
+    said.join(" and ")
+}
+
 /// The master password of the vault: from the environment if a script put it there, else
 /// asked for at a hidden prompt when there is a terminal to ask at.
 ///
@@ -377,4 +399,25 @@ pub(super) fn describe_import(summary: &ImportSummary) -> String {
         described.push_str(&format!(" ({} without a password left out)", summary.without_password));
     }
     described
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_time;
+
+    #[test]
+    fn a_length_of_time_is_said_with_what_matters_of_it() {
+        for (seconds, said) in [
+            (0, "0 seconds"),
+            (1, "1 second"),
+            (125, "2 minutes and 5 seconds"),
+            (899, "14 minutes"),
+            (900, "15 minutes"),
+            (5400, "1 hour and 30 minutes"),
+            (43_200, "12 hours"),
+            (90_000, "1 day and 1 hour"),
+        ] {
+            assert_eq!(describe_time(seconds), said);
+        }
+    }
 }

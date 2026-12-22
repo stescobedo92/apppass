@@ -11,6 +11,9 @@
   completes the names in the vault. `apppass man` prints the manual page.
 - Separate vaults: `apppass vault create work`, and then `--vault work` with any command, or
   `APPPASS_VAULT=work`. Each has its own passwords, trash, settings and master password.
+- `apppass unlock --for 15m` keeps a vault with a master password unlocked for a while, so that it
+  is not asked for in every command, and `apppass lock` ends it. The key stays in the memory of a
+  background process.
 
 ## 2.0.0 (2026-12-21)
 
