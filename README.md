@@ -5,6 +5,9 @@
 
 `apppass` is a powerful command-line application that allows you to generate, manage, and secure passwords efficiently. With advanced features like temporary passwords (OTP), memorable passwords, import/export, and auto-lock, `apppass` takes password management to the next level. ✨
 
+> This is about version 2.1.0, which is not released yet. The one of the last release is
+> [2.0.0](https://github.com/stescobedo92/apppass/tree/v2.0.0#readme).
+
 ---
 
 <a id="installation"></a>
@@ -85,7 +88,12 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
-- 📂 **Export/Import**: Back up and restore passwords through standard CSV files.
+- 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
+- ⌨️ **Commands and Completion**: `apppass get gmail`, with the names in your vault completed by bash, zsh, fish and PowerShell.
+- 🚀 **Secrets for Programs**: [Run a program](#run) with its passwords in the environment instead of in a `.env` file, and [let Git use your tokens](#git).
+- 🔢 **One-Time Codes**: The six digits of the [second factor](#one-time-codes) (TOTP), and [other secrets](#other-secrets) such as PINs and recovery codes.
+- 🩺 **Audit and Reminders**: Find the passwords that are reused, weak or old, and [be reminded](#rotation) to change them.
+- 🔁 **Several Computers, No Server**: [Synchronise](#sync) through an encrypted file, and keep [separate vaults](#separate-vaults) for work and for home.
 
 ---
 
@@ -1101,6 +1109,7 @@ The TUI provides a menu-driven interface with keyboard navigation:
 - **c**: Copy the selected password to the clipboard (in the list and in the view screen)
 - **s**: Show or hide the password in the view screen
 - **e**, **h**: Edit the details of an open entry, or see its previous passwords
+- **t**: Copy the current one-time code of an open entry, if it has them
 - **F2**: Show or hide a password while typing it
 - **F3**, **F4**: In the create screen, use symbols and leave out look-alike characters
 
