@@ -421,7 +421,7 @@ pub fn command() -> Command {
     command = command.subcommand(
         Command::new("audit")
             .about(
-                "Find the passwords that are used twice, that can be guessed or that are old, without any connection",
+                "Find the passwords that are used twice, that can be guessed, that are old or, if you ask, that were leaked",
             )
             .arg(
                 Arg::new("older-than")
@@ -429,6 +429,12 @@ pub fn command() -> Command {
                     .value_name("TIME")
                     .default_value("1y")
                     .help("From when on a password is old: a number followed by d, w or y, or never"),
+            )
+            .arg(
+                Arg::new("leaked").long("leaked").action(ArgAction::SetTrue).help(
+                    "Look for them also in what was stolen from sites, asking Have I Been Pwned with a part of the \
+                     hash of each password: it learns neither the passwords nor whether they were there",
+                ),
             )
             .arg(option(&options, "json").help("Print the result as JSON, for programs")),
     );

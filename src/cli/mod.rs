@@ -238,7 +238,7 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
             let old = parse_interval(text("older-than").unwrap_or_default())?.unwrap_or(u32::MAX);
             unlock_vault()?;
             prepare_vault();
-            run_audit(old, given.get_flag("json"))
+            run_audit(old, given.get_flag("leaked"), given.get_flag("json"))
         }
         "unlock" => open_session(parse_session(text("for").unwrap_or_default())?),
         "lock" => close_session(),
@@ -379,8 +379,16 @@ fn run_program(given: &clap::ArgMatches) -> AppResult<()> {
 ///
 /// [`AppError::NeedsAttention`] if there is something, so that a script finds out without
 /// reading the report.
-fn run_audit(old_days: u32, as_json: bool) -> AppResult<()> {
-    let found = audit(old_days, now())?;
+fn run_audit(old_days: u32, leaked: bool, as_json: bool) -> AppResult<()> {
+    use crate::app::leaks;
+    if leaked && at_a_terminal() {
+        eprintln!(
+            "Asking {} about the leaks. It is told the first 5 of the 40 characters of the hash of each password, \
+             and neither the passwords nor what they are of.",
+            leaks::SERVICE
+        );
+    }
+    let found = audit(old_days, now(), leaked.then_some(&leaks::times_seen))?;
     if as_json {
         json::print(&json::audit(&found))?;
     } else {

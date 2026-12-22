@@ -4298,3 +4298,91 @@ fn the_qr_code_of_a_wireless_network_joins_it() {
     assert_eq!(read("home"), "WIFI:T:WPA;S:home;P:correct horse;;");
     assert_eq!(read("office"), "WIFI:T:WPA;S:Guests\\; 2nd floor;P:correct horse;;");
 }
+
+/// Something on this computer that answers as Have I Been Pwned does, to `requests` requests:
+/// what is in `leaked` was seen that many times. Gives where it is, and then what it was asked.
+fn stand_in_for_the_leaks(
+    leaked: Vec<(String, u64)>,
+    requests: usize,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use sha1::Digest;
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/range/", listener.local_addr().unwrap());
+    let hashes: Vec<(String, u64)> = leaked
+        .into_iter()
+        .map(|(password, times)| {
+            (sha1::Sha1::digest(password).iter().map(|byte| format!("{byte:02X}")).collect(), times)
+        })
+        .collect();
+    let answering = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        while asked.len() < requests {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && connection.read(&mut byte).unwrap() == 1 {
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let start = request.split(' ').nth(1).unwrap().strip_prefix("/range/").unwrap().to_string();
+            let mut body = "0018A45C4D1DEF81644B54AB7F969B88D65:3\r\n".to_string();
+            for (hash, times) in hashes.iter().filter(|(hash, _)| hash.starts_with(&start)) {
+                body.push_str(&format!("{}:{times}\r\n", &hash[5..]));
+            }
+            write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .unwrap();
+            asked.push(request);
+        }
+        asked
+    });
+    (address, answering)
+}
+
+#[test]
+fn the_leaked_passwords_are_found_without_saying_which_they_are() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+    for name in ["forum", "shop"] {
+        assert!(sandbox.run_with_input(&["add", name, "--custom"], "Tr0ub4dor&3-xkcd-936\n").status.success());
+    }
+    // As the padding of the answers does: a count of zero is not a leak.
+    let leaked = vec![("Tr0ub4dor&3-xkcd-936".to_string(), 1234), (sandbox.password_of("gmail").unwrap(), 0)];
+    let (address, answering) = stand_in_for_the_leaks(leaked.clone(), 2);
+
+    let output = sandbox.run_with_env(&[("APPPASS_TEST_LEAKS", &address)], &["audit", "--leaked"]);
+
+    assert_eq!(output.status.code(), Some(8), "stderr={}", stderr_of(&output));
+    let report = stdout_of(&output);
+    assert_eq!(report.matches("seen 1234 times").count(), 2, "{report}");
+    assert!(!report.contains("gmail"), "{report}");
+    for request in answering.join().unwrap() {
+        let path = request.split(' ').nth(1).unwrap();
+        assert_eq!(path.len(), "/range/".len() + 5, "{path}");
+        assert!(request.to_lowercase().contains("add-padding: true"), "{request}");
+        assert!(!request.contains("apppass"), "nor does it say who asks: {request}");
+    }
+
+    let (address, answering) = stand_in_for_the_leaks(leaked, 2);
+    let json = sandbox.run_with_env(&[("APPPASS_TEST_LEAKS", &address)], &["audit", "--leaked", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(&json)).unwrap();
+    assert_eq!(json["findings"][0]["leaked"], 1234);
+    answering.join().unwrap();
+}
+
+#[test]
+fn an_audit_that_could_not_ask_about_the_leaks_does_not_say_that_all_is_well() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+    // Nobody listens there any more.
+    let address = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/range/", listener.local_addr().unwrap())
+    };
+
+    let output = sandbox.run_with_env(&[("APPPASS_TEST_LEAKS", &address)], &["audit", "--leaked"]);
+
+    assert_eq!(output.status.code(), Some(6), "stderr={}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "");
+    assert!(sandbox.run(&["audit"]).status.success(), "without it nobody is asked");
+}

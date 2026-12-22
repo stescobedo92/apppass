@@ -83,6 +83,8 @@ impl<'a> Entry<'a> {
 #[derive(Serialize)]
 pub(super) struct Audited<'a> {
     name: &'a str,
+    /// How many times it was seen in what was stolen from sites. Only with `--leaked`.
+    leaked: Option<u64>,
     /// The other applications that have the same password.
     reused_with: &'a [String],
     weak: bool,
@@ -109,6 +111,7 @@ pub(super) fn audit(found: &crate::app::audit::Audit) -> Audit<'_> {
         .map(|finding| {
             let mut audited = Audited {
                 name: &finding.name,
+                leaked: None,
                 reused_with: &[],
                 weak: false,
                 guessed_in: "",
@@ -117,6 +120,7 @@ pub(super) fn audit(found: &crate::app::audit::Audit) -> Audit<'_> {
             };
             for problem in &finding.problems {
                 match problem {
+                    Problem::Leaked(times) => audited.leaked = Some(*times),
                     Problem::Reused(others) => audited.reused_with = others,
                     Problem::Weak { guessed_in, .. } => (audited.weak, audited.guessed_in) = (true, guessed_in),
                     Problem::Old(days) => audited.old_days = Some(*days),

@@ -24,6 +24,8 @@ const MEASURED_CHARS: usize = 100;
 /// Something that could be better about a password.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Problem {
+    /// It is in the data that was stolen from sites, this many times.
+    Leaked(u64),
     /// These other applications have the same one.
     Reused(Vec<String>),
     /// It can be guessed: in how long, trying ten thousand passwords each second, and why.
@@ -52,13 +54,18 @@ pub struct Audit {
     pub of_unknown_age: usize,
 }
 
+/// Says how many times each password was seen in what was stolen from sites.
+pub type TimesSeen<'a> = &'a dyn Fn(&[&str]) -> AppResult<Vec<u64>>;
+
 /// Looks at every permanent password. One that has not changed in `old_days` is old, unless
-/// the entry says how often it should change.
+/// the entry says how often it should change. Whether they were leaked is looked at only with
+/// `times_seen`, which has to ask someone else.
 ///
 /// # Errors
 ///
-/// Those of reading the vault: if a password cannot be read, nothing is said about the rest.
-pub fn audit(old_days: u32, now: u64) -> AppResult<Audit> {
+/// Those of reading the vault: if a password cannot be read, nothing is said about the rest. And
+/// those of `times_seen`.
+pub fn audit(old_days: u32, now: u64, times_seen: Option<TimesSeen>) -> AppResult<Audit> {
     let entries: Vec<(Record, zeroize::Zeroizing<String>)> = crate::app::keyring::records_with_passwords()?
         .into_iter()
         .filter(|(record, _)| record.kind != Kind::Temporary)
@@ -71,9 +78,13 @@ pub fn audit(old_days: u32, now: u64) -> AppResult<Audit> {
         used_by.entry(password.as_str()).or_default().push(&record.name);
     }
 
+    let passwords: Vec<&str> = entries.iter().map(|(_, password)| password.as_str()).collect();
+    let leaks = times_seen.map(|times_seen| times_seen(&passwords)).transpose()?.unwrap_or_default();
+
     let mut found = Audit { checked: entries.len(), ..Audit::default() };
-    for (record, password) in &entries {
+    for (at, (record, password)) in entries.iter().enumerate() {
         let mut problems = Vec::new();
+        problems.extend(leaks.get(at).filter(|times| **times > 0).map(|times| Problem::Leaked(*times)));
         let others: Vec<String> = used_by[password.as_str()]
             .iter()
             .filter(|name| **name != record.name)
@@ -144,12 +155,35 @@ mod tests {
     }
 
     #[test]
+    fn a_leaked_password_is_the_first_thing_that_is_said() {
+        memory::fresh();
+        create_password("forum", "Summer2024!", Kind::Custom).unwrap();
+        create_password("gmail", STRONG, Kind::Auto).unwrap();
+        create_password("shop", "Summer2024!", Kind::Custom).unwrap();
+        create_temporary("vpn", "Summer2024!", now() + 600).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let seen = |passwords: &[&str]| {
+            *asked.borrow_mut() = passwords.iter().map(|password| password.to_string()).collect();
+            Ok(passwords.iter().map(|password| if *password == STRONG { 0 } else { 41 }).collect())
+        };
+
+        let found = audit(DEFAULT_OLD_DAYS, now(), Some(&seen)).unwrap();
+
+        assert_eq!(*asked.borrow(), ["Summer2024!", STRONG, "Summer2024!"]);
+        assert_eq!(found.findings.len(), 2);
+        assert!(found.findings.iter().all(|finding| finding.problems[0] == Problem::Leaked(41)), "{found:?}");
+
+        let failed = |_: &[&str]| Err(crate::app::error::AppError::InvalidInput("no connection".to_string()));
+        assert!(audit(DEFAULT_OLD_DAYS, now(), Some(&failed)).is_err(), "half an audit is not one");
+    }
+
+    #[test]
     fn a_vault_with_good_passwords_has_nothing_to_improve() {
         memory::fresh();
         create_password("gmail", STRONG, Kind::Auto).unwrap();
         create_password("bank", "Kj4nP8sVw2YhGq6D", Kind::Custom).unwrap();
 
-        let audit = audit(DEFAULT_OLD_DAYS, now()).unwrap();
+        let audit = audit(DEFAULT_OLD_DAYS, now(), None).unwrap();
 
         assert_eq!(audit, Audit { checked: 2, findings: vec![], of_unknown_age: 0 });
     }
@@ -161,7 +195,7 @@ mod tests {
         create_password("forum", STRONG, Kind::Custom).unwrap();
         create_password("bank", "Kj4nP8sVw2YhGq6D", Kind::Custom).unwrap();
 
-        let audit = audit(DEFAULT_OLD_DAYS, now()).unwrap();
+        let audit = audit(DEFAULT_OLD_DAYS, now(), None).unwrap();
 
         assert_eq!(problems_of("gmail", &audit), [r#"Reused(["forum"])"#]);
         assert_eq!(problems_of("forum", &audit), [r#"Reused(["gmail"])"#]);
@@ -176,7 +210,10 @@ mod tests {
             memory::fresh();
             create_password("site", weak, Kind::Custom).unwrap();
 
-            assert!(matches!(audit(365, now()).unwrap().findings[0].problems[0], Problem::Weak { .. }), "'{weak}'");
+            assert!(
+                matches!(audit(365, now(), None).unwrap().findings[0].problems[0], Problem::Weak { .. }),
+                "'{weak}'"
+            );
         }
     }
 
@@ -186,7 +223,7 @@ mod tests {
         let details = Details { username: "wolfeschlegel@example.com".into(), ..Details::default() };
         create_password_with_details("myintranet", "wolfeschlegel77", Kind::Custom, details).unwrap();
 
-        assert_eq!(audit(365, now()).unwrap().findings.len(), 1);
+        assert_eq!(audit(365, now(), None).unwrap().findings.len(), 1);
     }
 
     #[test]
@@ -196,8 +233,8 @@ mod tests {
         create_password("bank", "Kj4nP8sVw2YhGq6D", Kind::Custom).unwrap();
         change_details("bank", DetailsChange { rotate_every: Some(Some(30)), ..DetailsChange::default() }).unwrap();
 
-        assert!(audit(90, now() + 20 * DAY).unwrap().findings.is_empty());
-        let later = audit(90, now() + 100 * DAY).unwrap();
+        assert!(audit(90, now() + 20 * DAY, None).unwrap().findings.is_empty());
+        let later = audit(90, now() + 100 * DAY, None).unwrap();
         assert_eq!(problems_of("gmail", &later), ["Old(100)"]);
         assert_eq!(problems_of("bank", &later), ["Due(For(70))"], "its own reminder counts, and only it");
     }
@@ -209,7 +246,7 @@ mod tests {
         create_password("ghost", "password1", Kind::Custom).unwrap();
         crate::app::store::entry(crate::app::SECRET_SERVICE, "ghost").unwrap().delete_credential().unwrap();
 
-        assert_eq!(audit(365, now()).unwrap(), Audit::default());
+        assert_eq!(audit(365, now(), None).unwrap(), Audit::default());
     }
 
     #[test]
@@ -218,7 +255,7 @@ mod tests {
         create_password("long", &"aB3$xyz".repeat(120), Kind::Custom).unwrap();
         let started = std::time::Instant::now();
 
-        audit(365, now()).unwrap();
+        audit(365, now(), None).unwrap();
 
         assert!(started.elapsed().as_secs() < 5);
     }

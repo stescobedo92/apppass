@@ -17,6 +17,8 @@ pub mod git;
 pub mod guard;
 pub mod index;
 pub mod keyring;
+#[cfg(feature = "console")]
+pub mod leaks;
 pub mod limits;
 pub mod lock;
 pub mod names;

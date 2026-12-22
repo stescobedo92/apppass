@@ -28,7 +28,8 @@
 - `apppass git-credential` is a credential helper for Git, which then takes its tokens from the
   vault. It uses only the entries with the tag `git`.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
-  without any connection. Exit code 8 means that it found something.
+  without any connection. Exit code 8 means that it found something. With `--leaked` it also looks for
+  them in Have I Been Pwned, which is told a part of the hash of each password and never the password.
 - `apppass get` without a name lets you choose it from a list that narrows as you type; so do `code`,
   `info`, `edit`, `update`, `delete`, `history` and `rollback`. A name that is not in the vault is
   answered with the ones that look like it.

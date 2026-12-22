@@ -648,13 +648,21 @@ $ ./apppass audit
 Error: 3 of 27 passwords should be changed: `apppass update NAME` makes a new one, to be set on the site too
 
 $ ./apppass audit --older-than 90d              # what counts as old: a year if not said, or never
+$ ./apppass audit --leaked                      # look for them in what was stolen from sites too
 $ ./apppass audit --json                        # for programs
 ```
 
-**Nothing leaves your computer.** The passwords are not looked up in any list of leaked ones, since
-that would mean telling someone something about them. How easy one is to guess is estimated by
-looking for what people do, such as words, names, dates and keyboard rows, and it is an estimate: a
-password that is not reported can still have leaked from a site.
+**Nothing leaves your computer unless you say `--leaked`.** How easy a password is to guess is
+estimated by looking for what people do, such as words, names, dates and keyboard rows. It is an
+estimate: one that is not reported can still have been stolen from a site.
+
+**With `--leaked`** the passwords are looked for in [Have I Been Pwned](https://haveibeenpwned.com/Passwords),
+which has hundreds of millions that were. It is not told any of them: `apppass` sends the first 5 of
+the 40 characters of the SHA-1 hash of each one, receives all the hashes that start like that, and
+looks for yours here. Whoever answers sees your address on the Internet, how many different passwords
+you asked about and those 5 characters of each, which about one in a million passwords share. The
+names of the applications are not sent. It is `curl`, which Windows, macOS and most Linux systems
+have, that asks. If any answer is missing the audit fails, instead of saying that all is well.
 
 The exit code is 8 when something was found and 0 when nothing was. An entry with a
 [reminder](#rotation) is old when its reminder says so.
@@ -1353,7 +1361,8 @@ passwords, deleted entries and other secrets are under `apppass-history`, `apppa
 `apppass-meta` holds the list of applications with what is recorded about each, and your settings.
 A [separate vault](#separate-vaults) called `work` uses the same names followed by `@work`.
 Nothing is written anywhere else: there is no database file, no configuration file and no log.
-`apppass` never connects to another computer: it has no telemetry and no update check. The only
+`apppass` does not connect to other computers: it has no telemetry and no update check. The one
+exception is [`audit --leaked`](#audit), when you ask for it. The only
 thing that listens is the process of an [`unlock` session](#unlock-session), while one lasts, and
 only this computer can reach it.
 

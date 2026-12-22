@@ -201,6 +201,10 @@ pub(super) fn read_secret(prompt: &str) -> AppResult<zeroize::Zeroizing<String>>
 /// Something that could be better about a password, in a line.
 pub(super) fn describe_problem(problem: &Problem) -> String {
     match problem {
+        Problem::Leaked(times) => {
+            let times = if *times == 1 { "once".to_string() } else { format!("{times} times") };
+            format!("leaked, seen {times} in what was stolen from sites: change it first")
+        }
         Problem::Reused(others) => {
             format!("used also for {}", others.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", "))
         }
