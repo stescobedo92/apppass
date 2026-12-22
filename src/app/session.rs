@@ -129,7 +129,14 @@ fn ask(address: SocketAddr, token: &Key, what: u8) -> std::io::Result<Zeroizing<
 
     let mut answer = Vec::new();
     connection.take((SEALING_BYTES + KEY_BYTES) as u64).read_to_end(&mut answer)?;
-    seal::open(token, &context("answer", &challenge), &answer).ok_or(std::io::ErrorKind::InvalidData.into())
+    match seal::open(token, &context("answer", &challenge), &answer) {
+        Some(said) => Ok(said),
+        // Closed without an answer, as when it has too many connections: it says nothing about
+        // whether the process has the key.
+        None if answer.len() < SEALING_BYTES => Err(std::io::ErrorKind::UnexpectedEof.into()),
+        // Something else was answered: the port is of another program now.
+        None => Err(std::io::ErrorKind::InvalidData.into()),
+    }
 }
 
 /// What the process of a session shares between the connections that it answers.
@@ -342,7 +349,14 @@ pub fn end() -> AppResult<bool> {
         Record::remove()?;
         return Ok(false);
     };
-    let ended = match record.ask(END) {
+    // It may be busy with others, on purpose or not, but not for long: each one has little time.
+    let mut asked = record.ask(END);
+    let patience = Instant::now() + 2 * PATIENCE;
+    while asked.as_ref().is_err_and(|error| !is_gone(error)) && !record.has_ended() && Instant::now() < patience {
+        std::thread::sleep(Duration::from_millis(100));
+        asked = record.ask(END);
+    }
+    let ended = match asked {
         Ok(_) => true,
         Err(error) if is_gone(&error) || record.has_ended() => false,
         Err(error) => {
@@ -389,7 +403,7 @@ pub fn attach() -> AppResult<Option<u64>> {
 }
 
 /// Whether the failure to ask a session says that its process is not there: nobody listens,
-/// or somebody who does not have the token does.
+/// or another program does. A connection that is closed without an answer does not say it.
 fn is_gone(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidData)
 }
@@ -579,6 +593,42 @@ mod tests {
         assert_eq!(attach().unwrap(), None, "the master password is asked for");
         assert!(matches!(end(), Err(AppError::Inconsistent(_))), "and ending it does not say that it did");
         assert!(memory::users_of(META_SERVICE).contains(&RECORD_KEY.to_string()), "it was forgotten");
+    }
+
+    #[test]
+    fn a_session_that_is_too_busy_to_answer_is_not_said_to_have_ended() {
+        // Someone keeps as many connections as it takes, so that the one that ends it is
+        // closed without an answer: its process still has the key.
+        let (_, id) = a_locked_vault();
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let record = Record {
+            version: 1,
+            port: busy.local_addr().unwrap().port(),
+            token: base64::encode(&seal::random_bytes::<KEY_BYTES>()),
+            id,
+            until: crate::app::keyring::now() + 60,
+        };
+        record.write().unwrap();
+        std::thread::spawn(move || busy.incoming().for_each(drop)); // closes every one at once
+
+        assert_eq!(attach().unwrap(), None);
+        assert!(matches!(end(), Err(AppError::Inconsistent(_))), "it said that the vault was locked");
+        assert!(memory::users_of(META_SERVICE).contains(&RECORD_KEY.to_string()), "it was forgotten");
+    }
+
+    #[test]
+    fn ending_a_session_waits_for_a_moment_in_which_it_can_answer() {
+        let (key, id) = a_locked_vault();
+        let process = a_session(key, &id, 60);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, Record::read().unwrap().unwrap().port));
+        // More than it answers at the same time, which it lets go of after a while.
+        let crowd: Vec<TcpStream> =
+            (0..MOST_CONNECTIONS + 8).filter_map(|_| TcpStream::connect(address).ok()).collect();
+
+        assert!(end().unwrap());
+
+        process.join().unwrap();
+        drop(crowd);
     }
 
     #[test]
