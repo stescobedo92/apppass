@@ -3590,3 +3590,59 @@ fn a_program_that_is_a_script_of_the_shell_is_found_like_one() {
 
     assert_eq!(stdout_of(&output).trim(), "db-Passw0rd \"with spaces & more\" last", "stderr={}", stderr_of(&output));
 }
+
+// ---------------------------------------------------------------------------------------
+// The credential helper for Git, asked by Git itself.
+// ---------------------------------------------------------------------------------------
+
+/// Runs `git credential OPERATION`, with apppass as its only helper, and says `input`.
+fn git_credential(sandbox: &Sandbox, operation: &str, input: &str) -> Output {
+    use std::io::Write;
+    let program = env!("CARGO_BIN_EXE_apppass").replace('\\', "/");
+    let nowhere = sandbox.file("no-configuration");
+    let mut git = Command::new("git")
+        .args(["-c", "credential.helper=", "-c", &format!("credential.helper=!'{program}' git-credential")])
+        .args(["credential", operation])
+        .env("APPPASS_TEST_STORE", sandbox.dir.join("store"))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", nowhere)
+        .current_dir(&sandbox.dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("these tests need git");
+    git.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    git.wait_with_output().unwrap()
+}
+
+#[test]
+fn git_stores_uses_and_erases_its_tokens_in_the_vault() {
+    let sandbox = Sandbox::new();
+    let server = "protocol=https\nhost=git.example.com\n";
+
+    let accepted = git_credential(&sandbox, "approve", &format!("{server}username=octocat\npassword=tok-1234\n\n"));
+    assert!(accepted.status.success(), "stderr={}", stderr_of(&accepted));
+    assert_eq!(sandbox.password_of("git.example.com").as_deref(), Some("tok-1234"));
+
+    let filled = git_credential(&sandbox, "fill", &format!("{server}\n"));
+    assert!(stdout_of(&filled).contains("username=octocat\npassword=tok-1234\n"), "{}", stdout_of(&filled));
+
+    let refused = git_credential(&sandbox, "reject", &format!("{server}username=octocat\npassword=tok-1234\n\n"));
+    assert!(refused.status.success(), "stderr={}", stderr_of(&refused));
+    assert_eq!(sandbox.password_of("git.example.com"), None);
+    assert!(sandbox.stdout(&["trash"]).contains("git.example.com"));
+}
+
+#[test]
+fn git_is_told_why_a_locked_vault_gives_nothing() {
+    let (sandbox, password) = protected_vault();
+
+    let filled = git_credential(&sandbox, "fill", "protocol=https\nhost=git.example.com\n\n");
+
+    assert!(!stdout_of(&filled).contains(&password));
+    assert!(stderr_of(&filled).contains("apppass unlock"), "stderr={}", stderr_of(&filled));
+}

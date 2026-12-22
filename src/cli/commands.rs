@@ -305,6 +305,21 @@ pub fn command() -> Command {
         command = command.subcommand(alias.command(&options));
     }
     command = command.subcommand(
+        Command::new("git-credential")
+            .about("Answer to Git as a credential helper, with the entries that have the tag 'git'")
+            .long_about(
+                "Answer to Git as a credential helper, with the entries that have the tag 'git'.\n\n\
+                 It is Git that runs it, once it is told to:\n\n    \
+                 git config --global credential.helper '!apppass git-credential'",
+            )
+            .arg(
+                Arg::new("operation")
+                    .value_name("OPERATION")
+                    .required(true)
+                    .help("What Git wants: get, store or erase"),
+            ),
+    );
+    command = command.subcommand(
         Command::new("run")
             .about("Run a program with secrets from the vault in its environment")
             .arg(

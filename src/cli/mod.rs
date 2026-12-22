@@ -12,6 +12,7 @@ use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
 use crate::app::fields;
 use crate::app::generator::Recipe;
+use crate::app::git;
 use crate::app::index::Kind;
 use crate::app::keyring::{
     adopt, change_details, create_password_with_details, delete_from_keyring, diagnose, empty_trash, history_of,
@@ -111,6 +112,7 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
         "run" => run_program(given),
+        "git-credential" => answer_to_git(text("operation").unwrap_or_default()),
         "audit" => {
             // `never` leaves only what a reminder says.
             let old = parse_interval(text("older-than").unwrap_or_default())?.unwrap_or(u32::MAX);
@@ -122,6 +124,47 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
+}
+
+/// `apppass git-credential`: does what Git asks a credential helper to do.
+fn answer_to_git(operation: &str) -> AppResult<()> {
+    // Git may come to ask for other things, and says that they are to be ignored.
+    if !["get", "store", "erase"].contains(&operation) {
+        return Ok(());
+    }
+    let request = git::Request::read(std::io::stdin())?;
+    if lock::is_locked()? && std::env::var_os(lock::MASTER_PASSWORD_VARIABLE).is_none() && session::attach()?.is_none()
+    {
+        // Git goes on without this helper, and asks the user. It cannot be asked for here:
+        // standard input is what Git has to say.
+        return Err(AppError::Inconsistent(
+            "apppass has nothing to give to Git because the vault is locked: `apppass unlock` opens it for a while"
+                .to_string(),
+        ));
+    }
+    unlock_vault()?;
+    match operation {
+        "get" => {
+            if let Some(answer) = git::get(&request)? {
+                print!("{}", answer.as_str());
+            }
+        }
+        "store" => {
+            if let Some(name) = git::store(&request)? {
+                eprintln!("apppass saved it for Git in '{}'.", printable(&name));
+            }
+        }
+        _ => {
+            if let Some(name) = git::erase(&request)? {
+                eprintln!(
+                    "apppass moved '{}' to the trash because the server refused it. `apppass restore NAME` brings it \
+                     back.",
+                    printable(&name)
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `apppass run`: runs a program with secrets of the vault in its environment, and ends with

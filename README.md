@@ -480,6 +480,39 @@ programs that run as you can read the environment of one that is running. The
 
 ---
 
+<a id="git"></a>
+### 🐙 **Let Git Use Your Tokens**
+
+Git can ask `apppass` for the user name and the token of a server, instead of keeping them in a
+plain file or asking you. Tell it once:
+
+```bash
+$ git config --global credential.helper '!apppass git-credential'
+```
+
+The next time you type a token, Git gives it to `apppass`, which keeps it in an entry called like
+the server, and it is not asked for again. To use a token that is already in your vault, record the
+address and the tag `git`:
+
+```bash
+$ ./apppass edit "github token" --url https://github.com --username octocat --tags git
+```
+
+**Only the entries with the tag `git` are used.** The password with which you sign in to the site is
+not given to Git, nor replaced, nor deleted. When a server refuses a token, Git asks for it to be
+deleted, and it goes to the trash, from where `apppass restore` brings it back.
+
+With several accounts on a server, say which one with its user name in the address of the
+repository: `https://octocat@github.com/…`. An address with a path, like `https://github.com/team`,
+is only for the repositories under it, and needs `git config --global credential.useHttpPath true`,
+since Git does not say which one it is asking about otherwise. What is for `https` is never given
+for `http`. If the
+vault has a master password, open it for a while with [`apppass unlock`](#unlock-session): Git leaves
+no way to ask for it. To use a [separate vault](#separate-vaults), write `'!apppass --vault work
+git-credential'`.
+
+---
+
 ### 🩺 **Audit Your Passwords**
 
 `audit` looks for the passwords that are worth changing: the ones used in more than one place, the

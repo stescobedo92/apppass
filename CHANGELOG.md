@@ -22,6 +22,8 @@
   are imported.
 - `apppass run --env DB_PASS=postgres -- npm start` runs a program with secrets of the vault in its
   environment, instead of a `.env` file in plain text.
+- `apppass git-credential` is a credential helper for Git, which then takes its tokens from the
+  vault. It uses only the entries with the tag `git`.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
   without any connection. Exit code 8 means that it found something.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and

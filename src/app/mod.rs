@@ -9,6 +9,8 @@ pub mod error;
 pub mod fields;
 pub mod foreign;
 pub mod generator;
+#[cfg(feature = "console")]
+pub mod git;
 pub mod guard;
 pub mod index;
 pub mod keyring;
