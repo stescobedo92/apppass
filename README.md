@@ -441,6 +441,38 @@ an entry and press `e` to edit them.
 
 ---
 
+### 🩺 **Audit Your Passwords**
+
+`audit` looks for the passwords that are worth changing: the ones used in more than one place, the
+ones that can be guessed, and the ones that have been the same for long.
+
+```bash
+$ ./apppass audit
+  forum
+      used also for shop
+      weak, it could be guessed in 46 minutes: This is similar to a commonly used password
+  shop
+      used also for forum
+      weak, it could be guessed in 46 minutes: This is similar to a commonly used password
+  bank
+      old, the same for 412 days
+Error: 3 of 27 passwords should be changed: `apppass update NAME` makes a new one, to be set on the site too
+
+$ ./apppass audit --older-than 90d              # what counts as old: a year if not said, or never
+$ ./apppass audit --json                        # for programs
+```
+
+**Nothing leaves your computer.** The passwords are not looked up in any list of leaked ones, since
+that would mean telling someone something about them. How easy one is to guess is estimated by
+looking for what people do, such as words, names, dates and keyboard rows, and it is an estimate: a
+password that is not reported can still have leaked from a site.
+
+The exit code is 8 when something was found and 0 when nothing was. An entry with a
+[reminder](#rotation) is old when its reminder says so.
+
+---
+
+<a id="rotation"></a>
 ### 📅 **Be Reminded to Change a Password**
 
 Some passwords have to be changed every so often, because a policy asks for it or because you want

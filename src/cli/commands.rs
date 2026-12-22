@@ -304,6 +304,20 @@ pub fn command() -> Command {
     for alias in &ALIASES {
         command = command.subcommand(alias.command(&options));
     }
+    command = command.subcommand(
+        Command::new("audit")
+            .about(
+                "Find the passwords that are used twice, that can be guessed or that are old, without any connection",
+            )
+            .arg(
+                Arg::new("older-than")
+                    .long("older-than")
+                    .value_name("TIME")
+                    .default_value("1y")
+                    .help("From when on a password is old: a number followed by d, w or y, or never"),
+            )
+            .arg(option(&options, "json").help("Print the result as JSON, for programs")),
+    );
     command = command
         .subcommand(
             Command::new("unlock")

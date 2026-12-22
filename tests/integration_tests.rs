@@ -3464,3 +3464,32 @@ fn it_is_said_when_it_is_time_to_change_a_password() {
     assert!(sandbox.run(&["edit", "bank", "--rotate-every", "never"]).status.success());
     assert!(!sandbox.stdout(&["info", "bank"]).contains("Change it every"));
 }
+
+// ---------------------------------------------------------------------------------------
+// The audit.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_audit_says_what_to_change_and_never_what_the_passwords_are() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+    let good = sandbox.run(&["audit"]);
+    assert_eq!(good.status.code(), Some(0), "stderr={}", stderr_of(&good));
+    assert!(stdout_of(&good).contains("nothing to improve"));
+
+    for name in ["forum", "shop"] {
+        assert!(sandbox.run_with_input(&["add", name, "--custom"], "Summer2024!\n").status.success());
+    }
+    let found = sandbox.run(&["audit"]);
+    assert_eq!(found.status.code(), Some(8));
+    let report = stdout_of(&found);
+    assert!(report.contains("used also for shop") && report.contains("weak"), "{report}");
+    assert!(!report.contains("gmail") && !report.contains("Summer2024!"), "{report}");
+    assert!(stderr_of(&found).contains("2 of 3"));
+
+    let json: serde_json::Value = serde_json::from_str(&sandbox.stdout(&["audit", "--json"])).unwrap();
+    assert_eq!(json["checked"], 3);
+    assert_eq!(json["findings"][0]["name"], "forum");
+    assert_eq!(json["findings"][0]["reused_with"][0], "shop");
+    assert_eq!(sandbox.run(&["audit", "--older-than", "soon"]).status.code(), Some(5));
+}

@@ -11,7 +11,8 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     4  a password already exists for that application\n  \
     5  invalid value\n  \
     6  a file could not be read or written\n  \
-    7  the vault is locked, or the master password is wrong";
+    7  the vault is locked, or the master password is wrong\n  \
+    8  `apppass audit` found passwords to improve";
 
 /// Every option of the command line. Parsing it never reaches the credential store.
 pub fn command() -> Command {

@@ -79,6 +79,56 @@ impl<'a> Entry<'a> {
     }
 }
 
+/// What `audit --json` found about a password.
+#[derive(Serialize)]
+pub(super) struct Audited<'a> {
+    name: &'a str,
+    /// The other applications that have the same password.
+    reused_with: &'a [String],
+    weak: bool,
+    /// In how long a weak one could be guessed. Empty if it is not weak.
+    guessed_in: &'a str,
+    /// For how many days it has been the same, if that is too many.
+    old_days: Option<u64>,
+    /// Whether its reminder says that it is time to change it.
+    due: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct Audit<'a> {
+    checked: usize,
+    findings: Vec<Audited<'a>>,
+    of_unknown_age: usize,
+}
+
+pub(super) fn audit(found: &crate::app::audit::Audit) -> Audit<'_> {
+    use crate::app::audit::Problem;
+    let findings = found
+        .findings
+        .iter()
+        .map(|finding| {
+            let mut audited = Audited {
+                name: &finding.name,
+                reused_with: &[],
+                weak: false,
+                guessed_in: "",
+                old_days: None,
+                due: false,
+            };
+            for problem in &finding.problems {
+                match problem {
+                    Problem::Reused(others) => audited.reused_with = others,
+                    Problem::Weak { guessed_in, .. } => (audited.weak, audited.guessed_in) = (true, guessed_in),
+                    Problem::Old(days) => audited.old_days = Some(*days),
+                    Problem::Due(_) => audited.due = true,
+                }
+            }
+            audited
+        })
+        .collect();
+    Audit { checked: found.checked, findings, of_unknown_age: found.of_unknown_age }
+}
+
 /// A previous password, as `--history --json` describes it.
 #[derive(Serialize)]
 pub(super) struct Previous {

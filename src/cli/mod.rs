@@ -6,6 +6,7 @@ mod complete;
 mod json;
 mod output;
 
+use crate::app::audit::audit;
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
@@ -33,8 +34,8 @@ use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, pla
 use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
-    describe_kind, describe_record, describe_time, describe_trash, export_warning, read_master_password,
-    read_new_password, read_passphrase, read_secret, strength, Delivery,
+    describe_kind, describe_problem, describe_record, describe_time, describe_trash, export_warning,
+    read_master_password, read_new_password, read_passphrase, read_secret, strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -108,10 +109,54 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         }
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
+        "audit" => {
+            // `never` leaves only what a reminder says.
+            let old = parse_interval(text("older-than").unwrap_or_default())?.unwrap_or(u32::MAX);
+            unlock_vault()?;
+            prepare_vault();
+            run_audit(old, given.get_flag("json"))
+        }
         "unlock" => open_session(parse_session(text("for").unwrap_or_default())?),
         "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
+}
+
+/// `apppass audit`: says what could be better about the passwords.
+///
+/// # Errors
+///
+/// [`AppError::NeedsAttention`] if there is something, so that a script finds out without
+/// reading the report.
+fn run_audit(old_days: u32, as_json: bool) -> AppResult<()> {
+    let found = audit(old_days, now())?;
+    if as_json {
+        json::print(&json::audit(&found))?;
+    } else {
+        for finding in &found.findings {
+            println!("  {}", printable(&finding.name));
+            for problem in &finding.problems {
+                println!("      {}", describe_problem(problem));
+            }
+        }
+        if found.of_unknown_age > 0 {
+            println!(
+                "It is not known since when {} of the passwords are the same: they were stored before that was recorded.",
+                found.of_unknown_age
+            );
+        }
+    }
+    if found.findings.is_empty() {
+        if !as_json {
+            println!("{} passwords checked: nothing to improve.", found.checked);
+        }
+        return Ok(());
+    }
+    Err(AppError::NeedsAttention(format!(
+        "{} of {} passwords should be changed: `apppass update NAME` makes a new one, to be set on the site too",
+        found.findings.len(),
+        found.checked
+    )))
 }
 
 /// `apppass vault`: lists the vaults, creates one or destroys one.

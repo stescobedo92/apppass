@@ -35,6 +35,8 @@ pub enum AppError {
     Busy,
     /// The vault has a master password and it has not been given.
     Locked,
+    /// Everything was checked, and something in it is to be improved.
+    NeedsAttention(String),
     /// There is no vault with that name.
     NoSuchVault(String),
     /// The password given is not the master password of the vault.
@@ -55,6 +57,7 @@ impl AppError {
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
             AppError::Locked | AppError::WrongMasterPassword => 7,
+            AppError::NeedsAttention(_) => 8,
         }
     }
 
@@ -92,7 +95,9 @@ impl fmt::Display for AppError {
                 names.len(),
                 names.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ")
             ),
-            AppError::InvalidInput(reason) | AppError::Inconsistent(reason) => write!(f, "{reason}"),
+            AppError::InvalidInput(reason) | AppError::Inconsistent(reason) | AppError::NeedsAttention(reason) => {
+                write!(f, "{reason}")
+            }
             AppError::Clipboard(reason) => write!(
                 f,
                 "the password could not be copied to the clipboard ({}); use --show to print it instead",
