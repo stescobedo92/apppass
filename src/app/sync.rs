@@ -550,6 +550,7 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
     }
 
     // Then the file, with what is here now and what was left alone.
+    let was_broken = broken;
     let Here { entries: now_here, broken, .. } = entries_here()?;
     // What is broken here and is not in the file cannot be made whole, and is not sent.
     let mut entries: Vec<Entry> = now_here
@@ -566,16 +567,19 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
             there.get(&entry.name).is_some_and(|theirs| mark_of(theirs, &salt).print == mark_of(entry, &salt).print)
         });
     if !same || diverged || bytes.is_none() {
-        // If it has what the last one seen here had, it comes from that one too. It does not if
-        // that one had something that cannot be put in it now, because it is not whole here or
-        // never was here, and this file does not have it or has an older one: the others would
-        // take it for deleted, or for changed.
-        let has_all_of_it =
-            shared.left_in_file.iter().all(|(name, mark)| {
+        // If it has what the last one seen here had, it comes from that one too. What was whole
+        // here was compared, and is in it as it should. What was not, because it was broken,
+        // temporary or never was here, is in it as this file had it: if that is older than it
+        // was, or nothing, the others would take it for changed or for deleted.
+        let not_compared = was_broken.iter().chain(&broken).chain(&temporary);
+        let has_all_of_it = not_compared
+            .filter_map(|name| Some((name, shared.marks.get(name)?)))
+            .chain(&shared.left_in_file)
+            .all(|(name, mark)| {
                 there
                     .get(name)
                     .is_some_and(|theirs| theirs.updated_at > mark.at || mark_of(theirs, &salt).print == mark.print)
-            }) && broken.iter().all(|name| !shared.marks.contains_key(name) || there.contains_key(name));
+            });
         if diverged && has_all_of_it {
             revisions.push(shared.revision.clone());
         }
@@ -1156,6 +1160,28 @@ mod tests {
 
         assert_eq!(after_two_starts_again_from(&before, &file), did("bank", Sent));
         on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "newer"));
+    }
+
+    #[test]
+    fn what_was_broken_here_and_is_made_whole_with_an_older_one_does_not_pass_for_a_change() {
+        let file = both_with_gmail();
+        on("one", || {
+            create_password("bank", "older", Kind::Custom).unwrap();
+            changed_at("bank", now() - 500);
+        });
+        sync("one", &file);
+        let before = std::fs::read(file.as_str()).unwrap();
+        on("one", || replace_password("bank", "newer", Kind::Custom).unwrap());
+        sync("one", &file);
+        sync("two", &file);
+        on("two", || {
+            crate::app::store::entry(crate::app::SECRET_SERVICE, "bank").unwrap().delete_credential().unwrap();
+        });
+
+        assert_eq!(after_two_starts_again_from(&before, &file), did("bank", Sent));
+        on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "newer"));
+        sync("two", &file);
+        on("two", || assert_eq!(get_from_keyring("bank").unwrap(), "newer", "and it gets the good one back"));
     }
 
     #[test]
