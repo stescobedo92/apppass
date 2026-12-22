@@ -3062,7 +3062,7 @@ fn release_builds_unwind_so_that_secrets_are_wiped_and_the_terminal_restored() {
 }
 
 #[test]
-fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
+fn unsafe_code_is_denied_with_exactly_two_reviewed_exceptions() {
     // The library holds all of the code and the binary is its entry point: both are crates.
     for root in ["src/lib.rs", "src/main.rs"] {
         assert!(
@@ -3082,7 +3082,7 @@ fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    assert_eq!(exemptions, ["src/app/clipboard.rs"], "every new exemption needs a review");
+    assert_eq!(exemptions, ["src/app/clipboard.rs", "src/app/run.rs"], "every new exemption needs a review");
 
     let mutable_statics =
         project_files_under("src").into_iter().filter(|(_, text)| text.contains("static mut ")).count();
@@ -3492,4 +3492,101 @@ fn the_audit_says_what_to_change_and_never_what_the_passwords_are() {
     assert_eq!(json["findings"][0]["name"], "forum");
     assert_eq!(json["findings"][0]["reused_with"][0], "shop");
     assert_eq!(sandbox.run(&["audit", "--older-than", "soon"]).status.code(), Some(5));
+}
+
+// ---------------------------------------------------------------------------------------
+// Running a program with secrets.
+// ---------------------------------------------------------------------------------------
+
+/// The words that run a line of the shell of the system.
+#[cfg(windows)]
+const SHELL: [&str; 2] = ["cmd", "/c"];
+#[cfg(unix)]
+const SHELL: [&str; 2] = ["sh", "-c"];
+
+/// How that shell writes the value of a variable.
+fn variable(name: &str) -> String {
+    if cfg!(windows) {
+        format!("%{name}%")
+    } else {
+        format!("${name}")
+    }
+}
+
+#[test]
+fn a_program_gets_its_secrets_in_the_environment() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run_with_input(&["add", "postgres", "--custom"], "db-Passw0rd\n").status.success());
+    assert!(sandbox.run_with_input(&["edit", "postgres", "--secret", "api key"], "key-1234\n").status.success());
+    let line = format!("echo {} {}", variable("DB_PASS"), variable("API_KEY"));
+
+    let output = sandbox.run(
+        &[&["run", "-e", "DB_PASS=postgres", "--env", "API_KEY=postgres#api key", "--"][..], &SHELL, &[&line]].concat(),
+    );
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert_eq!(stdout_of(&output).trim(), "db-Passw0rd key-1234");
+    assert_eq!(stderr_of(&output), "");
+}
+
+#[test]
+fn a_file_says_where_the_secrets_come_from_and_the_command_wins() {
+    let sandbox = Sandbox::new();
+    for (name, password) in [("one", "first-Passw0rd\n"), ("two", "second-Passw0rd\n")] {
+        assert!(sandbox.run_with_input(&["add", name, "--custom"], password).status.success());
+    }
+    let file = sandbox.file("env.txt");
+    std::fs::write(&file, "# secrets\nA=one\nB=one\n").unwrap();
+    let line = format!("echo {} {}", variable("A"), variable("B"));
+
+    let output = sandbox.run(&[&["run", "--env-file", &file, "--env", "B=two", "--"][..], &SHELL, &[&line]].concat());
+
+    assert_eq!(stdout_of(&output).trim(), "first-Passw0rd second-Passw0rd", "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn the_exit_code_is_that_of_the_program_and_nothing_is_run_if_a_secret_is_missing() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "postgres"]).status.success());
+
+    let ended = sandbox.run(&[&["run", "-e", "A=postgres", "--"][..], &SHELL, &["exit 42"]].concat());
+    assert_eq!(ended.status.code(), Some(42));
+
+    let mark = sandbox.file("it-was-run");
+    let line = format!("echo x > \"{mark}\"");
+    let missing = sandbox.run(&[&["run", "-e", "A=postgres", "-e", "B=nothing", "--"][..], &SHELL, &[&line]].concat());
+    assert_eq!(missing.status.code(), Some(3));
+    assert!(!std::path::Path::new(&mark).exists(), "it was run without one of its secrets");
+
+    let unknown = sandbox.run(&["run", "-e", "A=postgres", "--", "no-such-program-at-all"]);
+    assert_eq!(unknown.status.code(), Some(6), "stderr={}", stderr_of(&unknown));
+    assert_eq!(sandbox.run(&["run", "--", "x"]).status.code(), Some(2), "it has to be said which secrets");
+}
+
+#[test]
+fn a_program_does_not_get_the_master_password() {
+    let (sandbox, password) = protected_vault();
+    let line = format!("echo [{}] [{}]", variable("A"), variable("APPPASS_MASTER_PASSWORD"));
+
+    let output = sandbox.unlocked(&[&["run", "-e", "A=gmail", "--"][..], &SHELL, &[&line]].concat());
+
+    let said = stdout_of(&output);
+    assert!(said.contains(&password) && !said.contains(MASTER), "{said}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_program_that_is_a_script_of_the_shell_is_found_like_one() {
+    // `npm`, `yarn` and many others are `.cmd` files, which only a shell finds by their name.
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run_with_input(&["add", "postgres", "--custom"], "db-Passw0rd\n").status.success());
+    std::fs::write(sandbox.dir.join("mytool.cmd"), "@echo %DB_PASS% %1 %2\r\n").unwrap();
+    let path = format!("{};{}", sandbox.dir.display(), std::env::var("PATH").unwrap());
+
+    let output = sandbox.run_with_env(
+        &[("PATH", &path)],
+        &["run", "-e", "DB_PASS=postgres", "--", "mytool", "with spaces & more", "last"],
+    );
+
+    assert_eq!(stdout_of(&output).trim(), "db-Passw0rd \"with spaces & more\" last", "stderr={}", stderr_of(&output));
 }

@@ -27,6 +27,7 @@ use crate::app::password::{
     update_password,
 };
 use crate::app::rotation::{due, parse_interval, Due};
+use crate::app::run;
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
 use crate::app::totp;
@@ -109,6 +110,7 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         }
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
+        "run" => run_program(given),
         "audit" => {
             // `never` leaves only what a reminder says.
             let old = parse_interval(text("older-than").unwrap_or_default())?.unwrap_or(u32::MAX);
@@ -120,6 +122,33 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
+}
+
+/// `apppass run`: runs a program with secrets of the vault in its environment, and ends with
+/// its exit code.
+fn run_program(given: &clap::ArgMatches) -> AppResult<()> {
+    let mut wanted = Vec::new();
+    for file in given.get_many::<String>("env-file").into_iter().flatten() {
+        wanted.extend(run::read_file(file)?);
+    }
+    // After the files: what is said in the command wins.
+    for text in given.get_many::<String>("env").into_iter().flatten() {
+        wanted.push(run::parse_wanted(text)?);
+    }
+    let mut words = given.get_many::<std::ffi::OsString>("program").into_iter().flatten().cloned();
+    let program = words.next().expect("clap requires it");
+
+    unlock_vault()?;
+    prepare_vault();
+    let values = run::values_of(&wanted)?;
+    // A file may have been written by someone else, and it decides what the program gets.
+    if wanted.iter().any(|wanted| wanted.line.is_some()) && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let given = wanted.iter().map(|wanted| format!("{} ({})", wanted.variable, printable(&wanted.source)));
+        eprintln!("Giving to {}: {}", printable(&program.to_string_lossy()), given.collect::<Vec<_>>().join(", "));
+    }
+    let command = run::command(&program, &words.collect::<Vec<_>>(), &values)?;
+    drop(values);
+    std::process::exit(run::run(command)?)
 }
 
 /// `apppass audit`: says what could be better about the passwords.

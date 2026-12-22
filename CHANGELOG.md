@@ -20,6 +20,8 @@
 - One-time codes (TOTP, 2FA): `apppass edit github --totp` keeps the seed that a site gives, and
   `apppass code github` gives the current code. The seeds in the files of other password managers
   are imported.
+- `apppass run --env DB_PASS=postgres -- npm start` runs a program with secrets of the vault in its
+  environment, instead of a `.env` file in plain text.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
   without any connection. Exit code 8 means that it found something.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and

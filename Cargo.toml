@@ -55,9 +55,10 @@ sha2 = "0.10"
 zxcvbn = { version = "3", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# One call (SetHandleInformation) that the standard library does not expose; see
-# app::clipboard. The crate is already in the tree through arboard and rpassword.
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+# Two calls that the standard library does not expose: SetHandleInformation (app::clipboard)
+# and SetConsoleCtrlHandler (app::run). The crate is already in the tree through arboard and
+# rpassword.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [profile.release]
 # Stop on integer overflow instead of wrapping around silently. Debug and test builds already

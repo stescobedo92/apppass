@@ -305,6 +305,38 @@ pub fn command() -> Command {
         command = command.subcommand(alias.command(&options));
     }
     command = command.subcommand(
+        Command::new("run")
+            .about("Run a program with secrets from the vault in its environment")
+            .arg(
+                Arg::new("env")
+                    .short('e')
+                    .long("env")
+                    .value_name("VARIABLE=ENTRY")
+                    .action(ArgAction::Append)
+                    .required_unless_present("env-file")
+                    .help(
+                        "Give the program the password of ENTRY in VARIABLE, or one of its secrets with ENTRY#SECRET",
+                    ),
+            )
+            .arg(
+                Arg::new("env-file")
+                    .long("env-file")
+                    .value_name("FILE")
+                    .action(ArgAction::Append)
+                    .help("Read VARIABLE=ENTRY from the lines of FILE, which holds no secrets"),
+            )
+            .arg(
+                Arg::new("program")
+                    .value_name("PROGRAM")
+                    .required(true)
+                    .num_args(1..)
+                    .trailing_var_arg(true)
+                    .allow_hyphen_values(true)
+                    .value_parser(clap::value_parser!(std::ffi::OsString))
+                    .help("The program and its arguments, after --"),
+            ),
+    );
+    command = command.subcommand(
         Command::new("audit")
             .about(
                 "Find the passwords that are used twice, that can be guessed or that are old, without any connection",

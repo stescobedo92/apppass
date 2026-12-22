@@ -441,6 +441,45 @@ an entry and press `e` to edit them.
 
 ---
 
+<a id="run"></a>
+### 🚀 **Give Secrets to a Program**
+
+Programs read their secrets from environment variables, which are usually kept in a `.env` file in
+plain text next to the code. `run` takes them from the vault instead, and gives them to the program
+that you name and to nothing else:
+
+```bash
+$ ./apppass run --env DB_PASS=postgres -- npm start
+$ ./apppass run -e API_KEY="github#api key" -e DB_PASS=postgres -- python app.py
+```
+
+`DB_PASS=postgres` gives the password of the entry `postgres`, and `ENTRY#SECRET` one of its
+[other secrets](#other-secrets), or its `username`, `url` or `notes`. Everything after `--` is the
+program and its arguments.
+
+If there are many, put them in a file. It says where each one comes from and has no secrets in it,
+so it can be shared with the code:
+
+```bash
+$ cat .env.apppass
+# what the server needs
+DB_PASS=postgres
+API_KEY=github#api key
+
+$ ./apppass run --env-file .env.apppass -- npm start
+```
+
+The file decides which of your secrets the program gets, so read one that someone else wrote before
+you use it. At a terminal, `run` says what it is giving.
+
+If an entry is missing nothing is run. The exit code is that of the program. The secrets are not
+written to a file or to the command line, where other programs could see them, and they do not stay
+in your shell. The program itself can do what it wants with them, and on most systems other
+programs that run as you can read the environment of one that is running. The
+`APPPASS_MASTER_PASSWORD` variable is taken out of what the program gets.
+
+---
+
 ### 🩺 **Audit Your Passwords**
 
 `audit` looks for the passwords that are worth changing: the ones used in more than one place, the

@@ -37,6 +37,8 @@ pub enum AppError {
     Locked,
     /// Everything was checked, and something in it is to be improved.
     NeedsAttention(String),
+    /// Nothing in the vault is what a line of a file asks for a variable.
+    NotForVariable { variable: String, file: String, line: usize },
     /// There is no vault with that name.
     NoSuchVault(String),
     /// The password given is not the master password of the vault.
@@ -52,7 +54,10 @@ impl AppError {
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy | AppError::Clipboard(_) => 1,
-            AppError::NotFound(_) | AppError::NotInTrash(_) | AppError::NoSuchVault(_) => 3,
+            AppError::NotFound(_)
+            | AppError::NotInTrash(_)
+            | AppError::NoSuchVault(_)
+            | AppError::NotForVariable { .. } => 3,
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
@@ -72,6 +77,12 @@ impl fmt::Display for AppError {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{}'", printable(name)),
             AppError::NotInTrash(name) => write!(f, "nothing called '{}' is in the trash", printable(name)),
+            AppError::NotForVariable { variable, file, line } => write!(
+                f,
+                "line {line} of '{}' does not name an entry of the vault, or one of its secrets, for {variable}. \
+                 The file says where each value comes from, and must not have the values themselves",
+                printable(file)
+            ),
             AppError::NoSuchVault(name) => write!(
                 f,
                 "there is no vault called '{}': `apppass vault list` says which there are, and \

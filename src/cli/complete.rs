@@ -178,7 +178,7 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
         "config" => names.settings(),
         "on-conflict" => ["fail", "skip", "overwrite"].map(String::from).to_vec(),
         "master-password" => super::MASTER_PASSWORD_ACTIONS.map(String::from).to_vec(),
-        "export" | "import" | "dir" => vec![FILES.to_string()],
+        "export" | "import" | "dir" | "env-file" | "program" => vec![FILES.to_string()],
         _ => Vec::new(),
     }
 }

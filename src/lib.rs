@@ -8,8 +8,9 @@
 //! runs them, so they are not offered as an API for other programs to call.
 
 // A password manager has no business doing pointer arithmetic. Unsafe code is refused by the
-// compiler everywhere except in the one reviewed function that carries its own exemption
-// (`app::clipboard::keep_standard_streams_out_of_children`). A test counts the exemptions.
+// compiler everywhere except in the two reviewed functions that carry their own exemption
+// (`app::clipboard::keep_standard_streams_out_of_children` and
+// `app::run::leave_interruptions_to_the_program`). A test counts the exemptions.
 #![deny(unsafe_code)]
 
 // `app` is shared by the command line and the TUI. A build with only one of them uses only

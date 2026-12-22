@@ -135,7 +135,7 @@ pub fn detach(command: &mut std::process::Command) {
 /// unstable API, so the inheritance flag of the three standard handles is cleared directly.
 /// The helper is unaffected: it gets its own pipes.
 ///
-/// This is the only `unsafe` code in the application.
+/// This and one call in `app::run` are the only `unsafe` code in the application.
 #[cfg(all(windows, not(test)))]
 #[allow(unsafe_code)]
 pub fn keep_standard_streams_out_of_children() {
