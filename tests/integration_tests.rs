@@ -3403,3 +3403,30 @@ fn an_entry_keeps_other_secrets_that_are_never_shown_unless_asked_for() {
     assert_eq!(sandbox.run(&["get", "bank", "--field", "pin"]).status.code(), Some(5));
     assert!(sandbox.run(&["doctor"]).status.success());
 }
+
+// ---------------------------------------------------------------------------------------
+// One-time codes.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_entry_gives_its_one_time_codes() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "github"]).status.success());
+    assert_eq!(sandbox.run(&["code", "github"]).status.code(), Some(5), "it has none yet");
+
+    let wrong = sandbox.run_with_input(&["edit", "github", "--totp"], "not a seed!\n");
+    assert_eq!(wrong.status.code(), Some(5));
+    assert!(!stderr_of(&wrong).contains("not a seed!"), "what was typed is a secret: {}", stderr_of(&wrong));
+
+    let set = sandbox.run_with_input(&["edit", "github", "--totp"], "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ\n");
+    assert!(set.status.success(), "stderr={}", stderr_of(&set));
+
+    let code = sandbox.stdout(&["code", "github"]);
+    assert!(code.trim_end().len() == 6 && code.trim_end().bytes().all(|digit| digit.is_ascii_digit()), "{code}");
+    let info = sandbox.stdout(&["info", "github"]);
+    assert!(info.contains("One-time codes") && !info.contains("GEZD"), "{info}");
+    assert!(!sandbox.stdout(&["info", "github", "--json"]).contains("GEZD"));
+
+    assert!(sandbox.run(&["edit", "github", "--remove-totp"]).status.success());
+    assert_eq!(sandbox.run(&["code", "github"]).status.code(), Some(5));
+}

@@ -17,6 +17,17 @@
 - An entry can keep other secrets besides its password: `apppass edit bank --secret pin` and
   `apppass get bank --field pin`. Their names are shown and their values are not, and they are
   encrypted, trashed, restored and exported with the entry.
+- One-time codes (TOTP, 2FA): `apppass edit github --totp` keeps the seed that a site gives, and
+  `apppass code github` gives the current code. The seeds in the files of other password managers
+  are imported.
+
+A vault that has other secrets or one-time codes cannot be opened by apppass 2.0, which says so
+instead of losing what it does not know. One that has none still can.
+
+### Fixed
+
+- Emptying the trash could destroy the previous passwords of an entry that had been restored, if
+  the credential store had failed to remove its copy from the trash when it was restored.
 
 ## 2.0.0 (2026-12-21)
 

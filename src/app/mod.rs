@@ -23,6 +23,7 @@ pub mod settings;
 pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
+pub mod totp;
 pub mod transfer;
 pub mod vaults;
 

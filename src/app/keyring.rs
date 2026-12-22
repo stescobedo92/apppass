@@ -540,13 +540,15 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
 /// The keys under which everything that `record` lists besides its password is stored.
 fn ids_that_go_with(record: &Record) -> impl Iterator<Item = &str> {
     let previous = record.history.iter().map(|version| version.id.as_str());
-    previous.chain(record.fields.iter().map(|field| field.id.as_str()))
+    let fields = record.fields.iter().map(|field| field.id.as_str());
+    previous.chain(fields).chain(record.totp.iter().map(String::as_str))
 }
 
 /// Removes from the credential store everything that `record` lists besides its password.
 fn delete_what_goes_with(record: &Record) -> AppResult<()> {
     record.history.iter().try_for_each(|version| delete_previous(&version.id))?;
-    record.fields.iter().try_for_each(|field| crate::app::fields::delete_value(&field.id))
+    record.fields.iter().try_for_each(|field| crate::app::fields::delete_value(&field.id))?;
+    record.totp.iter().try_for_each(|id| crate::app::fields::delete_value(id))
 }
 
 /// Removes what goes with the entry that `name` has, if it has one, because another is about to
@@ -830,7 +832,9 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
                 ),
                 Ok(Some(_)) => check_secrets(&record),
                 Ok(None) if !record.history.is_empty() => Health::Recoverable(record.history.len()),
-                Ok(None) if !record.fields.is_empty() => Health::KeepsSecrets(record.fields.len()),
+                Ok(None) if !record.fields.is_empty() || record.totp.is_some() => {
+                    Health::KeepsSecrets(record.fields.len() + usize::from(record.totp.is_some()))
+                }
                 Ok(None) => Health::Missing,
                 Err(error) => Health::Unreadable(error),
             };
@@ -842,10 +846,11 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
 /// Whether every secret that `record` lists besides its password is in the store.
 fn check_secrets(record: &Record) -> Health {
     let mut lost = Vec::new();
-    for field in &record.fields {
-        match crate::app::fields::read_value(&field.id) {
+    let fields = record.fields.iter().map(|field| (field.name.as_str(), &field.id));
+    for (name, id) in fields.chain(record.totp.iter().map(|id| ("one-time codes", id))) {
+        match crate::app::fields::read_value(id) {
             Ok(Some(_)) => {}
-            Ok(None) => lost.push(field.name.clone()),
+            Ok(None) => lost.push(name.to_string()),
             Err(error) => return Health::Unreadable(error),
         }
     }

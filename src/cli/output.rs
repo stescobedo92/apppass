@@ -5,6 +5,7 @@ use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record, Trashed, Version};
 use crate::app::settings::{configured_clear_after, trash_retention_seconds};
+use crate::app::totp::Code;
 use crate::app::transfer::{ExportSummary, ImportSummary};
 
 /// Whether standard output is a terminal, where someone can read it and where it stays in the
@@ -52,6 +53,20 @@ impl Delivery {
     /// Hands over the password the user asked for with `--get`.
     pub(super) fn requested(&self, name: &str, secret: &str) -> AppResult<()> {
         self.asked_for("Password", name, secret)
+    }
+
+    /// Hands over a one-time code. Unlike a password it can be shown: it is worth nothing in
+    /// a moment, and the user may have to type it on another device.
+    pub(super) fn code(&self, name: &str, code: &Code) -> AppResult<()> {
+        if !at_a_terminal() {
+            println!("{}", code.digits);
+            return Ok(());
+        }
+        println!("{}  (for '{}', good for {} more seconds)", code.digits, printable(name), code.seconds_left);
+        if !self.show {
+            copy_and_report(&code.digits, self.clear_after());
+        }
+        Ok(())
     }
 
     /// Hands over something secret of `name` that the user asked for; `what` is what to call
@@ -306,6 +321,9 @@ pub(super) fn describe_record(record: &Record) -> String {
     if !record.fields.is_empty() {
         let names: Vec<_> = record.fields.iter().map(|field| printable(&field.name)).collect();
         lines.push(format!("Secrets: {} (read one with `apppass get NAME --field SECRET`)", names.join(", ")));
+    }
+    if record.totp.is_some() {
+        lines.push("One-time codes: yes (get the current one with `apppass code NAME`)".to_string());
     }
     if let Some(created_at) = record.created_at {
         lines.push(format!("Created: {} (UTC)", date_utc(created_at)));

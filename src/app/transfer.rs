@@ -38,7 +38,7 @@ use crate::app::error::{AppError, AppResult};
 use crate::app::foreign::{self, Columns};
 use crate::app::index::Kind;
 use crate::app::index::Record;
-use crate::app::{envelope, fields, keyring, names, seal};
+use crate::app::{envelope, fields, keyring, names, seal, totp};
 use std::collections::HashSet;
 use zeroize::Zeroizing;
 
@@ -48,7 +48,8 @@ pub const HEADER: [&str; 6] = ["application", "password", "username", "url", "no
 /// Columns that come after those of [`HEADER`], only in a file that has something in them: a
 /// vault that does not use them is exported as before, and read by any version.
 const SECRETS: &str = "secrets";
-const EXTRA: [&str; 1] = [SECRETS];
+const TOTP: &str = "totp";
+const EXTRA: [&str; 2] = [SECRETS, TOTP];
 
 /// First row of a file written before entries had details.
 const HEADER_WITHOUT_DETAILS: [&str; 2] = ["application", "password"];
@@ -90,6 +91,8 @@ struct Row {
     details: DetailsChange,
     /// The secrets it has besides its password, with their names.
     secrets: Vec<(String, Zeroizing<String>)>,
+    /// The seed of its one-time codes.
+    totp: Option<Zeroizing<String>>,
     /// Whether the vault already has a password under this name.
     exists: bool,
 }
@@ -100,6 +103,9 @@ pub struct ImportPlan {
     /// Rows left out because they have no password: other managers export notes, cards and
     /// identities in the same file.
     pub without_password: usize,
+    /// How many entries have a seed of one-time codes that could not be understood, in the
+    /// file of another program. They are imported without it.
+    pub seeds_left_out: usize,
     /// The columns that were recognised, when the file was written by another program.
     pub recognised: Option<String>,
     /// Whether the file was encrypted, and so could only have been written by someone who
@@ -127,6 +133,9 @@ pub struct ImportSummary {
     pub skipped: usize,
     /// Rows of the file that were left out because they have no password.
     pub without_password: usize,
+    /// Entries that were imported without the seed of their one-time codes, which could not
+    /// be understood.
+    pub seeds_left_out: usize,
     /// The columns that were recognised, when the file was written by another program.
     pub recognised: Option<String>,
     /// Whether the file was encrypted.
@@ -187,7 +196,8 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         }
         match password {
             Some(password) => {
-                let extra = [secrets_of(&record)?];
+                let seed = totp::link_of(&record)?.map(|link| link.to_string()).unwrap_or_default();
+                let extra = [secrets_of(&record)?, seed];
                 let details = record.details;
                 rows.push((
                     [record.name, password, details.username, details.url, details.notes, details.tags.join(",")],
@@ -521,6 +531,7 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
     let mut seen: HashSet<String> = HashSet::new();
     let mut problems: Vec<String> = Vec::new();
     let mut without_password = 0;
+    let mut seeds_left_out = 0;
     let mut layout = Layout::Legacy;
 
     for (number, record) in reader.records().enumerate() {
@@ -572,12 +583,22 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         }
 
         let mut secrets = Ok(Vec::new());
+        let seed;
+        let checked = |text: &str| match text.is_empty() {
+            true => Ok(None),
+            false => totp::Totp::parse(text).map(|_| Some(Zeroizing::new(text.to_string()))),
+        };
         let (name, password, details) = match &layout {
             Layout::Foreign(columns) => {
                 let Some(entry) = columns.entry(record.iter()) else {
                     without_password += 1;
                     continue;
                 };
+                // One that is odd does not stop a migration, but it is not left out in silence.
+                seed = Ok(checked(&entry.totp).unwrap_or_else(|_| {
+                    seeds_left_out += 1;
+                    None
+                }));
                 // Another program's file can repeat a name; apppass cannot.
                 (foreign::tell_apart(&entry.name, &entry.username, &seen), entry.password, entry.details)
             }
@@ -614,6 +635,7 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
                     extra.iter().position(|known| *known == title).map_or("", |column| cell(columns + column))
                 };
                 secrets = parse_secrets(extra_cell(SECRETS));
+                seed = checked(extra_cell(TOTP));
                 (cell(0).to_string(), cell(1).to_string(), details)
             }
         };
@@ -625,8 +647,10 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         } else if !seen.insert(name.clone()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
-            match details.validated().and_then(|details| Ok((details, secrets?))) {
-                Ok((details, secrets)) => rows.push(Row { name, password, details, secrets, exists: false }),
+            match details.validated().and_then(|details| Ok((details, secrets?, seed?))) {
+                Ok((details, secrets, totp)) => {
+                    rows.push(Row { name, password, details, secrets, totp, exists: false })
+                }
                 Err(error) => problems.push(format!("line {line}: '{name}': {error}")),
             }
         }
@@ -651,7 +675,7 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         Layout::Foreign(columns) => Some(columns.describe()),
         _ => None,
     };
-    Ok(ImportPlan { rows, without_password, recognised, encrypted })
+    Ok(ImportPlan { rows, without_password, seeds_left_out, recognised, encrypted })
 }
 
 /// Imports the passwords in `path` as custom passwords.
@@ -671,6 +695,7 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict, passphrase: Option<
     let total = plan.rows.len();
     let mut summary = ImportSummary {
         without_password: plan.without_password,
+        seeds_left_out: plan.seeds_left_out,
         recognised: plan.recognised.clone(),
         encrypted: plan.encrypted,
         ..ImportSummary::default()
@@ -694,7 +719,9 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict, passphrase: Option<
         };
         let written = written.and_then(|replaced| {
             // The ones that the entry had and the file does not say anything about stay.
-            row.secrets.iter().try_for_each(|(field, value)| fields::set(&row.name, field, value)).map(|()| replaced)
+            row.secrets.iter().try_for_each(|(field, value)| fields::set(&row.name, field, value))?;
+            row.totp.iter().try_for_each(|seed| totp::set(&row.name, seed))?;
+            Ok(replaced)
         });
         match written {
             Ok(true) => summary.replaced += 1,
@@ -836,6 +863,7 @@ mod tests {
         save_password("bank", "bank-password", Kind::Custom).unwrap();
         fields::set("bank", "pin", "=4321").unwrap();
         fields::set("bank", "recovery codes", "aaaa, \"1111\"\nbbbb").unwrap();
+        totp::set("mail", "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&digits=8").unwrap();
         let file = TempPath::new("secrets.csv");
 
         export_passwords(file.as_str(), false, Some("a passphrase")).unwrap();
@@ -847,6 +875,26 @@ mod tests {
         assert_eq!(fields::get("bank", "pin").unwrap(), "=4321");
         assert_eq!(fields::get("bank", "recovery codes").unwrap(), "aaaa, \"1111\"\nbbbb");
         assert!(record_of("mail").unwrap().unwrap().fields.is_empty());
+        assert_eq!(totp::code_of("mail").unwrap().digits.len(), 8);
+        assert!(totp::code_of("bank").is_err());
+    }
+
+    #[test]
+    fn the_seeds_in_the_file_of_another_program_are_imported_and_odd_ones_are_counted() {
+        memory::fresh();
+        let file = file_with(
+            "name,login_uri,login_username,login_password,login_totp\n\
+             github,https://github.com,me,one,GEZD GNBV GY3T QOJQ\n\
+             steam,https://steam.com,me,two,steam://ABCDE\n\
+             mail,https://mail.com,me,three,\n",
+        );
+
+        let summary = import_passwords(file.as_str(), OnConflict::Fail, None).unwrap();
+
+        assert_eq!((summary.created, summary.seeds_left_out), (3, 1));
+        assert!(summary.recognised.unwrap().contains("one-time codes"));
+        assert_eq!(totp::code_of("github").unwrap().digits.len(), 6);
+        assert!(totp::code_of("steam").is_err() && totp::code_of("mail").is_err());
     }
 
     #[test]
@@ -869,6 +917,7 @@ mod tests {
             ("secrets", "bank,x,,,,,\"{\"\"pin\"\":1}\""),
             ("secrets", "bank,x,,,,,\"{\"\"username\"\":\"\"a\"\"}\""),
             ("secrets", "bank,x,,,,,\"{\"\"pin\"\":\"\"\"\"}\""),
+            ("totp", "bank,x,,,,,not-a-seed!"),
             ("something new", "bank,x,,,,,value"),
         ] {
             memory::fresh();

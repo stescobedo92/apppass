@@ -23,6 +23,7 @@ const USERNAME: [&str; 5] = ["username", "login_username", "login name", "user n
 const URL: [&str; 5] = ["url", "login_uri", "web site", "website", "uri"];
 const NOTES: [&str; 4] = ["notes", "note", "comments", "extra"];
 const TAGS: [&str; 1] = ["tags"];
+const TOTP: [&str; 3] = ["login_totp", "totp", "otpauth"];
 const GROUP: [&str; 4] = ["folder", "group", "grouping", "collections"];
 
 /// Which column of a file holds what.
@@ -35,6 +36,7 @@ pub struct Columns {
     notes: Option<usize>,
     tags: Option<usize>,
     group: Option<usize>,
+    totp: Option<usize>,
 }
 
 /// What one row of such a file says.
@@ -45,6 +47,8 @@ pub struct Entry {
     /// Who signs in, used to tell apart entries with the same name.
     pub username: String,
     pub details: DetailsChange,
+    /// The seed of its one-time codes, as the file has it. Empty if it has none.
+    pub totp: String,
 }
 
 impl Columns {
@@ -61,6 +65,7 @@ impl Columns {
             notes: column(&NOTES),
             tags: column(&TAGS),
             group: column(&GROUP),
+            totp: column(&TOTP),
         };
         (columns.name.is_some() || columns.url.is_some()).then_some(columns)
     }
@@ -74,6 +79,7 @@ impl Columns {
             ("address", self.url.is_some()),
             ("notes", self.notes.is_some()),
             ("tags", self.tags.is_some() || self.group.is_some()),
+            ("one-time codes", self.totp.is_some()),
         ];
         found.iter().filter(|(_, present)| *present).map(|(what, _)| *what).collect::<Vec<_>>().join(", ")
     }
@@ -115,7 +121,13 @@ impl Columns {
             notes: recorded(tidy_notes(cell(self.notes))),
             tags: Some(tags).filter(|tags| !tags.is_empty()),
         };
-        Some(Entry { name, password: password.to_string(), username, details })
+        Some(Entry {
+            name,
+            password: password.to_string(),
+            username,
+            details,
+            totp: cell(self.totp).trim().to_string(),
+        })
     }
 }
 
@@ -124,7 +136,7 @@ impl Columns {
 pub fn is_a_header<'a>(row: impl Iterator<Item = &'a str>) -> bool {
     let titles: Vec<String> = row.map(|title| title.trim().to_lowercase()).collect();
     let known = |title: &String| {
-        [&NAME[..], &PASSWORD[..], &USERNAME[..], &URL[..], &NOTES[..], &TAGS[..], &GROUP[..]]
+        [&NAME[..], &PASSWORD[..], &USERNAME[..], &URL[..], &NOTES[..], &TAGS[..], &GROUP[..], &TOTP[..]]
             .iter()
             .any(|names| names.contains(&title.as_str()))
     };

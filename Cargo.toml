@@ -44,6 +44,11 @@ zeroize = "1"
 # is used is built: no password-hash strings, and the random numbers come from `rand`.
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# One-time codes (RFC 6238). The versions that `keyring` already uses, so that there are not
+# two of each in the program.
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # One call (SetHandleInformation) that the standard library does not expose; see

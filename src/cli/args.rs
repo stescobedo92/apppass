@@ -340,6 +340,28 @@ pub fn command() -> Command {
                 .help("With --edit: destroy the secret called NAME"),
         )
         .arg(
+            Arg::new("totp")
+                .long("totp")
+                .action(ArgAction::SetTrue)
+                .requires("edit")
+                .conflicts_with_all(["remove-totp", "secret"])
+                .help("With --edit: keep the seed of its one-time codes (2FA), the text or the otpauth:// link that the site gives, typed at a hidden prompt or read from standard input"),
+        )
+        .arg(
+            Arg::new("remove-totp")
+                .long("remove-totp")
+                .action(ArgAction::SetTrue)
+                .requires("edit")
+                .help("With --edit: destroy the seed of its one-time codes"),
+        )
+        .arg(
+            Arg::new("code")
+                .long("code")
+                .action(ArgAction::Set)
+                .value_name("APP")
+                .help("Get the current one-time code (TOTP, 2FA) of an application"),
+        )
+        .arg(
             Arg::new("field")
                 .long("field")
                 .action(ArgAction::Set)

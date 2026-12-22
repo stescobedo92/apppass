@@ -169,7 +169,7 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
         return listed;
     }
     match arg.get_id().as_str() {
-        "get" | "info" | "edit" | "update" | "update-custom" | "delete" | "history" | "rollback" => {
+        "get" | "code" | "info" | "edit" | "update" | "update-custom" | "delete" | "history" | "rollback" => {
             names.applications()
         }
         "restore" => names.trashed(),

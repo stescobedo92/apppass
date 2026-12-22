@@ -786,7 +786,13 @@ fn values_of(index: &index::Index) -> Vec<Stored> {
             context: field_context(&field.id),
             what: format!("the secret '{}' of '{}'", printable(&field.name), printable(&record.name)),
         });
-        previous.chain(fields)
+        let seed = record.totp.iter().map(|id| Stored {
+            service: FIELDS_SERVICE,
+            user: id.clone(),
+            context: field_context(id),
+            what: format!("the seed of the one-time codes of '{}'", printable(&record.name)),
+        });
+        previous.chain(fields).chain(seed)
     }
     let mut values = Vec::new();
     for record in index.records() {

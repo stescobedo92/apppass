@@ -31,6 +31,8 @@ pub(super) struct Entry<'a> {
     notes: &'a str,
     /// What its secrets are called: never their values.
     secrets: Vec<&'a str>,
+    /// Whether it has one-time codes.
+    one_time_codes: bool,
     created_at: Option<u64>,
     changed_at: Option<u64>,
     expires_at: Option<u64>,
@@ -54,6 +56,7 @@ impl<'a> Entry<'a> {
             tags: &record.details.tags,
             notes: &record.details.notes,
             secrets: record.fields.iter().map(|field| field.name.as_str()).collect(),
+            one_time_codes: record.totp.is_some(),
             created_at: record.created_at,
             changed_at: record.changed_at,
             expires_at: record.expires_at,

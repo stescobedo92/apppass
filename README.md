@@ -464,6 +464,39 @@ have up to 20.
 
 ---
 
+<a id="one-time-codes"></a>
+### 🔢 **One-Time Codes (2FA)**
+
+`apppass` can give the six digits that a site asks for as a second factor. When you turn it on, the
+site shows a QR code and, next to it, a text or a link that starts with `otpauth://`. Give that
+text to `--totp`, and ask for a code whenever you need one:
+
+```bash
+$ ./apppass edit github --totp
+Seed of the one-time codes of 'github':
+Type it again:
+The one-time codes of 'github' were set up. To finish, the site asks for one: `apppass code NAME`.
+
+$ ./apppass code github
+492039  (for 'github', good for 17 more seconds)
+It is on the clipboard, which will be cleared in 45 seconds.
+```
+
+In a script, `code` prints only the digits. In the interactive interface, press `t` on an open
+entry. `--remove-totp` destroys the seed. The codes depend on the clock of the computer: if a site
+refuses them, check that it is right.
+
+**Think about whether you want it here.** With the password and the second factor in the same
+place, whoever gets into your vault has both. It still protects you when a password is stolen from
+the site or guessed, which is the usual case, but for the accounts that matter most keep the second
+factor on another device. If you keep it here, a [master password](#master-password) is worth
+having.
+
+The seed is kept, encrypted and exported like the [other secrets](#other-secrets) of the entry, in a
+column called `totp`. The seeds in the files of other password managers are imported.
+
+---
+
 ### ❌ **Delete a Password**
 
 Delete an application. You are asked first, and it goes to the trash instead of being destroyed:
@@ -577,7 +610,8 @@ What to expect from an export:
   `application,password,username,url,notes,tags`; commas, quotes, spaces and line breaks are
   preserved. Values that a spreadsheet would run as a formula are written with a leading
   apostrophe, which `--import` removes again. A column called `secrets` follows if some entry has
-  [other secrets](#other-secrets); apppass 2.0 does not know it.
+  [other secrets](#other-secrets), and one called `totp` if some has one-time codes; apppass 2.0 does
+  not know them.
 - Temporary passwords are left out.
 
 ---
@@ -619,8 +653,9 @@ Passwords imported from 'bitwarden_export.csv': 87 created, 0 replaced, 0 skippe
 The name, user name, address and notes of each entry are kept, and its folder or group becomes a
 tag. Entries without a password (notes, cards) are left out and counted. An entry without a name,
 as in a browser export, is named after its site, and entries with the same name are told apart by
-who signs in (`Google`, `Google (work)`). One-time-password seeds are not imported. Such an export
-is plain text: delete it once it is imported.
+who signs in (`Google`, `Google (work)`). The seeds of [one-time codes](#one-time-codes) are imported
+too, and the ones that cannot be understood are counted, so that you do not lose them without
+noticing. Such an export is plain text: delete it once it is imported.
 
 The whole file is checked before anything is written. If any row is malformed, has an invalid name
 or an empty password, or repeats a name, nothing is imported and every offending line is reported.

@@ -75,6 +75,9 @@ pub struct Record {
     /// what they are called is here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
+    /// The key under which the seed of its one-time codes is kept, among the secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
 }
 
 /// A secret of an entry besides its password.
@@ -110,12 +113,13 @@ impl Record {
             changed_at: None,
             history: Vec::new(),
             fields: Vec::new(),
+            totp: None,
         }
     }
 
     /// Whether it has something that apppass 2.0 does not know, and would lose.
     fn is_beyond_2_0(&self) -> bool {
-        !self.fields.is_empty()
+        !self.fields.is_empty() || self.totp.is_some()
     }
 
     /// Whether this is a temporary password whose time is up at `now`.

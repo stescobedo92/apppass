@@ -27,6 +27,7 @@ use crate::app::password::{
 };
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
+use crate::app::totp;
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use crate::app::vaults;
 use output::{
@@ -173,7 +174,8 @@ fn write_the_manual(directory: Option<&str>) -> AppResult<()> {
 }
 
 /// Arguments that read or modify the vault.
-const VAULT_ACTIONS: [&str; 20] = [
+const VAULT_ACTIONS: [&str; 21] = [
+    "code",
     "app",
     "app-custom",
     "list",
@@ -225,6 +227,7 @@ const DETAIL_TARGETS: [&str; 7] = ["app", "app-custom", "update", "update-custom
 /// names exactly one application for them.
 fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
     let text = |id: &str| arguments.get_one::<String>(id).cloned();
+    let given = |id: &&str| arguments.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
     let change = DetailsChange {
         username: text("username"),
         url: text("url"),
@@ -235,12 +238,10 @@ fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
 
     let targets = DETAIL_TARGETS.iter().filter(|id| arguments.get_one::<String>(id).is_some()).count();
     let problem = match (change.is_empty(), targets) {
-        (true, _) if ["secret", "remove-secret"].iter().any(|id| arguments.get_one::<String>(id).is_some()) => {
-            return Ok(change)
-        }
+        (true, _) if ["secret", "remove-secret", "totp", "remove-totp"].iter().any(given) => return Ok(change),
         (true, _) if arguments.get_one::<String>("edit").is_some() => {
             "--edit needs something to change: add --username, --url, --notes or --tags \
-             (an empty value clears what was recorded), or --secret"
+             (an empty value clears what was recorded), --secret or --totp"
         }
         (true, _) | (false, 1) => return Ok(change),
         (false, 0) => {
@@ -846,6 +847,20 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             fields::set(name, &field, &value)?;
             println!("The secret '{}' of '{}' was saved.", printable(&field), printable(name));
         }
+        if given("totp") {
+            // Said before anything is typed.
+            record_for(name)?;
+            let seed = read_secret(&format!("Seed of the one-time codes of '{}'", printable(name)))?;
+            totp::set(name, &seed)?;
+            println!(
+                "The one-time codes of '{}' were set up. To finish, the site asks for one: `apppass code NAME`.",
+                printable(name)
+            );
+        }
+        if given("remove-totp") {
+            totp::remove(name)?;
+            println!("The seed of the one-time codes of '{}' was destroyed.", printable(name));
+        }
         if let Some(field) = apppass.get_one::<String>("remove-secret") {
             fields::remove(name, field)?;
             println!("The secret '{}' of '{}' was destroyed.", printable(field), printable(name));
@@ -885,6 +900,10 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             };
             delivery.requested(name, &password)?;
         }
+    }
+
+    if let Some(name) = apppass.get_one::<String>("code") {
+        delivery.code(name, &totp::code_of(name)?)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("history") {
@@ -998,6 +1017,9 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             not_encrypted(plan.encrypted);
             println!("  {} new: {}", new.len(), printed(new));
             println!("  {} already in the vault: {}", conflicting.len(), printed(conflicting));
+            if plan.seeds_left_out > 0 {
+                println!("  {} with a seed of one-time codes that is not understood", plan.seeds_left_out);
+            }
             if plan.without_password > 0 {
                 println!("  {} without a password, which would be left out", plan.without_password);
             }
@@ -1006,6 +1028,13 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
             println!("Passwords imported from '{}': {}.", printable(path), describe_import(&summary));
             recognised(&summary.recognised);
             not_encrypted(summary.encrypted);
+            if summary.seeds_left_out > 0 {
+                eprintln!(
+                    "Warning: {} of the entries had a seed of one-time codes that is not understood, and were \
+                     imported without it. Do not delete the file before you have seen to them.",
+                    summary.seeds_left_out
+                );
+            }
         }
     }
 

@@ -49,7 +49,7 @@ struct Variant {
     excludes: &'static [&'static str],
 }
 
-const ALIASES: [Alias; 18] = [
+const ALIASES: [Alias; 19] = [
     Alias {
         name: "add",
         aliases: &["new"],
@@ -110,6 +110,15 @@ const ALIASES: [Alias; 18] = [
         variants: &[],
     },
     Alias {
+        name: "code",
+        aliases: &[],
+        about: "Get the current one-time code (TOTP, 2FA) of an application",
+        option: "code",
+        subject: AN_APPLICATION,
+        takes: &["show", "clipboard-timeout"],
+        variants: &[],
+    },
+    Alias {
         name: "list",
         aliases: &["ls"],
         about: "List the applications, or only those with TEXT in what is recorded about them",
@@ -133,7 +142,7 @@ const ALIASES: [Alias; 18] = [
         about: "Change what is recorded about an application, without touching its password",
         option: "edit",
         subject: AN_APPLICATION,
-        takes: &["username", "url", "notes", "tags", "secret", "remove-secret"],
+        takes: &["username", "url", "notes", "tags", "secret", "remove-secret", "totp", "remove-totp"],
         variants: &[],
     },
     Alias {

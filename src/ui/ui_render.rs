@@ -146,7 +146,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List if app.searching => "Type to search | Enter: Done | Esc: Clear the search",
         Mode::List => "↑↓ PgUp PgDn: Navigate | /: Search | Enter: View | c: Copy | r: Refresh | Esc: Back",
-        Mode::View => "s: Show/Hide | c: Copy | e: Edit details | h: History | Enter/Esc: Back",
+        Mode::View => "s: Show/Hide | c: Copy | t: One-time code | e: Edit details | h: History | Enter/Esc: Back",
         Mode::UpdateAuto | Mode::UpdateCustom | Mode::Delete if app.searching => {
             "Type to search | Enter: Done | Esc: Clear the search"
         }
@@ -575,6 +575,9 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
     if !record.fields.is_empty() {
         let names: Vec<&str> = record.fields.iter().map(|field| field.name.as_str()).collect();
         lines.push(format!("Secrets:   {}   (apppass get NAME --field SECRET)", names.join(", ")));
+    }
+    if record.totp.is_some() {
+        lines.push("One-time codes: yes   (t: copy the current one)".to_string());
     }
     if !record.history.is_empty() {
         lines.push(format!("Previous passwords: {}   (h: open the history)", record.history.len()));

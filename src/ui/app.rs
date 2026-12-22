@@ -1014,6 +1014,21 @@ impl App {
             KeyCode::Char('s') => {
                 self.reveal = !self.reveal;
             }
+            KeyCode::Char('t') => {
+                if let Some(name) = self.viewed_record.as_ref().map(|record| record.name.clone()) {
+                    self.status_message = match crate::app::totp::code_of(&name) {
+                        // The code can be seen: it is worth nothing in a moment, and may have
+                        // to be typed on another device.
+                        Ok(code) => format!(
+                            "{}, good for {} more seconds. {}",
+                            code.digits,
+                            code.seconds_left,
+                            self.copy(&code.digits)
+                        ),
+                        Err(e) => format!("✗ {}", e),
+                    };
+                }
+            }
             KeyCode::Char('h') => {
                 if let Some(record) = &self.viewed_record {
                     if record.history.is_empty() {
@@ -1723,6 +1738,13 @@ impl App {
                     if summary.without_password > 0 {
                         self.status_message
                             .push_str(&format!(" ({} entries without a password left out)", summary.without_password));
+                    }
+                    if summary.seeds_left_out > 0 {
+                        self.status_message.push_str(&format!(
+                            ". {} had a seed of one-time codes that is not understood: keep the file until you have \
+                             seen to them",
+                            summary.seeds_left_out
+                        ));
                     }
                     self.leave_file_form_fields();
                 }
@@ -2622,6 +2644,21 @@ mod tests {
         for password in ["first-password", "second-password", "third-password"] {
             assert!(!shows(&app, password), "'{password}' is on the screen");
         }
+    }
+
+    #[test]
+    fn the_one_time_code_of_an_entry_is_copied_from_its_screen() {
+        let mut app = app_viewing_an_entry_replaced_twice();
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.status_message.starts_with('✗'), "it has none: {}", app.status_message);
+
+        let name = app.viewed_record.as_ref().unwrap().name.clone();
+        crate::app::totp::set(&name, "GEZDGNBVGY3TQOJQ").unwrap();
+        press(&mut app, KeyCode::Char('t'));
+
+        let copied = crate::app::clipboard::last_copied().unwrap();
+        assert!(copied.len() == 6 && copied.bytes().all(|digit| digit.is_ascii_digit()), "{copied}");
+        assert!(shows(&app, &copied));
     }
 
     #[test]
