@@ -182,10 +182,37 @@ fn protect(value: &str) -> std::borrow::Cow<'_, str> {
 ///
 /// With a `passphrase` the file is encrypted with it; without one it is plain text.
 pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> AppResult<ExportSummary> {
-    // Refused before the vault is read: a passphrase that protects nothing exports nothing.
-    if let Some(passphrase) = passphrase {
-        seal::check_new_password("passphrase", passphrase)?;
+    let (content, mut summary) = match passphrase {
+        Some(passphrase) => {
+            encrypted_export(passphrase).map(|(text, summary)| (Zeroizing::new(text.into_bytes()), summary))?
+        }
+        None => rows_of_the_vault()?,
+    };
+    if summary.exported > 0 {
+        summary.private = write_private(path, &content, force).map_err(|error| AppError::file(path, error))?;
     }
+    Ok(summary)
+}
+
+/// What an export encrypted with `passphrase` has, for who writes it. It is empty if there is
+/// nothing to export.
+///
+/// # Errors
+///
+/// Those of [`export_passwords`] that have nothing to do with the file.
+pub fn encrypted_export(passphrase: &str) -> AppResult<(String, ExportSummary)> {
+    // Refused before the vault is read: a passphrase that protects nothing exports nothing.
+    seal::check_new_password("passphrase", passphrase)?;
+    let (content, mut summary) = rows_of_the_vault()?;
+    if summary.exported == 0 {
+        return Ok((String::new(), summary));
+    }
+    summary.encrypted = true;
+    Ok((envelope::seal(Contents::Export, &content, passphrase)?, summary))
+}
+
+/// Every permanent password, and what is recorded with it, as the contents of a CSV file.
+fn rows_of_the_vault() -> AppResult<(Zeroizing<Vec<u8>>, ExportSummary)> {
     let mut summary = ExportSummary::default();
     // What goes in the columns of `HEADER`, and in those of `EXTRA`.
     let mut rows: Vec<([String; 6], [String; EXTRA.len()])> = Vec::new();
@@ -219,12 +246,12 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         )));
     }
     if rows.is_empty() {
-        return Ok(summary);
+        return Ok((Zeroizing::default(), summary));
     }
 
     let mut writer = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(Vec::new());
-    let file_error = |error: std::io::Error| AppError::file(path, error);
-    let csv_error = |error: csv::Error| AppError::file(path, std::io::Error::other(error));
+    let cannot = |error: String| AppError::Inconsistent(format!("the export could not be put together: {error}"));
+    let csv_error = |error: csv::Error| cannot(error.to_string());
     let used: Vec<usize> =
         (0..EXTRA.len()).filter(|&column| rows.iter().any(|(_, extra)| !extra[column].is_empty())).collect();
     writer.write_record(HEADER.iter().copied().chain(used.iter().map(|&column| EXTRA[column]))).map_err(csv_error)?;
@@ -232,18 +259,9 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         let values = row.iter().chain(used.iter().map(|&column| &extra[column]));
         writer.write_record(values.map(|value| protect(value).into_owned())).map_err(csv_error)?;
     }
-    let content = Zeroizing::new(writer.into_inner().map_err(|error| file_error(error.into_error()))?);
-
-    summary.private = match passphrase {
-        Some(passphrase) => {
-            write_private(path, envelope::seal(Contents::Export, &content, passphrase)?.as_bytes(), force)
-        }
-        None => write_private(path, &content, force),
-    }
-    .map_err(file_error)?;
-    summary.encrypted = passphrase.is_some();
+    let content = Zeroizing::new(writer.into_inner().map_err(|error| cannot(error.to_string()))?);
     summary.exported = rows.len();
-    Ok(summary)
+    Ok((content, summary))
 }
 
 /// The secrets of an entry besides its password as a cell of the file: a JSON object from

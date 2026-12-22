@@ -2144,6 +2144,10 @@ fn config_lists_every_setting_with_its_default() {
         "auto-lock = 300",
         "history = 5",
         "trash-days = 30",
+        "backup-folder = none",
+        "backup-passphrase = none",
+        "backup-every = never",
+        "backup-keep = 10",
     ];
     assert_eq!(listed.lines().collect::<Vec<_>>(), expected);
 }
@@ -3922,4 +3926,165 @@ fn signing_in_step_by_step_needs_somebody_there() {
     assert!(!stdout_of(&output).contains(&password));
     assert_eq!(sandbox.run(&["login"]).status.code(), Some(2));
     assert_eq!(sandbox.at_a_terminal_answering(&["login", "gihtub"], "").status.code(), Some(3));
+}
+
+/// A vault with two entries, `gmail` and `backup`, and an empty folder for its copies.
+fn vault_to_copy() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    let folder = sandbox.file("copies");
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["gmail", "backup"] {
+        assert!(sandbox.run(&["add", name]).status.success());
+    }
+    (sandbox, folder)
+}
+
+fn files_in(folder: &str) -> Vec<String> {
+    let mut files: Vec<String> =
+        std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_copy_is_encrypted_with_the_password_of_an_entry_and_can_be_imported_elsewhere() {
+    let (sandbox, folder) = vault_to_copy();
+
+    let output = sandbox.run(&["backup", "--to", &folder, "--passphrase-from", "backup"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let [file] = &files_in(&folder)[..] else { panic!("{:?}", files_in(&folder)) };
+    let copy = format!("{folder}/{file}");
+    let elsewhere = Sandbox::new();
+    let passphrase = sandbox.password_of("backup").unwrap();
+    let imported = elsewhere.run_with_input(&["import", &copy], &format!("{passphrase}\n"));
+    assert!(imported.status.success(), "stderr={}", stderr_of(&imported));
+    assert_eq!(elsewhere.password_of("gmail"), sandbox.password_of("gmail"));
+
+    let again = sandbox.run(&["backup", "--to", &folder, "--passphrase-from", "backup"]);
+    assert!(again.status.success());
+    assert!(stdout_of(&again).contains("has not changed"), "{}", stdout_of(&again));
+    assert_eq!(files_in(&folder).len(), 1);
+}
+
+#[test]
+fn the_copies_are_made_by_themselves_when_it_is_time() {
+    let (sandbox, folder) = vault_to_copy();
+    set(&sandbox, &format!("backup-folder={folder}"));
+    set(&sandbox, "backup-passphrase=backup");
+    set(&sandbox, "backup-keep=2");
+    assert!(sandbox.run(&["list"]).status.success());
+    assert!(files_in(&folder).is_empty(), "not until it is told how often");
+
+    set(&sandbox, "backup-every=1w");
+    let listed = sandbox.run(&["list"]);
+    assert_eq!(stdout_of(&listed).lines().collect::<Vec<_>>(), ["backup", "gmail"], "the output is the same");
+    assert_eq!(files_in(&folder).len(), 1);
+
+    for name in ["a", "b", "c"] {
+        assert!(sandbox.run(&["add", name]).status.success());
+        assert_eq!(files_in(&folder).len(), 1, "there is one of this week");
+    }
+    for (name, days) in [("d", "8"), ("e", "16"), ("f", "24")] {
+        assert!(sandbox.run_with_env(&[("APPPASS_TEST_DAYS_LATER", days)], &["add", name]).status.success());
+    }
+    assert_eq!(files_in(&folder).len(), 2, "{:?}", files_in(&folder));
+}
+
+#[test]
+fn a_file_that_only_looks_like_a_copy_is_said_and_left_alone() {
+    let (sandbox, folder) = vault_to_copy();
+    let backup = ["backup", "--to", &folder, "--passphrase-from", "backup", "--keep", "1"];
+    assert!(sandbox.run(&backup).status.success());
+    let copy = format!("{folder}/{}", files_in(&folder)[0]);
+    let mut contents = std::fs::read_to_string(&copy).unwrap();
+    contents.push('\n');
+    std::fs::write(&copy, contents).unwrap();
+
+    let output = sandbox.run(&backup);
+
+    assert!(output.status.success());
+    assert!(stderr_of(&output).contains("did not make, or that were changed"), "stderr={}", stderr_of(&output));
+    assert_eq!(files_in(&folder).len(), 2);
+}
+
+#[test]
+fn a_copy_that_cannot_be_made_is_said_and_the_command_does_what_it_does() {
+    let (sandbox, folder) = vault_to_copy();
+    for assignment in [&format!("backup-folder={folder}"), "backup-passphrase=backup", "backup-every=1d"] {
+        set(&sandbox, assignment);
+    }
+    std::fs::remove_dir(&folder).unwrap();
+
+    let output = sandbox.run(&["get", "gmail"]);
+
+    assert!(output.status.success());
+    assert_eq!(stdout_of(&output).trim_end(), sandbox.password_of("gmail").unwrap());
+    assert!(stderr_of(&output).contains("copy of the vault was not made"), "stderr={}", stderr_of(&output));
+    let failed = sandbox.run(&["get", "nope"]);
+    assert_eq!(failed.status.code(), Some(3));
+}
+
+#[test]
+fn copies_that_could_not_be_made_or_opened_are_refused_when_they_are_set_up() {
+    let (sandbox, folder) = vault_to_copy();
+    assert!(sandbox.run_with_input(&["add", "short", "--custom"], "1234\n").status.success());
+
+    for (assignment, code) in [
+        ("backup-every=1d", 5), // where, and with which passphrase?
+        ("backup-every=often", 5),
+        ("backup-folder=/this/is/not/there", 5),
+        ("backup-passphrase=nope", 3),
+        ("backup-passphrase=short", 5),
+        ("backup-keep=0", 5),
+    ] {
+        let output = sandbox.run(&["config", assignment]);
+        assert_eq!(output.status.code(), Some(code), "{assignment}: {}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.run(&["backup"]).status.code(), Some(5), "it does not know where");
+    let short = sandbox.run_with_input(&["backup", "--to", &folder], "1234\n");
+    assert_eq!(short.status.code(), Some(5), "stderr={}", stderr_of(&short));
+    assert!(files_in(&folder).is_empty());
+}
+
+#[test]
+fn a_vault_with_a_master_password_is_copied_when_it_is_open() {
+    let (sandbox, _) = protected_vault();
+    let folder = sandbox.file("copies");
+    std::fs::create_dir(&folder).unwrap();
+    for assignment in [&format!("backup-folder={folder}"), "backup-passphrase=gmail", "backup-every=1d"] {
+        let output = sandbox.unlocked(&["config", assignment]);
+        assert!(output.status.success(), "{assignment}: {}", stderr_of(&output));
+    }
+
+    assert_eq!(sandbox.run(&["list"]).status.code(), Some(7));
+    assert!(files_in(&folder).is_empty());
+    assert!(sandbox.unlocked(&["list"]).status.success());
+    assert_eq!(files_in(&folder).len(), 1);
+}
+
+#[test]
+fn with_another_passphrase_there_is_a_copy_that_opens_with_it() {
+    let (sandbox, folder) = vault_to_copy();
+    for assignment in [&format!("backup-folder={folder}"), "backup-passphrase=backup", "backup-every=1y"] {
+        set(&sandbox, assignment);
+    }
+    assert!(sandbox.run(&["list"]).status.success());
+    assert_eq!(files_in(&folder).len(), 1);
+
+    let changed = sandbox.run(&["config", "backup-passphrase=gmail"]);
+    assert!(stderr_of(&changed).contains("'backup'"), "stderr={}", stderr_of(&changed));
+    for _ in 0..2 {
+        assert!(sandbox.run(&["list"]).status.success());
+        assert_eq!(files_in(&folder).len(), 2);
+    }
+    // The setting is the same now, and what it names has another password.
+    assert!(sandbox.run(&["update", "gmail"]).status.success());
+    for _ in 0..2 {
+        assert_eq!(files_in(&folder).len(), 3);
+        assert!(sandbox.run(&["list"]).status.success());
+    }
+    let passphrase = sandbox.password_of("gmail").unwrap();
+    let last = format!("{folder}/{}", files_in(&folder)[2]);
+    assert!(Sandbox::new().run_with_input(&["import", &last], &format!("{passphrase}\n")).status.success());
 }

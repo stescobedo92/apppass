@@ -336,6 +336,31 @@ pub fn command() -> Command {
             ),
     );
     command = command.subcommand(
+        Command::new("backup")
+            .about("Save an encrypted copy of the vault in a folder, and delete the oldest ones")
+            .long_about(
+                "Save an encrypted copy of the vault in a folder, and delete the oldest ones. `apppass import` brings \
+                 it back.\n\n\
+                 To have it done by itself, set these once with `apppass config`: backup-folder, backup-passphrase and \
+                 backup-every",
+            )
+            .arg(
+                Arg::new("dir")
+                    .long("to")
+                    .value_name("DIRECTORY")
+                    .help("The folder, instead of the one in the setting backup-folder"),
+            )
+            .arg(
+                Arg::new("keep")
+                    .long("keep")
+                    .value_name("COPIES")
+                    .help("How many copies to leave there, instead of what the setting backup-keep says"),
+            )
+            .arg(Arg::new("passphrase-from").long("passphrase-from").value_name("ENTRY").help(
+                "Encrypt it with the password of that entry, instead of the one in the setting backup-passphrase",
+            )),
+    );
+    command = command.subcommand(
         Command::new("git-credential")
             .about("Answer to Git as a credential helper, with the entries that have the tag 'git'")
             .long_about(

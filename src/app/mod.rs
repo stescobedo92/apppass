@@ -1,5 +1,7 @@
 #[cfg(feature = "console")]
 pub mod audit;
+#[cfg(feature = "console")]
+pub mod backup;
 pub mod base64;
 pub mod browser;
 pub mod clipboard;

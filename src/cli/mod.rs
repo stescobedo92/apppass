@@ -3,6 +3,7 @@
 mod args;
 mod commands;
 mod complete;
+mod copies;
 mod json;
 mod login;
 mod output;
@@ -68,7 +69,7 @@ pub fn run() -> i32 {
         match commands::as_options(&name, &given, chosen.as_ref()) {
             // Most commands are another way to write an option, and run as that option.
             Some(options) => apppass = options,
-            None => return finish(run_command(&name, &given)),
+            None => return finish(and_copy_the_vault(run_command(&name, &given))),
         }
     }
 
@@ -81,7 +82,19 @@ pub fn run() -> i32 {
         return run_interface();
     }
 
-    finish(execute(&apppass))
+    finish(and_copy_the_vault(execute(&apppass)))
+}
+
+/// Whether the command opened the vault to work with what is in it.
+static VAULT_IS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a command that worked, saves the copy of the vault that the settings ask for, if it
+/// is time. A command that did not need the vault does not open it for this.
+fn and_copy_the_vault(outcome: AppResult<()>) -> AppResult<()> {
+    if outcome.is_ok() && VAULT_IS_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        copies::back_up_if_due();
+    }
+    outcome
 }
 
 /// The exit code for how a command ended, after saying what went wrong if something did.
@@ -157,7 +170,13 @@ fn choose_application(name: &str) -> AppResult<String> {
 #[cfg(feature = "tui")]
 fn run_interface() -> i32 {
     match crate::ui::run_tui() {
-        Ok(()) => 0,
+        Ok(()) => {
+            // If it closed because nobody was there, the vault is locked and stays so.
+            if lock::is_locked().is_ok_and(|locked| !locked) {
+                copies::back_up_if_due();
+            }
+            0
+        }
         Err(e) => {
             eprintln!("Error running UI: {}", e);
             1
@@ -203,6 +222,11 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "run" => run_program(given),
         "sync" => {
             synchronise_with(text("file").unwrap_or_default(), text("passphrase-from"), given.get_flag("dry-run"))
+        }
+        "backup" => {
+            unlock_vault()?;
+            prepare_vault();
+            copies::back_up(text("dir"), text("keep"), text("passphrase-from"))
         }
         "git-credential" => answer_to_git(text("operation").unwrap_or_default()),
         "audit" => {
@@ -600,6 +624,7 @@ fn record_details(name: &str, details: &DetailsChange) -> AppResult<()> {
 
 /// Housekeeping done once before a command works with the vault.
 fn prepare_vault() {
+    VAULT_IS_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::app::keyring::purge_expired();
     crate::app::keyring::purge_old_trash();
 }
@@ -887,9 +912,13 @@ fn configure(request: &str, as_json: bool) -> AppResult<()> {
         }
         Some((name, value)) => {
             let setting = Setting::named(name.trim())?;
+            let before = crate::app::settings::backup_passphrase();
             let stored = setting.set(value)?;
             if !as_json {
                 println!("{} is now {}.", setting.name(), printable(&stored));
+            }
+            if let Some(entry) = before.filter(|entry| setting == Setting::BackupPassphrase && *entry != stored) {
+                eprintln!("Note: the copies that there are already open with the password of '{}'.", printable(&entry));
             }
         }
         None if request.trim().is_empty() => {

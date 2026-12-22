@@ -89,6 +89,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
+- 💾 **Copies That Make Themselves**: [Encrypted copies](#backup) of the vault in the folder you choose, as often as you say, keeping the last ones.
 - ⌨️ **Commands and Completion**: `apppass get gmail`, with the names in your vault completed by bash, zsh, fish and PowerShell.
 - 🚀 **Secrets for Programs**: [Run a program](#run) with its passwords in the environment instead of in a `.env` file, and [let Git use your tokens](#git).
 - 🚪 **Guided Sign-In**: `apppass login github` [opens the page](#login) and copies the user name, the password and the one-time code, one after another.
@@ -275,7 +276,7 @@ and scripts written with options keep working. The examples below use the option
 | `apppass ui` | `--ui` |
 
 What came later has only a command: [`login`](#login), [`rename`](#rename), [`move`](#separate-vaults),
-[`sync`](#sync), [`run`](#run), [`audit`](#audit), [`unlock`](#unlock-session) and
+[`sync`](#sync), [`backup`](#backup), [`run`](#run), [`audit`](#audit), [`unlock`](#unlock-session) and
 [`vault`](#separate-vaults).
 
 A command does one thing and takes only the options that belong to it. `apppass help` lists them,
@@ -863,7 +864,45 @@ What to expect from an export:
   apostrophe, which `--import` removes again. A column called `secrets` follows if some entry has
   [other secrets](#other-secrets), one called `totp` if some has one-time codes and one called
   `rotate_every` if some has a reminder; apppass 2.0 does not know them.
-- Temporary passwords are left out.
+- Temporary passwords are left out, and so are the trash and the previous passwords.
+
+---
+
+<a id="backup"></a>
+### 💾 **Copies That Make Themselves**
+
+`backup` saves an encrypted export in a folder, with a name of its own, and deletes the oldest ones.
+What encrypts it is the password of an entry of the vault, so that there is nothing to type:
+
+```bash
+$ ./apppass add backup --memorizable --words 6     # or --custom, for one that you already know by heart
+$ ./apppass backup --to "$HOME/OneDrive/apppass" --passphrase-from backup
+12 passwords saved in '/home/me/OneDrive/apppass/apppass-default-k3v9x0qa-2026-12-22-153012-48-5f0c9a7be2d14386.apppass', encrypted.
+It opens with the password of 'backup'. Keep that password somewhere else too: if the vault is lost, the copies cannot be opened without it.
+```
+
+Tell it once and it is done by itself:
+
+```bash
+$ ./apppass config backup-folder="$HOME/OneDrive/apppass"
+$ ./apppass config backup-passphrase=backup
+$ ./apppass config backup-every=1w       # 1d, 2w... or never, which is what it says at first
+$ ./apppass config backup-keep=10        # the number of copies that are kept
+```
+
+- **There is no program running in the background.** The first command that opens the vault once the
+  time is up saves the copy after doing its own work, and so does the interactive interface when you
+  close it. A vault that has not changed since the last copy is not copied again.
+- **A copy that cannot be made is said**, on standard error, after every command until it can: the
+  disk is not connected, or the entry with the passphrase is gone. The command itself does not fail.
+- **An old copy is deleted only after the new one has been read back** and has every password. Only
+  the copies of the same vault of the same computer are counted and deleted, so several computers can
+  use the same folder, and any other file in it is left alone. The end of the name is a code that only
+  your vault can make: a file that someone else put there, or changed, does not pass for a copy.
+- **To bring one back**: `apppass import FILE`, on any computer, with the passphrase.
+- **A copy opens with the passphrase that it was made with.** If you set another
+  `backup-passphrase`, or that entry gets another password, a new copy is made at once, and the ones
+  that were there still need the password before.
 
 ---
 
@@ -1160,6 +1199,10 @@ clipboard-timeout = 45      Seconds a copied password stays on the clipboard, fr
 auto-lock = 300             Seconds without input after which the interactive interface locks, from 10 to 86400, or 0 for never
 history = 5                 Previous passwords kept for each application, from 0 (none) to 20
 trash-days = 30             Days a deleted application stays in the trash, from 0 (destroyed at once) to 365
+backup-folder = none        Folder where the copies of the vault are saved, or none
+backup-passphrase = none    Application whose password encrypts the copies of the vault, or none
+backup-every = never        How often a copy is made by itself: a number followed by d, w or y, or never
+backup-keep = 10            Copies of the vault that are kept, from 1 to 365
 
 $ ./apppass --config symbols=on      # change one
 $ ./apppass --config length          # read one: prints 30

@@ -70,6 +70,18 @@ fn read_denied() -> Error {
     Error::NoStorageAccess("test store: reading secrets is denied".into())
 }
 
+/// How many days after today the tests say that it is.
+pub fn days_later() -> u64 {
+    #[cfg(test)]
+    {
+        memory::DAYS_LATER.with(|days| days.get())
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var(file::DAYS_LATER_VAR).ok().and_then(|days| days.parse().ok()).unwrap_or(0)
+    }
+}
+
 /// The size limit that the test store emulates at the moment, in bytes of UTF-16.
 pub fn blob_limit() -> Option<usize> {
     #[cfg(test)]
@@ -95,6 +107,7 @@ pub mod memory {
         static SECRETS: RefCell<BTreeMap<(String, String), Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
         static BLOB_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static IGNORE_CASE: Cell<bool> = const { Cell::new(false) };
+        pub(super) static DAYS_LATER: Cell<u64> = const { Cell::new(0) };
         static DENY_READS_OF: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
         static DENY_DELETES_OF: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) };
     }
@@ -105,11 +118,17 @@ pub mod memory {
         SECRETS.with(|s| s.borrow_mut().clear());
         BLOB_LIMIT.with(|l| l.set(None));
         IGNORE_CASE.with(|i| i.set(false));
+        days_later(0);
         DENY_READS_OF.with(|d| *d.borrow_mut() = None);
         DENY_DELETES_OF.with(|d| *d.borrow_mut() = None);
         // A new store is a new vault: nothing is known about its master password.
         crate::app::vaults::reset();
         crate::app::lock::forget();
+    }
+
+    /// From now on it is `days` days after today, for this thread.
+    pub fn days_later(days: u64) {
+        DAYS_LATER.with(|later| later.set(days));
     }
 
     /// Makes every deletion under `service` fail with `NoStorageAccess`, leaving the entry
@@ -256,6 +275,8 @@ pub mod file {
     pub const STORE_DIR_VAR: &str = "APPPASS_TEST_STORE";
     /// Optional: maximum secret size in UTF-16 bytes (Windows uses 2560).
     pub const BLOB_LIMIT_VAR: &str = "APPPASS_TEST_BLOB_LIMIT";
+    /// Optional: how many days after today it is.
+    pub const DAYS_LATER_VAR: &str = "APPPASS_TEST_DAYS_LATER";
     /// Optional: service whose secrets cannot be read.
     pub const DENY_READS_VAR: &str = "APPPASS_TEST_DENY_READS_OF";
     /// Optional: comma-separated users that stay readable while reads are denied.

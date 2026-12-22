@@ -258,6 +258,8 @@ mod tests {
         assert_eq!(offered(&["vault", "c"]), ["create"]);
         assert_eq!(offered(&["move", "gmail", "gm"]), ["gmail"], "it takes several");
         assert_eq!(offered(&["move", "gmail", "--to", "w"]), ["work"]);
+        assert_eq!(offered(&["backup", "--to", "w"]), [FILES], "here it is a folder");
+        assert_eq!(offered(&["backup", "--passphrase-from", "gm"]), ["gmail"]);
         assert_eq!(offered(&["rename", "gm"]), ["gmail"]);
         assert_eq!(offered(&["login", "gm"]), ["gmail"]);
         assert!(offered(&["rename", "gmail", "g"]).is_empty(), "the new name is new");

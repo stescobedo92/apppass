@@ -372,6 +372,16 @@ pub fn peek() -> Option<Index> {
     read_stored().ok().flatten().map(|(_, index)| index)
 }
 
+/// How many times the index has been saved, which tells whether anything in the vault has changed.
+///
+/// # Errors
+///
+/// Those of [`load`].
+#[cfg(feature = "console")]
+pub fn generation() -> AppResult<u64> {
+    Ok(read_stored()?.map_or(0, |(head, _)| head.generation))
+}
+
 /// The index as stored, with its head. `None` if none has been written yet.
 fn read_stored() -> AppResult<Option<(Head, Index)>> {
     read_consistent(&mut |key| read(key))

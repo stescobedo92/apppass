@@ -26,7 +26,14 @@ pub const AUTO_LOCK_SETTING: &str = "auto_lock_seconds";
 
 /// Seconds since the Unix epoch.
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    // A test does not wait for days to go by.
+    #[cfg(any(test, feature = "test-store"))]
+    let now = now + crate::app::teststore::days_later() * 86_400;
+    now
 }
 
 fn secret(name: &str) -> AppResult<keyring::Entry> {

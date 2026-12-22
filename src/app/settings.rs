@@ -18,12 +18,21 @@ use crate::app::limits::{
     MAX_PASSWORD_LENGTH, MIN_AUTO_LOCK_SECONDS, MIN_PASSWORD_LENGTH,
 };
 
+/// Under this key a vault keeps what tells its copies from those of another computer (see
+/// `app::backup`).
+pub const BACKUP_ID: &str = "backup_id";
+/// Under this one, the key that proves that a copy is one of its own.
+pub const BACKUP_KEY: &str = "backup_key";
+/// And under this one, what tells whether the last copy opens with a given passphrase.
+pub const BACKUP_PASSPHRASE_USED: &str = "backup_passphrase_used";
 /// Most previous passwords that can be kept for an entry.
 pub const MAX_HISTORY: usize = 20;
 /// Longest a deleted entry can be kept in the trash, in days.
 pub const MAX_TRASH_DAYS: u64 = 365;
 
 const SECONDS_IN_A_DAY: u64 = 24 * 60 * 60;
+
+use crate::app::rotation::parse_interval;
 
 /// Something the user can set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,11 +51,26 @@ pub enum Setting {
     History,
     /// Days a deleted entry stays in the trash; 0 destroys it at once.
     TrashDays,
+    /// The folder where the copies of the vault are saved.
+    BackupFolder,
+    /// The entry whose password encrypts the copies.
+    BackupPassphrase,
+    /// How often a copy is made by itself.
+    BackupEvery,
+    /// Copies that are kept.
+    BackupKeep,
 }
+
+/// What a setting that has nothing says.
+const NONE: &str = "none";
+/// Copies of the vault kept when the user has not chosen.
+const DEFAULT_COPIES: usize = 10;
+/// Most copies of the vault that can be kept.
+const MAX_COPIES: u64 = 365;
 
 impl Setting {
     /// Every setting, in the order they are listed.
-    pub const ALL: [Setting; 7] = [
+    pub const ALL: [Setting; 11] = [
         Setting::Length,
         Setting::Symbols,
         Setting::NoAmbiguous,
@@ -54,6 +78,10 @@ impl Setting {
         Setting::AutoLock,
         Setting::History,
         Setting::TrashDays,
+        Setting::BackupFolder,
+        Setting::BackupPassphrase,
+        Setting::BackupEvery,
+        Setting::BackupKeep,
     ];
 
     /// The name the user gives it.
@@ -66,20 +94,25 @@ impl Setting {
             Setting::AutoLock => "auto-lock",
             Setting::History => "history",
             Setting::TrashDays => "trash-days",
+            Setting::BackupFolder => "backup-folder",
+            Setting::BackupPassphrase => "backup-passphrase",
+            Setting::BackupEvery => "backup-every",
+            Setting::BackupKeep => "backup-keep",
         }
     }
 
-    /// The key under which it is stored.
     /// Whether something is stored for this setting that cannot be read or trusted.
     fn cannot_be_read(self) -> bool {
         crate::app::keyring::stored_setting(self.key()) == crate::app::keyring::StoredSetting::NotReadable
     }
 
-    /// The keys under which the settings are stored.
-    pub fn stored_keys() -> [&'static str; 7] {
-        Self::ALL.map(Setting::key)
+    /// The keys under which the settings are stored, and with them what the vault keeps for
+    /// itself in the same way.
+    pub fn stored_keys() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(Setting::key).chain([BACKUP_ID, BACKUP_KEY, BACKUP_PASSPHRASE_USED])
     }
 
+    /// The key under which it is stored.
     fn key(self) -> &'static str {
         match self {
             Setting::Length => PASSWORD_LENGTH_SETTING,
@@ -89,6 +122,10 @@ impl Setting {
             Setting::AutoLock => AUTO_LOCK_SETTING,
             Setting::History => "history",
             Setting::TrashDays => "trash_days",
+            Setting::BackupFolder => "backup_folder",
+            Setting::BackupPassphrase => "backup_passphrase",
+            Setting::BackupEvery => "backup_every",
+            Setting::BackupKeep => "backup_keep",
         }
     }
 
@@ -117,6 +154,14 @@ impl Setting {
             Setting::TrashDays => {
                 format!("Days a deleted application stays in the trash, from 0 (destroyed at once) to {MAX_TRASH_DAYS}")
             }
+            Setting::BackupFolder => "Folder where the copies of the vault are saved, or none".to_string(),
+            Setting::BackupPassphrase => {
+                "Application whose password encrypts the copies of the vault, or none".to_string()
+            }
+            Setting::BackupEvery => {
+                "How often a copy is made by itself: a number followed by d, w or y, or never".to_string()
+            }
+            Setting::BackupKeep => format!("Copies of the vault that are kept, from 1 to {MAX_COPIES}"),
         }
     }
 
@@ -129,6 +174,9 @@ impl Setting {
             Setting::AutoLock => DEFAULT_AUTO_LOCK_SECONDS.to_string(),
             Setting::History => HISTORY_LIMIT.to_string(),
             Setting::TrashDays => (TRASH_RETENTION_SECONDS / SECONDS_IN_A_DAY).to_string(),
+            Setting::BackupFolder | Setting::BackupPassphrase => NONE.to_string(),
+            Setting::BackupEvery => "never".to_string(),
+            Setting::BackupKeep => DEFAULT_COPIES.to_string(),
         }
     }
 
@@ -178,6 +226,47 @@ impl Setting {
                 // Anything else must be a set of symbols.
                 None => Recipe::new(Some(value), false).map(|_| value.to_string()).map_err(|_| refused()),
             },
+            Setting::BackupFolder | Setting::BackupPassphrase if value.eq_ignore_ascii_case(NONE) => {
+                Ok(NONE.to_string())
+            }
+            Setting::BackupFolder if std::path::Path::new(value).is_absolute() => Ok(value.to_string()),
+            Setting::BackupFolder => Err(refused()),
+            Setting::BackupPassphrase => crate::app::names::validate(value).map(|_| value.to_string()),
+            Setting::BackupEvery => {
+                let days = parse_interval(value).map_err(|_| refused())?;
+                Ok(days.map_or("never".to_string(), |days| format!("{days}d")))
+            }
+            Setting::BackupKeep => {
+                within(MAX_COPIES).and_then(|kept| if kept == 0 { Err(refused()) } else { Ok(kept.to_string()) })
+            }
+        }
+    }
+
+    /// `value`, if the copies of the vault could be made with it. They are made when nobody is
+    /// looking, so what can be known now is not left for then.
+    fn would_work(self, value: &str) -> AppResult<String> {
+        let refused = |why: String| Err(AppError::InvalidInput(why));
+        match self {
+            Setting::BackupFolder if !value.trim().eq_ignore_ascii_case(NONE) => {
+                // The next command may run in another folder.
+                let folder = std::path::absolute(value.trim()).unwrap_or_default();
+                match folder.to_str() {
+                    Some(folder) if std::path::Path::new(folder).is_dir() => Ok(folder.to_string()),
+                    _ => refused(format!("'{}' is not a folder that is there", printable(value.trim()))),
+                }
+            }
+            Setting::BackupPassphrase if !value.trim().eq_ignore_ascii_case(NONE) => {
+                let passphrase = crate::app::password::get_password_for_specify_app(value.trim())?;
+                crate::app::seal::check_new_password("password that encrypts the copies", &passphrase)?;
+                Ok(value.to_string())
+            }
+            Setting::BackupEvery if parse_interval(value).is_ok_and(|days| days.is_some()) => {
+                match [Setting::BackupFolder, Setting::BackupPassphrase].into_iter().find(|s| s.value() == NONE) {
+                    Some(missing) => refused(format!("set {} first: {}", missing.name(), missing.describe())),
+                    None => Ok(value.to_string()),
+                }
+            }
+            _ => Ok(value.to_string()),
         }
     }
 
@@ -192,9 +281,10 @@ impl Setting {
     /// # Errors
     ///
     /// Those of [`Setting::checked`], in which case nothing changes; [`AppError::Store`] if
-    /// the credential store fails.
+    /// the credential store fails. For the copies of the vault, also what would keep them from
+    /// being made.
     pub fn set(self, value: &str) -> AppResult<String> {
-        let value = self.checked(value)?;
+        let value = self.checked(&self.would_work(value)?)?;
         set_setting(self.key(), &value)?;
         Ok(value)
     }
@@ -242,6 +332,42 @@ pub fn history_limit() -> usize {
         return MAX_HISTORY;
     }
     Setting::History.value().parse().unwrap_or(HISTORY_LIMIT)
+}
+
+/// Where the copies of the vault are saved, if it has been chosen.
+#[cfg(feature = "console")]
+pub fn backup_folder() -> Option<String> {
+    Some(Setting::BackupFolder.value()).filter(|folder| folder != NONE)
+}
+
+/// The entry whose password encrypts the copies of the vault, if it has been chosen.
+#[cfg(feature = "console")]
+pub fn backup_passphrase() -> Option<String> {
+    Some(Setting::BackupPassphrase.value()).filter(|entry| entry != NONE)
+}
+
+/// Every how many days a copy of the vault is made by itself. `None` if none is.
+///
+/// # Errors
+///
+/// [`AppError::Inconsistent`] if something is stored for it that cannot be read or trusted: to
+/// take it for `never` would leave the user without the copies that they believe they have.
+#[cfg(feature = "console")]
+pub fn backup_every() -> AppResult<Option<u32>> {
+    if Setting::BackupEvery.cannot_be_read() {
+        return Err(AppError::Inconsistent("the setting backup-every cannot be read: set it again".to_string()));
+    }
+    parse_interval(&Setting::BackupEvery.value())
+}
+
+/// How many copies of the vault are kept. As with [`history_limit`], the most that can be kept
+/// if what is stored for it cannot be read or trusted.
+#[cfg(feature = "console")]
+pub fn backup_keep() -> usize {
+    if Setting::BackupKeep.cannot_be_read() {
+        return MAX_COPIES as usize;
+    }
+    Setting::BackupKeep.value().parse().unwrap_or(DEFAULT_COPIES)
 }
 
 /// How many days a deleted entry stays in the trash. As with [`history_limit`], the longest
