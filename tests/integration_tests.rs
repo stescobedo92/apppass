@@ -3704,3 +3704,116 @@ fn the_passphrase_of_the_file_can_be_in_the_vault_and_a_wrong_one_changes_nothin
     assert_eq!(wrong.status.code(), Some(5));
     assert_eq!(std::fs::read(&file).unwrap(), content);
 }
+
+#[test]
+fn an_application_is_renamed_with_everything_it_has() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail", "--username", "me"]).status.success());
+    assert!(sandbox.run(&["add", "bank"]).status.success());
+    let password = sandbox.password_of("gmail").unwrap();
+
+    let output = sandbox.run(&["rename", "gmail", "google mail"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.stdout(&["list"]).lines().collect::<Vec<_>>(), ["bank", "google mail"]);
+    assert_eq!(sandbox.password_of("google mail").unwrap(), password);
+    assert!(sandbox.stdout(&["info", "google mail"]).contains("Username: me"));
+    assert_eq!(sandbox.run(&["rename", "google mail", "bank"]).status.code(), Some(4));
+    assert_eq!(sandbox.run(&["rename", "gmail", "other"]).status.code(), Some(3));
+}
+
+/// A vault with an entry that has something of everything, and another vault, `work`.
+fn two_vaults() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "vpn", "--username", "me", "--tags", "office"]).status.success());
+    assert!(sandbox.run(&["update", "vpn"]).status.success());
+    assert!(sandbox.run_with_input(&["edit", "vpn", "--secret", "pin"], "1234").status.success());
+    assert!(sandbox.run_with_input(&["edit", "vpn", "--totp"], "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").status.success());
+    assert!(sandbox.run(&["vault", "create", "work"]).status.success());
+    let password = sandbox.password_of("vpn").unwrap();
+    (sandbox, password)
+}
+
+#[test]
+fn an_application_moves_to_another_vault_with_everything_it_has() {
+    let (sandbox, password) = two_vaults();
+    let previous = sandbox.stdout(&["get", "vpn", "--previous", "1"]);
+
+    let output = sandbox.run(&["move", "vpn", "--to", "work"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let there = |args: &[&str]| sandbox.stdout(&[&["--vault", "work"], args].concat());
+    assert_eq!(there(&["get", "vpn"]).trim_end(), password);
+    assert_eq!(there(&["get", "vpn", "--previous", "1"]), previous);
+    assert_eq!(there(&["get", "vpn", "--field", "pin"]).trim_end(), "1234");
+    assert_eq!(there(&["code", "vpn"]).trim_end().len(), 6);
+    assert!(there(&["info", "vpn"]).contains("Tags: office"));
+    assert_eq!(sandbox.run(&["get", "vpn"]).status.code(), Some(3), "it is not here any more");
+    assert!(sandbox.stdout(&["trash"]).contains("vpn"), "and can be brought back");
+
+    assert!(sandbox.run(&["restore", "vpn"]).status.success());
+    assert_eq!(sandbox.stdout(&["get", "vpn", "--field", "pin"]).trim_end(), "1234");
+    assert_eq!(there(&["get", "vpn", "--field", "pin"]).trim_end(), "1234", "they share nothing");
+}
+
+#[test]
+fn an_application_can_be_kept_in_both_vaults() {
+    let (sandbox, password) = two_vaults();
+
+    assert!(sandbox.run(&["move", "vpn", "--to", "work", "--keep"]).status.success());
+
+    assert_eq!(sandbox.password_of("vpn").unwrap(), password);
+    assert_eq!(sandbox.stdout(&["--vault", "work", "get", "vpn"]).trim_end(), password);
+}
+
+#[test]
+fn a_move_that_cannot_be_done_changes_nothing_in_either_vault() {
+    let (sandbox, password) = two_vaults();
+    assert!(sandbox.run(&["add", "jira"]).status.success());
+    assert!(sandbox.run(&["--vault", "work", "add", "jira"]).status.success());
+
+    for (args, code) in [
+        (vec!["move", "vpn", "jira", "--to", "work"], 4), // one of the two is there already
+        (vec!["move", "vpn", "nope", "--to", "work"], 3),
+        (vec!["move", "vpn", "--to", "wrok"], 3),
+        (vec!["move", "vpn", "--to", "default"], 5), // it is where it already is
+        (vec!["move", "vpn"], 2),
+    ] {
+        let output = sandbox.run(&args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {}", stderr_of(&output));
+    }
+
+    assert_eq!(sandbox.password_of("vpn").unwrap(), password);
+    assert_eq!(sandbox.stdout(&["--vault", "work", "list"]).trim_end(), "jira");
+}
+
+#[test]
+fn moving_needs_both_vaults_open_and_says_when_the_other_does_not_encrypt() {
+    let (sandbox, password) = two_vaults();
+    assert!(sandbox
+        .run_with_input(&["--vault", "work", "master-password", "set"], &format!("{MASTER}\n"))
+        .status
+        .success());
+
+    let locked = sandbox.run(&["move", "vpn", "--to", "work"]);
+    assert_eq!(locked.status.code(), Some(7), "stderr={}", stderr_of(&locked));
+    assert_eq!(sandbox.password_of("vpn").unwrap(), password);
+
+    let given = [("APPPASS_MASTER_PASSWORD", MASTER)];
+    let opened = sandbox.run_with_env(&given, &["--vault", "work", "unlock", "--for", "60s"]);
+    assert!(opened.status.success(), "stderr={}", stderr_of(&opened));
+    let moved = sandbox.run(&["move", "vpn", "--to", "work"]);
+    assert!(moved.status.success(), "stderr={}", stderr_of(&moved));
+    assert_eq!(stdout_of(&sandbox.run(&["--vault", "work", "get", "vpn"])).trim_end(), password);
+
+    // Out of what is encrypted only if it is said: the other vault may have had a master
+    // password that something took away.
+    let back = ["--vault", "work", "move", "vpn", "--to", "default"];
+    let refused = sandbox.run_with_env(&given, &back);
+    assert_eq!(refused.status.code(), Some(5), "stderr={}", stderr_of(&refused));
+    assert!(sandbox.password_of("vpn").is_none(), "nothing was written there");
+    let moved = sandbox.run_with_env(&given, &[&back[..], &["--yes"]].concat());
+    assert!(moved.status.success(), "stderr={}", stderr_of(&moved));
+    assert_eq!(sandbox.password_of("vpn").unwrap(), password);
+    assert!(sandbox.run(&["--vault", "work", "lock"]).status.success());
+}

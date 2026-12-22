@@ -143,7 +143,8 @@ fn candidates(root: &Command, before: &[String], current: &str, names: &dyn Name
 
     let subcommands = command.get_subcommands().filter(|sub| !sub.is_hide_set() && subjects == 0 && !only_arguments);
     let mut offered: Vec<String> = subcommands.map(|sub| sub.get_name().to_string()).collect();
-    if let Some(arg) = command.get_positionals().nth(subjects) {
+    let takes_more = |arg: &&Arg| arg.get_num_args().is_some_and(|count| count.max_values() > 1);
+    if let Some(arg) = command.get_positionals().nth(subjects).or(command.get_positionals().last().filter(takes_more)) {
         offered.extend(values_of(command.get_name(), arg, names));
     }
     starting_with(offered, current)
@@ -173,8 +174,8 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
             names.applications()
         }
         "restore" => names.trashed(),
-        "passphrase-from" => names.applications(),
-        "vault" => names.vaults(),
+        "passphrase-from" | "old" | "names" => names.applications(),
+        "vault" | "to" => names.vaults(),
         "name" if within == "delete" => names.vaults().into_iter().filter(|name| name != vaults::DEFAULT).collect(),
         "config" => names.settings(),
         "on-conflict" => ["fail", "skip", "overwrite"].map(String::from).to_vec(),
@@ -254,6 +255,10 @@ mod tests {
         assert_eq!(offered(&["--vault", "work", "get", "gm"]), ["gmail"]);
         assert_eq!(offered(&["vault", "delete", ""]), ["work"]);
         assert_eq!(offered(&["vault", "c"]), ["create"]);
+        assert_eq!(offered(&["move", "gmail", "gm"]), ["gmail"], "it takes several");
+        assert_eq!(offered(&["move", "gmail", "--to", "w"]), ["work"]);
+        assert_eq!(offered(&["rename", "gm"]), ["gmail"]);
+        assert!(offered(&["rename", "gmail", "g"]).is_empty(), "the new name is new");
     }
 
     #[test]
@@ -265,7 +270,7 @@ mod tests {
 
     #[test]
     fn commands_options_and_their_values_are_offered() {
-        assert_eq!(offered(&["re"]), ["restore"]);
+        assert_eq!(offered(&["res"]), ["restore"]);
         assert!(offered(&[""]).contains(&"get".to_string()));
         assert_eq!(offered(&["get", "--sh"]), ["--show"]);
         assert_eq!(offered(&["master-password", "s"]), ["set", "status"]);

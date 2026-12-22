@@ -225,7 +225,7 @@ fn someone_can_answer() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// Asks `question` before something is destroyed and returns whether the answer was yes.
+/// Asks `question` before something is destroyed or left unprotected and returns whether the answer was yes.
 /// Anything else, including just pressing Enter, is a no.
 ///
 /// `assume_yes` is the `--yes` of the command line: the question is not asked. Without it a
@@ -238,7 +238,8 @@ pub(super) fn confirmed(question: &str, assume_yes: bool) -> AppResult<bool> {
     }
     if !someone_can_answer() {
         return Err(AppError::InvalidInput(
-            "this deletes, and nobody is at a terminal to confirm it: add --yes to go ahead without asking".to_string(),
+            "this has to be confirmed, and nobody is at a terminal to do it: add --yes to go ahead without asking"
+                .to_string(),
         ));
     }
     // The question goes to standard error: standard output may be captured.
@@ -422,7 +423,12 @@ pub(super) fn read_master_password() -> AppResult<zeroize::Zeroizing<String>> {
     if !std::io::stdin().is_terminal() {
         return Err(AppError::Locked);
     }
-    rpassword::prompt_password("Master password: ")
+    // When there are two of them in a command, it says which.
+    let prompt = match crate::app::vaults::current() {
+        Some(vault) => format!("Master password of the vault '{vault}': "),
+        None => "Master password: ".to_string(),
+    };
+    rpassword::prompt_password(prompt)
         .map(zeroize::Zeroizing::new)
         .map_err(|error| AppError::file("the terminal", error))
 }

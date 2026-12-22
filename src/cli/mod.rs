@@ -15,9 +15,9 @@ use crate::app::generator::Recipe;
 use crate::app::git;
 use crate::app::index::Kind;
 use crate::app::keyring::{
-    adopt, change_details, create_password_with_details, delete_from_keyring, diagnose, empty_trash, history_of,
-    list_applications, move_to_trash, now, previous_password, record_for, repair, restore, roll_back, trash, Disposal,
-    Health,
+    adopt, change_details, copy_of, create_many, create_password_with_details, delete_from_keyring, diagnose,
+    empty_trash, has_password, history_of, list_applications, move_to_trash, now, previous_password, record_for,
+    rename, repair, restore, roll_back, trash, Disposal, Health,
 };
 use crate::app::limits::{configured_length, parse_length, parse_session, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::lock;
@@ -112,6 +112,18 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         }
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
+        "rename" => {
+            let (old, new) = (text("old").unwrap_or_default(), text("new").unwrap_or_default());
+            unlock_vault()?;
+            prepare_vault();
+            rename(old, new)?;
+            println!("'{}' is called '{}' now.", printable(old), printable(new));
+            Ok(())
+        }
+        "move" => {
+            let names: Vec<&String> = given.get_many("names").into_iter().flatten().collect();
+            move_to_vault(&names, text("to").unwrap_or_default(), given.get_flag("keep"), given.get_flag("yes"))
+        }
         "run" => run_program(given),
         "sync" => {
             synchronise_with(text("file").unwrap_or_default(), text("passphrase-from"), given.get_flag("dry-run"))
@@ -338,6 +350,71 @@ fn manage_vaults(given: &clap::ArgMatches) -> AppResult<()> {
     vaults::destroy()?;
     println!("The vault '{}' was destroyed.", printable(name));
     Ok(())
+}
+
+/// `apppass move`: takes applications to the vault `to`, with everything they have, and out of
+/// this one unless `keep`. If one of them cannot go, none does.
+fn move_to_vault(names: &[&String], to: &str, keep: bool, assume_yes: bool) -> AppResult<()> {
+    let from = vaults::current().unwrap_or_else(|| vaults::DEFAULT.to_string());
+    if from == to {
+        return Err(AppError::InvalidInput(format!("that is the vault they are in, '{}'", printable(to))));
+    }
+    unlock_vault()?;
+    prepare_vault();
+    let names: std::collections::BTreeSet<&str> = names.iter().map(|name| name.as_str()).collect();
+    let copies = names.iter().map(|name| copy_of(name)).collect::<AppResult<Vec<_>>>()?;
+    let key = if lock::is_protected()? { Some(lock::unlocked_key()?) } else { None };
+
+    vaults::select(to)?;
+    // What the environment says about a master password is said of the vault that the command
+    // works in. The other one may have none.
+    if lock::is_locked()? && session::attach()?.is_none() {
+        lock::unlock(&read_master_password()?)?;
+    }
+    if key.is_some() && !lock::is_protected()? {
+        // Whatever can write to the credential store can make a vault look like this one does.
+        let question = format!(
+            "The vault '{}' has no master password: what goes there is stored without being encrypted. Move it anyway?",
+            printable(to)
+        );
+        if !confirmed(&question, assume_yes)? {
+            println!("Nothing was moved.");
+            return Ok(());
+        }
+    }
+    prepare_vault();
+    for name in &names {
+        if has_password(name)? {
+            return Err(AppError::AlreadyExists(name.to_string()));
+        }
+    }
+    if let Some((_, error)) = create_many(copies)?.into_iter().next() {
+        // Another process took the name just now.
+        return Err(error);
+    }
+    if keep {
+        println!("{} in the vault '{}' too.", describe_names(&names), printable(to));
+        return Ok(());
+    }
+
+    vaults::select(&from)?;
+    if let Some((key, id)) = key {
+        lock::unlock_with_key(key, &id)?;
+    }
+    for name in &names {
+        move_to_trash(name)?;
+    }
+    println!("{} in the vault '{}' now.", describe_names(&names), printable(to));
+    if trash_days() > 0 {
+        println!("What there was here went to the trash, from where `apppass restore NAME` brings it back.");
+    }
+    Ok(())
+}
+
+/// The names of some applications as the subject of a sentence, with its verb.
+fn describe_names(names: &std::collections::BTreeSet<&str>) -> String {
+    let listed = names.iter().map(|name| format!("'{}'", printable(name))).collect::<Vec<_>>().join(", ");
+    format!("{listed} {}", if names.len() == 1 { "is" } else { "are" })
 }
 
 /// `apppass man`: prints the manual page, or writes a page for every command to `directory`.

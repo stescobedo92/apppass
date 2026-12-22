@@ -273,6 +273,10 @@ and scripts written with options keep working. The examples below use the option
 | `apppass master-password set`, `doctor`, `adopt NAME` | `--master-password set`, `--doctor`, `--adopt NAME` |
 | `apppass ui` | `--ui` |
 
+What came later has only a command: [`rename`](#rename), [`move`](#separate-vaults),
+[`sync`](#sync), [`run`](#run), [`audit`](#audit), [`unlock`](#unlock-session) and
+[`vault`](#separate-vaults).
+
 A command does one thing and takes only the options that belong to it. `apppass help` lists them,
 and `apppass help get` says what one takes.
 
@@ -571,6 +575,7 @@ git-credential'`.
 
 ---
 
+<a id="audit"></a>
 ### 🩺 **Audit Your Passwords**
 
 `audit` looks for the passwords that are worth changing: the ones used in more than one place, the
@@ -750,6 +755,19 @@ $ ./apppass --rollback gmail              # make the most recent one current aga
 A roll-back keeps the password it replaces, so it can itself be undone. In the interactive
 interface, open an entry and press `h`. Previous passwords are removed when the entry is deleted,
 and they are not part of an export.
+
+---
+
+<a id="rename"></a>
+### 🏷️ **Rename an Application**
+
+```bash
+$ ./apppass rename gmail "google mail"
+'gmail' is called 'google mail' now.
+```
+
+Only the name changes: the password, what is recorded about it, its other secrets and its previous
+passwords stay. A name that is taken is an error and nothing is changed.
 
 ---
 
@@ -1058,9 +1076,22 @@ $ ./apppass vault delete work            # destroys it with everything in it; as
 the one you have been using.
 
 A vault has to be created before it is used: a mistyped name is an error, and does not open an
-empty vault. To move entries from one to another, export from the first and import into the
-second. The names of the vaults are not encrypted, even if they have a master password: they are
-part of the labels of their entries in the credential store.
+empty vault. The names of the vaults are not encrypted, even if they have a master password: they
+are part of the labels of their entries in the credential store.
+
+To take entries from one to another, with their details, other secrets, one-time codes and previous
+passwords:
+
+```bash
+$ ./apppass move vpn jira --to work      # from this vault to 'work'
+$ ./apppass move vpn --to work --keep    # to have it in both
+$ ./apppass --vault work move vpn --to default
+```
+
+If one of them cannot go, because its name is taken there for instance, none does. What there was in
+the first vault goes to its trash. If the other vault has a master password it is asked for; a script
+opens it before with `apppass --vault work unlock`. If it has none and the first one does, you are
+asked first, since what goes there stops being encrypted.
 
 ---
 

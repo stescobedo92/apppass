@@ -29,6 +29,8 @@
   vault. It uses only the entries with the tag `git`.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
   without any connection. Exit code 8 means that it found something.
+- `apppass rename NAME NEW-NAME`, and `apppass move NAME --to VAULT` to take entries to another vault
+  with everything they have.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and
   when the password is used, and `apppass list --due` lists the ones it is time to change.
 
@@ -39,6 +41,9 @@ instead of losing what it does not know. One that has none still can.
 
 - Importing hundreds of entries took much longer than it had to: the list of the vault was written
   again for each of them.
+- Renaming an entry in the interactive interface only to change its capital letters was refused on
+  Windows, and a renaming that failed half way could leave a copy of the password with nothing
+  listing it.
 - Emptying the trash could destroy the previous passwords of an entry that had been restored, if
   the credential store had failed to remove its copy from the trash when it was restored.
 

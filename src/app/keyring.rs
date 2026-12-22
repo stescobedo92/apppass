@@ -106,6 +106,8 @@ pub struct NewEntry {
     password: Zeroizing<String>,
     /// Its other secrets, each under its key among them.
     values: Vec<(String, Zeroizing<String>)>,
+    /// Its previous passwords, each under its key among them.
+    previous: Vec<(String, Zeroizing<String>)>,
 }
 
 impl NewEntry {
@@ -142,8 +144,64 @@ impl NewEntry {
         if let Some(seed) = seed {
             record.totp = Some(keep(crate::app::totp::as_stored(seed)?));
         }
-        Ok(Self { record, password: Zeroizing::new(password.to_string()), values })
+        Ok(Self { record, password: Zeroizing::new(password.to_string()), values, previous: Vec::new() })
     }
+
+    /// The same, with the passwords that it had before, the oldest first.
+    pub fn with_previous(mut self, previous: impl Iterator<Item = (Kind, u64, Zeroizing<String>)>) -> Self {
+        for (kind, replaced_at, password) in previous {
+            let id = crate::app::password::random_alphanumeric(24);
+            self.record.history.push(Version { id: id.clone(), kind, replaced_at });
+            self.previous.push((id, password));
+        }
+        self
+    }
+}
+
+/// `name` with everything it has, as an entry to be created in another vault, with keys of its
+/// own for its secrets.
+///
+/// # Errors
+///
+/// Those of [`record_for`]; [`AppError::Inconsistent`] if something that it lists is not in the
+/// store: it would be lost without notice.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn copy_of(name: &str) -> AppResult<NewEntry> {
+    let record = record_for(name)?;
+    if !record.pending.is_empty() {
+        return Err(AppError::Inconsistent(format!(
+            "'{}' was being replaced by `apppass sync` when something stopped it: synchronise again first",
+            crate::app::display::printable(name)
+        )));
+    }
+    let lost = |what: &str| {
+        AppError::Inconsistent(format!(
+            "'{}' lists {what} that is not in the credential store; `apppass --doctor` gives the details",
+            crate::app::display::printable(name)
+        ))
+    };
+    let password = read_secret(name)?.map(Zeroizing::new).ok_or_else(|| listed_without_a_password(name))?;
+    let value =
+        |id: &str| crate::app::fields::read_value(id)?.map(Zeroizing::new).ok_or_else(|| lost("a secret or a seed"));
+    let secrets = record
+        .fields
+        .iter()
+        .map(|field| Ok((field.name.as_str(), value(&field.id)?)))
+        .collect::<AppResult<Vec<_>>>()?;
+    let seed = record.totp.as_deref().map(value).transpose()?;
+    let previous = record
+        .history
+        .iter()
+        .map(|version| {
+            let password = read_previous(&version.id)?.ok_or_else(|| lost("a previous password"))?;
+            Ok((version.kind, version.replaced_at, Zeroizing::new(password)))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    let bare =
+        Record { history: Vec::new(), fields: Vec::new(), totp: None, updated_at: Some(now()), ..record.clone() };
+    let secrets = secrets.iter().map(|(name, value)| (*name, value.as_str()));
+    let copy = NewEntry::new(bare, &password, secrets, seed.as_ref().map(|seed| seed.as_str()))?;
+    Ok(copy.with_previous(previous.into_iter()))
 }
 
 /// Creates many applications at once. The list is written once and not once for each, which
@@ -179,6 +237,7 @@ pub fn create_many(entries: Vec<NewEntry>) -> AppResult<Vec<(String, AppError)>>
 
         let write = |entry: &NewEntry| {
             entry.values.iter().try_for_each(|(id, value)| crate::app::fields::write_value(id, value))?;
+            entry.previous.iter().try_for_each(|(id, password)| write_previous(id, password))?;
             write_secret(&entry.record.name, &entry.password)
         };
         for (done, entry) in accepted.iter().enumerate() {
@@ -210,7 +269,7 @@ pub fn create_many(entries: Vec<NewEntry>) -> AppResult<Vec<(String, AppError)>>
 /// Those of [`record_for`]; [`AppError::Store`] if the store fails.
 #[cfg_attr(not(feature = "console"), allow(dead_code))]
 pub fn replace_whole(entry: NewEntry) -> AppResult<()> {
-    let NewEntry { record: new, password, values } = entry;
+    let NewEntry { record: new, password, values, .. } = entry;
     let name = new.name.clone();
     check(&name, &password)?;
     index::transaction(|vault| {
@@ -542,34 +601,85 @@ pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> A
     }
     check(new, password)?;
     let retired = RefCell::new(Retired::default());
-    let outcome = index::update_then(
+    let outcome = change_name(old, new, &retired, |record| {
+        *retired.borrow_mut() = retire_current(record, old, password)?;
+        (record.kind, record.expires_at, record.changed_at) = (kind, None, Some(now()));
+        Ok(Zeroizing::new(password.to_string()))
+    });
+    retired.into_inner().settle(old, new, outcome)
+}
+
+/// Gives the application `old` the name `new`. Everything else about it stays as it was.
+///
+/// # Errors
+///
+/// Those of [`rename_and_replace`]; [`AppError::Inconsistent`] if `old` is listed without a
+/// password.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn rename(old: &str, new: &str) -> AppResult<()> {
+    names::validate(new)?;
+    if old == new {
+        return record_for(old).map(drop);
+    }
+    change_name(old, new, &RefCell::default(), |record| {
+        record.updated_at = Some(now());
+        read_secret(old)?.map(Zeroizing::new).ok_or_else(|| listed_without_a_password(old))
+    })
+}
+
+/// Lists under `new` what is listed under `old`, once `change` has done what else there is to
+/// do with its record and has said which password it is to have.
+fn change_name(
+    old: &str,
+    new: &str,
+    retired: &RefCell<Retired>,
+    change: impl FnOnce(&mut Record) -> AppResult<Zeroizing<String>>,
+) -> AppResult<()> {
+    // Where the store does not tell capital letters from small ones, a name that only changes
+    // those is the same entry of the store: it is written over, and it is not to be removed.
+    let same_entry = store::ignores_case() && old.to_lowercase() == new.to_lowercase();
+    let password = RefCell::new(Zeroizing::new(String::new()));
+    index::update_then(
         |index| {
             let Some(mut moved) = index.get(old).filter(|existing| !existing.is_expired(now())).cloned() else {
                 return Err(AppError::NotFound(old.to_string()));
             };
             match index.get(new) {
                 Some(existing) if !existing.is_expired(now()) => return Err(AppError::AlreadyExists(new.to_string())),
-                None if read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
+                None if !same_entry && read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
                 _ => {}
             }
             make_way(index, new)?;
-            *retired.borrow_mut() = retire_current(&mut moved, old, password)?;
+            *password.borrow_mut() = change(&mut moved)?;
             index.remove(old);
-            index.upsert(Record { name: new.to_string(), kind, expires_at: None, changed_at: Some(now()), ..moved });
+            index.upsert(Record { name: new.to_string(), ..moved });
             Ok(())
         },
         || {
             retired.borrow_mut().around(|| {
-                write_secret(new, password)?;
+                write_secret(new, &password.borrow())?;
+                if same_entry {
+                    return Ok(());
+                }
                 // The new name is complete. Whatever happens now, the password is not lost.
                 match secret(old)?.delete_credential() {
                     Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-                    Err(error) => Err(AppError::Store(error)),
+                    Err(error) => {
+                        // It keeps the old name, and nothing would list the copy.
+                        let _ = secret(new).map(|copy| copy.delete_credential());
+                        Err(AppError::Store(error))
+                    }
                 }
             })
         },
-    );
-    retired.into_inner().settle(old, new, outcome)
+    )
+}
+
+fn listed_without_a_password(name: &str) -> AppError {
+    AppError::Inconsistent(format!(
+        "'{}' is listed but has no password in the credential store; `apppass --doctor` gives the details",
+        crate::app::display::printable(name)
+    ))
 }
 
 fn check(name: &str, password: &str) -> AppResult<()> {
@@ -801,10 +911,7 @@ pub fn move_to_trash(name: &str) -> AppResult<Disposal> {
     index::transaction(|vault| {
         let record = listed(vault.index(), name)?;
         let Some(password) = read_secret(name)?.map(Zeroizing::new) else {
-            return Err(AppError::Inconsistent(format!(
-                "'{}' is listed but has no password in the credential store; `apppass --doctor` gives the details",
-                crate::app::display::printable(name)
-            )));
+            return Err(listed_without_a_password(name));
         };
 
         vault.save(|index| index.trash_add(Trashed { id: id.clone(), deleted_at: now(), record }))?;
@@ -1962,6 +2069,97 @@ mod tests {
         save_password("gmail", "second", Kind::Custom).unwrap();
 
         assert_eq!(previous_password("gmail", 1).unwrap(), "first");
+    }
+
+    #[test]
+    fn renaming_changes_the_name_and_nothing_else() {
+        fresh_store();
+        entry_with_passwords("gmail", &["first", "second"]);
+        change_details(
+            "gmail",
+            DetailsChange { username: Some("me".to_string()), rotate_every: Some(Some(90)), ..Default::default() },
+        )
+        .unwrap();
+        crate::app::fields::set("gmail", "pin", "1234").unwrap();
+        crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
+        let before = record_for("gmail").unwrap();
+
+        rename("gmail", "google").unwrap();
+
+        let after = record_for("google").unwrap();
+        assert_eq!(names(), ["google"]);
+        assert_eq!(get_from_keyring("google").unwrap(), "second");
+        assert_eq!(previous_password("google", 1).unwrap(), "first");
+        assert_eq!(crate::app::fields::get("google", "pin").unwrap(), "1234");
+        assert!(crate::app::totp::code_of("google").is_ok());
+        assert_eq!(Record { name: "gmail".to_string(), updated_at: before.updated_at, ..after }, before);
+        assert_eq!(memory::users_of(SECRET_SERVICE), ["google"], "nothing is left under the old name");
+    }
+
+    #[test]
+    fn a_rename_never_takes_over_another_application() {
+        fresh_store();
+        save_password("a", "password-of-A", Kind::Custom).unwrap();
+        save_password("b", "password-of-B", Kind::Custom).unwrap();
+        store::entry(SECRET_SERVICE, "unlisted").unwrap().set_password("u").unwrap();
+
+        assert!(matches!(rename("a", "b"), Err(AppError::AlreadyExists(_))));
+        assert!(matches!(rename("a", "unlisted"), Err(AppError::Unlisted(_))));
+        assert!(matches!(rename("a", "a "), Err(AppError::InvalidInput(_))));
+        assert!(matches!(rename("nope", "new"), Err(AppError::NotFound(_))));
+
+        assert_eq!(get_from_keyring("a").unwrap(), "password-of-A");
+        assert_eq!(get_from_keyring("b").unwrap(), "password-of-B");
+    }
+
+    #[test]
+    fn a_temporary_password_keeps_its_deadline_when_it_is_renamed() {
+        fresh_store();
+        let until = now() + 60;
+        create_temporary("vpn", "s3cret", until).unwrap();
+
+        rename("vpn", "office vpn").unwrap();
+
+        let record = record_for("office vpn").unwrap();
+        assert_eq!((record.kind, record.expires_at), (Kind::Temporary, Some(until)));
+    }
+
+    /// The Windows credential store takes `gmail` and `Gmail` for the same entry. Writing the
+    /// new one and removing the old one would remove the password.
+    #[test]
+    fn a_name_can_change_only_its_capital_letters_where_the_store_does_not_see_them() {
+        for protected in [false, true] {
+            fresh_store();
+            memory::ignore_case();
+            save_password("gmail", "s3cret", Kind::Custom).unwrap();
+            if protected {
+                lock::protect("correct horse battery staple").unwrap();
+            }
+
+            rename("gmail", "Gmail").unwrap();
+            assert_eq!(names(), ["Gmail"]);
+            assert_eq!(get_from_keyring("Gmail").unwrap(), "s3cret");
+
+            rename_and_replace("Gmail", "GMAIL", "another", Kind::Custom).unwrap();
+            assert_eq!(names(), ["GMAIL"]);
+            assert_eq!(get_from_keyring("GMAIL").unwrap(), "another");
+            assert_eq!(previous_password("GMAIL", 1).unwrap(), "s3cret");
+        }
+    }
+
+    #[test]
+    fn a_rename_that_the_store_does_not_let_finish_keeps_the_original() {
+        fresh_store();
+        save_password("gmail", "s3cret", Kind::Custom).unwrap();
+        memory::deny_deleting(SECRET_SERVICE, "gmail");
+
+        assert!(matches!(rename("gmail", "google"), Err(AppError::Store(_))));
+        memory::allow_deletes();
+
+        assert_eq!(names(), ["gmail"]);
+        assert_eq!(get_from_keyring("gmail").unwrap(), "s3cret");
+        assert_eq!(memory::users_of(SECRET_SERVICE), ["gmail"], "the copy is not left behind, listed by nothing");
+        rename("gmail", "google").unwrap();
     }
 
     #[test]

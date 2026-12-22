@@ -402,6 +402,33 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(Command::new("lock").about("Lock the vault again before the time given to unlock is up"));
+    command = command
+        .subcommand(
+            Command::new("rename")
+                .about("Give an application another name")
+                .arg(Arg::new("old").value_name("NAME").required(true).help("The name it has"))
+                .arg(Arg::new("new").value_name("NEW-NAME").required(true).help("The name it is to have")),
+        )
+        .subcommand(
+            Command::new("move")
+                .about("Move applications to another vault, with everything they have")
+                .arg(
+                    Arg::new("names")
+                        .value_name("NAME")
+                        .required(true)
+                        .num_args(1..)
+                        .help("The names of the applications"),
+                )
+                .arg(
+                    Arg::new("to")
+                        .long("to")
+                        .value_name("VAULT")
+                        .required(true)
+                        .help("The vault to move them to, or 'default'"),
+                )
+                .arg(Arg::new("keep").long("keep").action(ArgAction::SetTrue).help("Keep them in this vault too"))
+                .arg(option(&options, "yes").help("Do not ask before taking them out of what is encrypted")),
+        );
     let named = |help: &'static str| Arg::new("name").value_name("NAME").required(true).help(help);
     command = command.subcommand(
         Command::new("vault")

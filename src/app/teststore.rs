@@ -94,6 +94,7 @@ pub mod memory {
     thread_local! {
         static SECRETS: RefCell<BTreeMap<(String, String), Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
         static BLOB_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        static IGNORE_CASE: Cell<bool> = const { Cell::new(false) };
         static DENY_READS_OF: RefCell<Option<(String, Vec<String>)>> = const { RefCell::new(None) };
         static DENY_DELETES_OF: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) };
     }
@@ -103,6 +104,7 @@ pub mod memory {
         super::ensure_installed();
         SECRETS.with(|s| s.borrow_mut().clear());
         BLOB_LIMIT.with(|l| l.set(None));
+        IGNORE_CASE.with(|i| i.set(false));
         DENY_READS_OF.with(|d| *d.borrow_mut() = None);
         DENY_DELETES_OF.with(|d| *d.borrow_mut() = None);
         // A new store is a new vault: nothing is known about its master password.
@@ -137,6 +139,17 @@ pub mod memory {
         BLOB_LIMIT.with(|l| l.set(limit));
     }
 
+    /// Takes keys that differ only in their capital letters for the same one, like the Windows
+    /// backend does. Call it with the store empty.
+    pub fn ignore_case() {
+        IGNORE_CASE.with(|i| i.set(true));
+    }
+
+    /// Whether [`ignore_case`] was called.
+    pub fn ignores_case() -> bool {
+        IGNORE_CASE.with(Cell::get)
+    }
+
     /// Makes every read under `service` fail with `NoStorageAccess`, except for the users in
     /// `except`. This is what a locked collection or a denied keychain prompt looks like.
     pub fn deny_reads_of(service: &str, except: &[&str]) {
@@ -162,7 +175,10 @@ pub mod memory {
 
     impl MemoryCredential {
         fn key(&self) -> (String, String) {
-            (self.service.clone(), self.user.clone())
+            match ignores_case() {
+                true => (self.service.to_lowercase(), self.user.to_lowercase()),
+                false => (self.service.clone(), self.user.clone()),
+            }
         }
     }
 

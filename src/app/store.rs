@@ -18,6 +18,20 @@ pub fn most_units() -> Option<usize> {
     cfg!(windows).then_some(1280)
 }
 
+/// Whether the credential store takes names that differ only in their capital letters for the
+/// same one, as the one of Windows does.
+pub fn ignores_case() -> bool {
+    #[cfg(test)]
+    {
+        crate::app::teststore::memory::ignores_case()
+    }
+    #[cfg(not(test))]
+    {
+        // The files of the test store are named so that it tells them apart.
+        cfg!(all(windows, not(feature = "test-store")))
+    }
+}
+
 /// Returns the credential entry for `user` under `service`, in the vault in use.
 ///
 /// In test builds (unit tests, or binaries built with the `test-store` feature) the entry is
