@@ -1,7 +1,7 @@
-use crate::app::display::date_utc;
+use crate::app::display::{date_utc, printable};
 use crate::app::keyring::{has_auto_passwords, has_custom_passwords};
 use crate::app::settings::{trash_days, trash_retention_seconds};
-use crate::ui::app::{App, Mode, DETAIL_FIELDS, NOTES_FIELD};
+use crate::ui::app::{self, the_computer_can_open_it, App, MenuItem, Mode, DETAIL_FIELDS, MENU, NOTES_FIELD};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -10,11 +10,11 @@ use ratatui::{
 };
 
 /// Shown in place of a password. Its length says nothing about the password.
-const PASSWORD_MASK: &str = "********";
+pub(super) const PASSWORD_MASK: &str = "********";
 
 /// A password being typed, as it is drawn: one dot per character unless the user asked to
 /// see it. The dots let the user follow what they type; the text itself stays off the screen.
-fn typed_password(app: &App) -> String {
+pub(super) fn typed_password(app: &App) -> String {
     if app.reveal {
         app.password_input.value.clone()
     } else {
@@ -23,7 +23,7 @@ fn typed_password(app: &App) -> String {
 }
 
 /// Column of the cursor in the password field: every dot is one cell wide.
-fn typed_password_cursor(app: &App) -> u16 {
+pub(super) fn typed_password_cursor(app: &App) -> u16 {
     if app.reveal {
         app.password_input.cursor_column()
     } else {
@@ -34,7 +34,7 @@ fn typed_password_cursor(app: &App) -> u16 {
 /// Draws `list` so that row `selected` is on the screen, however long the list is. The first
 /// row drawn is remembered between two draws, so the list moves only when the selection
 /// would leave it, in either direction.
-fn render_scrolling(f: &mut Frame, area: Rect, list: List, selected: usize, app: &App) {
+pub(super) fn render_scrolling(f: &mut Frame, area: Rect, list: List, selected: usize, app: &App) {
     let mut state = ListState::default().with_offset(app.list_offset.get()).with_selected(Some(selected));
     f.render_stateful_widget(list, area, &mut state);
     app.list_offset.set(state.offset());
@@ -67,27 +67,67 @@ fn row_of(entry: &crate::ui::app::PasswordEntry) -> String {
     }
 }
 
-/// Draws the status message, if there is one, in `area`.
-fn render_status(f: &mut Frame, area: Rect, app: &App) {
-    if app.status_message.is_empty() {
-        return;
-    }
-    let color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Yellow };
-    let status = Paragraph::new(app.status_message.as_str())
-        .style(Style::default().fg(color))
-        .block(Block::default().borders(Borders::ALL).title("Status"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(status, area);
+/// Draws a field of a form with `text` in it, marked if it is the one being typed in.
+pub(super) fn input_field(f: &mut Frame, area: Rect, text: &str, title: &str, active: bool) {
+    let style = if active {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White)
+    };
+    f.render_widget(Paragraph::new(text).style(style).block(Block::default().title(title).borders(Borders::ALL)), area);
 }
 
-/// `area` split into the room for a list and, below it, for the status when there is one.
-fn list_and_status(area: Rect, app: &App) -> (Rect, Rect) {
-    let status_rows = if app.status_message.is_empty() { 0 } else { 4 };
+/// Puts the cursor where the next character goes in `input`, drawn in `area`, as it is or, if
+/// not `reveal`, as dots.
+pub(super) fn put_cursor_in(f: &mut Frame, area: Rect, input: &app::InputField, reveal: bool) {
+    let column = if reveal { input.cursor_column() } else { input.cursor_position.min(u16::MAX as usize) as u16 };
+    f.set_cursor_position((area.x + column.min(area.width.saturating_sub(2)) + 1, area.y + 1));
+}
+
+/// `text` in lines of at most `width` columns, cut between words.
+pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let columns = |text: &str| ratatui::text::Line::from(text).width();
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("there is always one");
+        if !line.is_empty() && columns(line) + 1 + columns(word) > width {
+            lines.push(String::new());
+        } else if !line.is_empty() {
+            line.push(' ');
+        }
+        for c in word.chars() {
+            // A word that does not fit in a line goes on in the next one.
+            if columns(lines.last().expect("there is always one")) >= width.max(1) {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("there is always one").push(c);
+        }
+    }
+    lines
+}
+
+/// Draws the status message, if there is one, at the foot of `area`, with all the rows that it
+/// needs: it may be a question, and what to press comes at its end. Returns the rest of `area`.
+fn render_status(f: &mut Frame, area: Rect, app: &App) -> Rect {
+    if app.status_message.is_empty() {
+        return area;
+    }
+    let lines = wrapped(&app.status_message, area.width.saturating_sub(2).into());
+    let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(status_rows)])
+        .constraints([Constraint::Min(0), Constraint::Length(rows)])
         .split(area);
-    (chunks[0], chunks[1])
+    let color = match app.status_message.chars().next() {
+        Some('✓') => Color::Green,
+        Some('✗') => Color::Red,
+        _ => Color::Yellow,
+    };
+    let status = Paragraph::new(lines.join("\n"))
+        .style(Style::default().fg(color))
+        .block(Block::default().borders(Borders::ALL).title("Status"));
+    f.render_widget(status, chunks[1]);
+    chunks[0]
 }
 
 /// Main render function
@@ -98,27 +138,36 @@ pub fn render(f: &mut Frame, app: &App) {
         .split(f.area());
 
     render_header(f, chunks[0]);
+    let area = render_status(f, chunks[1], app);
 
     match app.mode {
-        Mode::Menu => render_menu(f, chunks[1], app),
-        Mode::Create => render_create(f, chunks[1], app),
-        Mode::CreateCustom => render_create_custom(f, chunks[1], app),
-        Mode::List => render_list(f, chunks[1], app),
-        Mode::UpdateAuto => render_update_auto(f, chunks[1], app),
-        Mode::UpdateCustom => render_update_custom(f, chunks[1], app),
-        Mode::Delete => render_delete(f, chunks[1], app),
-        Mode::View => render_view(f, chunks[1], app),
-        Mode::GenerateOTP => render_generate_otp(f, chunks[1], app),
-        Mode::Memorizable => render_memorizable(f, chunks[1], app),
-        Mode::Export => render_export(f, chunks[1], app),
-        Mode::Import => render_import(f, chunks[1], app),
-        Mode::Settings => render_settings(f, chunks[1], app),
-        Mode::AutoLock => render_auto_lock(f, chunks[1], app),
-        Mode::Details => render_details(f, chunks[1], app),
-        Mode::History => render_history(f, chunks[1], app),
-        Mode::Trash => render_trash(f, chunks[1], app),
-        Mode::Unlock => render_unlock(f, chunks[1], app),
-        Mode::MasterPassword => render_master_password(f, chunks[1], app),
+        Mode::Menu => render_menu(f, area, app),
+        Mode::Create => render_create(f, area, app),
+        Mode::CreateCustom => render_create_custom(f, area, app),
+        Mode::List => render_list(f, area, app),
+        Mode::UpdateAuto => render_update_auto(f, area, app),
+        Mode::UpdateCustom => render_update_custom(f, area, app),
+        Mode::Delete => render_delete(f, area, app),
+        Mode::View => render_view(f, area, app),
+        Mode::GenerateOTP => render_generate_otp(f, area, app),
+        Mode::Memorizable => render_memorizable(f, area, app),
+        Mode::Export => render_export(f, area, app),
+        Mode::Import => render_import(f, area, app),
+        Mode::Settings => render_settings(f, area, app),
+        Mode::AutoLock => render_auto_lock(f, area, app),
+        Mode::Details => render_details(f, area, app),
+        Mode::History => render_history(f, area, app),
+        Mode::Trash => render_trash(f, area, app),
+        Mode::Unlock => render_unlock(f, area, app),
+        Mode::MasterPassword => render_master_password(f, area, app),
+        #[cfg(feature = "console")]
+        Mode::Audit => app::audit::render(f, area, app),
+        #[cfg(feature = "console")]
+        Mode::Sync => app::sync::render(f, area, app),
+        Mode::Vaults => app::vaults::render(f, area, app),
+        Mode::Secrets => app::entry::render_secrets(f, area, app),
+        Mode::Seed => app::entry::render_seed(f, area, app),
+        Mode::Rename => app::entry::render_rename(f, area, app),
     }
 
     render_footer(f, chunks[2], app);
@@ -145,15 +194,14 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Create => "Enter: Create | F3: Symbols | F4: Look-alikes | Esc: Back",
         Mode::CreateCustom => "Tab: Switch Field | F2: Show/Hide | Enter: Create | Esc: Back",
         Mode::List if app.searching => "Type to search | Enter: Done | Esc: Clear the search",
-        Mode::List => "↑↓ PgUp PgDn: Navigate | /: Search | Enter: View | c: Copy | r: Refresh | Esc: Back",
-        Mode::View => "s: Show/Hide | c: Copy | t: One-time code | e: Edit details | h: History | Enter/Esc: Back",
+        Mode::List => "↑↓: Navigate | /: Search | Enter: View | c: Copy | r: Refresh | Esc: Back",
+        Mode::View => "s: Show/Hide | c: Copy | t: One-time code | Enter/Esc: Back",
         Mode::UpdateAuto | Mode::UpdateCustom | Mode::Delete if app.searching => {
             "Type to search | Enter: Done | Esc: Clear the search"
         }
         Mode::UpdateAuto => "↑↓: Navigate | /: Search | Enter: Select/Save | r: Refresh | Esc: Back",
-        Mode::UpdateCustom => {
-            "↑↓: Navigate | /: Search | Enter: Select | Tab: Switch Field | F2: Show/Hide | Esc: Back"
-        }
+        Mode::UpdateCustom if app.is_editing => "Tab: Switch Field | F2: Show/Hide | Enter: Save | Esc: Cancel",
+        Mode::UpdateCustom => "↑↓: Navigate | /: Search | Enter: Select | r: Refresh | Esc: Back",
         Mode::Delete => "↑↓: Navigate | /: Search | Enter: Delete | r: Refresh | Esc: Back",
         Mode::GenerateOTP => "Tab: Switch Field | Enter: Generate | Esc: Back",
         Mode::Memorizable => "Enter: Generate | Esc: Back",
@@ -164,8 +212,21 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
         Mode::Details => "Tab/↑↓: Switch Field | F3: Line break in notes | Enter: Save | Esc: Cancel",
         Mode::History => "↑↓: Navigate | c/Enter: Copy | r: Roll back | Esc: Back",
         Mode::Trash => "↑↓: Navigate | Enter: Restore | x: Empty the trash | Esc: Back",
-        Mode::Unlock => "Enter: Unlock | F2: Show/Hide | Esc: Quit",
+        Mode::Unlock if the_computer_can_open_it() => {
+            "Enter: Unlock | F2: Show/Hide | F3: Windows Hello | F6: Vaults | Esc: Quit"
+        }
+        Mode::Unlock => "Enter: Unlock | F2: Show/Hide | F6: Vaults | Esc: Quit",
         Mode::MasterPassword => "Tab: Switch Field | F2: Show/Hide | Enter: Save | F8: Remove it | Esc: Back",
+        #[cfg(feature = "console")]
+        Mode::Audit => "↑↓: Navigate | Enter: Open | l: Look for leaks | Esc: Back",
+        #[cfg(feature = "console")]
+        Mode::Sync => "Tab: Field | F2: Show/Hide | F5: Dry run | Enter: Synchronise | Esc: Back",
+        Mode::Vaults if app.is_editing => "Enter: Create | Esc: Cancel",
+        Mode::Vaults => "↑↓: Navigate | Enter: Use it | n: New vault | Esc: Back",
+        Mode::Secrets if app.is_editing => "Tab: Switch Field | F2: Show/Hide | Enter: Save | Esc: Cancel",
+        Mode::Secrets => "↑↓ | c: Copy | s: Show/Hide | a: Add | e: Change | x: Destroy | Esc: Back",
+        Mode::Seed => "F2: Show/Hide | Enter: Save | F8: Remove it | Esc: Cancel",
+        Mode::Rename => "Enter: Save | Esc: Cancel",
     };
 
     let footer = Paragraph::new(help_text)
@@ -179,13 +240,15 @@ fn render_footer(f: &mut Frame, area: Rect, app: &App) {
 fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(9), Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(9), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
     let input = Paragraph::new(app.length_input.value.as_str())
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        .block(Block::default().title("Seconds without input before closing (0 = never)").borders(Borders::ALL));
+        .block(
+            Block::default().title("Seconds without input before locking or closing (0 = never)").borders(Borders::ALL),
+        );
     f.render_widget(input, chunks[0]);
 
     let current = match app.auto_lock {
@@ -194,13 +257,11 @@ fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
     };
     let info_text = format!(
         "ℹ️  Auto-Lock\n\
-         \n\
          When no key is pressed for this long, the interface forgets every\n\
-         password it is holding and closes, so that nothing stays on screen.\n\
+         password it is holding, so that nothing stays on screen. In a vault\n\
+         with a master password it locks and asks for it, and otherwise it closes.\n\
          Current: {}\n\
-         Range: 10-86400 seconds, or 0 to turn it off.\n\
-         \n\
-         It closes rather than asking for a password: apppass has no master password.",
+         Range: 10-86400 seconds, or 0 to turn it off.",
         current
     );
     let info = Paragraph::new(info_text)
@@ -208,14 +269,6 @@ fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
-
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
 
     let cursor_x = chunks[0].x + app.length_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
     let cursor_y = chunks[0].y + 1;
@@ -226,7 +279,7 @@ fn render_auto_lock(f: &mut Frame, area: Rect, app: &App) {
 fn render_settings(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -256,15 +309,6 @@ fn render_settings(f: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
 
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
-
     // Set cursor position
     let cursor_x = chunks[0].x + app.length_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
     let cursor_y = chunks[0].y + 1;
@@ -277,51 +321,50 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
     let has_auto = has_auto_passwords();
     let has_custom = has_custom_passwords();
 
-    let menu_items = vec![
-        ("Create New Password (Auto-generated)", true),
-        ("Create Custom Password", true),
-        ("List All Passwords", has_passwords),
-        ("Update Auto-generated Password", has_auto),
-        ("Update Custom Password", has_custom),
-        ("Delete Password", has_passwords),
-        ("Generate Temporary Password", true),
-        ("Generate Memorizable Password", true),
-        ("Export Passwords to CSV", has_passwords),
-        ("Import Passwords from CSV", true),
-        ("Settings (Password Length)", true),
-        ("Auto-Lock (close when idle)", true),
-        ("Trash (restore deleted passwords)", true),
-        ("Master Password (encrypt the vault)", true),
-        ("Exit", true),
-    ];
-
-    let items: Vec<ListItem> = menu_items
+    let items: Vec<ListItem> = MENU
         .iter()
         .enumerate()
-        .map(|(i, (item, enabled))| {
-            let text = if *enabled {
-                format!("  {}  ", item)
-            } else {
-                // Customize message based on menu item
-                let suffix = match i {
-                    2 => "(No passwords)",        // List All Passwords
-                    3 => "(No auto passwords)",   // Update Auto-generated Password
-                    4 => "(No custom passwords)", // Update Custom Password
-                    5 => "(No passwords)",        // Delete Password
-                    8 => "(No passwords)",        // Export Passwords to CSV
-                    _ => "(Unavailable)",
-                };
-                // Format disabled item text - keep it concise
-                format!("  {} {}  ", item, suffix)
+        .map(|(i, item)| {
+            // What it is called and, if there is nothing to do with it now, why.
+            let (item, missing) = match item {
+                MenuItem::Create => ("Create New Password (Auto-generated)", None),
+                MenuItem::CreateCustom => ("Create Custom Password", None),
+                MenuItem::List => ("List All Passwords", (!has_passwords).then_some("(No passwords)")),
+                MenuItem::UpdateAuto => {
+                    ("Update Auto-generated Password", (!has_auto).then_some("(No auto passwords)"))
+                }
+                MenuItem::UpdateCustom => ("Update Custom Password", (!has_custom).then_some("(No custom passwords)")),
+                MenuItem::Delete => ("Delete Password", (!has_passwords).then_some("(No passwords)")),
+                MenuItem::Temporary => ("Generate Temporary Password", None),
+                MenuItem::Memorizable => ("Generate Memorizable Password", None),
+                MenuItem::Export => ("Export Passwords to CSV", (!has_passwords).then_some("(No passwords)")),
+                MenuItem::Import => ("Import Passwords from CSV", None),
+                MenuItem::Length => ("Settings (Password Length)", None),
+                MenuItem::AutoLock => ("Auto-Lock (lock or close when idle)", None),
+                MenuItem::Trash => ("Trash (restore deleted passwords)", None),
+                MenuItem::MasterPassword => ("Master Password (encrypt the vault)", None),
+                #[cfg(feature = "console")]
+                MenuItem::Audit => {
+                    ("Audit Passwords (weak, reused, old)", (!has_passwords).then_some("(No passwords)"))
+                }
+                #[cfg(feature = "console")]
+                MenuItem::Sync => ("Synchronise with a File", None),
+                MenuItem::Vaults => ("Vaults (choose or create one)", None),
+                MenuItem::Exit => ("Exit", None),
+            };
+            let enabled = missing.is_none();
+            let text = match missing {
+                None => format!("  {item}  "),
+                Some(missing) => format!("  {item} {missing}  "),
             };
 
             let style = if i == app.selected_menu {
-                if *enabled {
+                if enabled {
                     Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray).bg(Color::Gray)
                 }
-            } else if *enabled {
+            } else if enabled {
                 Style::default().fg(Color::White)
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -334,17 +377,14 @@ fn render_menu(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().title("Main Menu").borders(Borders::ALL).style(Style::default().fg(Color::White)))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-    // What an entry answered ("No passwords to list") is said here, where it was chosen.
-    let (menu_area, status_area) = list_and_status(area, app);
-    render_scrolling(f, menu_area, menu, app.selected_menu, app);
-    render_status(f, status_area, app);
+    render_scrolling(f, area, menu, app.selected_menu, app);
 }
 
 /// Renders the create password form (auto-generated)
 fn render_create(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(7), Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(7), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -374,15 +414,6 @@ fn render_create(f: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
 
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
-
     // Set cursor position
     let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
     let cursor_y = chunks[0].y + 1;
@@ -393,13 +424,7 @@ fn render_create(f: &mut Frame, area: Rect, app: &App) {
 fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -437,15 +462,6 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[2]);
 
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[3]);
-    }
-
     // Set cursor position
     if app.active_input == 0 {
         let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
@@ -461,8 +477,6 @@ fn render_create_custom(f: &mut Frame, area: Rect, app: &App) {
 /// Renders the password list
 fn render_list(f: &mut Frame, area: Rect, app: &App) {
     let title = format!("Password List ({} entries){}", app.password_list.len(), search_in_title(app));
-    let (list_area, status_area) = list_and_status(area, app);
-    render_status(f, status_area, app);
 
     if app.password_list.is_empty() {
         let empty_msg =
@@ -470,7 +484,7 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
                 .style(Style::default().fg(Color::Yellow))
                 .alignment(Alignment::Center)
                 .block(Block::default().title(title).borders(Borders::ALL));
-        f.render_widget(empty_msg, list_area);
+        f.render_widget(empty_msg, area);
         return;
     }
 
@@ -494,28 +508,17 @@ fn render_list(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().title(title).borders(Borders::ALL).style(Style::default().fg(Color::White)))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
-    render_scrolling(f, list_area, list, app.selected_list_item, app);
+    render_scrolling(f, area, list, app.selected_list_item, app);
 }
 
 /// Renders the view single password
 fn render_view(f: &mut Frame, area: Rect, app: &App) {
-    if app.password_list.is_empty() || app.selected_list_item >= app.password_list.len() {
-        return;
-    }
-
-    let entry = &app.password_list[app.selected_list_item];
+    let name = app.viewed_name().unwrap_or_default();
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Min(3), Constraint::Length(4)])
-        .margin(1)
+        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(4)])
         .split(area);
-
-    let app_name = Paragraph::new(entry.app_name.as_str())
-        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-        .block(Block::default().title("Application Name").borders(Borders::ALL))
-        .wrap(Wrap { trim: false });
-    f.render_widget(app_name, chunks[0]);
 
     // The password was read when this screen was opened and is forgotten when it closes. It
     // is drawn only if the user asks.
@@ -525,27 +528,25 @@ fn render_view(f: &mut Frame, area: Rect, app: &App) {
     };
     let password = Paragraph::new(shown)
         .style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
-        .block(Block::default().title("Password").borders(Borders::ALL))
+        .block(Block::default().title(format!("Password of '{}'", printable(&name))).borders(Borders::ALL))
         .wrap(Wrap { trim: false });
-    f.render_widget(password, chunks[1]);
+    f.render_widget(password, chunks[0]);
 
-    let help = if app.status_message.is_empty() {
-        "s: show or hide the password | c: copy it to the clipboard | Enter or Esc: back to the list".to_string()
-    } else {
-        app.status_message.clone()
-    };
+    let help =
+        "e: edit the details | n: rename | o: open its page | f: other secrets | k: key of the one-time codes | \
+         h: history";
     let info = Paragraph::new(help)
         .style(Style::default().fg(Color::Gray))
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
-    f.render_widget(info, chunks[3]);
+    f.render_widget(info, chunks[2]);
 
     let details = Paragraph::new(recorded_about_the_viewed_entry(app))
         .style(Style::default().fg(Color::White))
         .block(Block::default().title("Details (e: edit)").borders(Borders::ALL))
         .wrap(Wrap { trim: false });
-    f.render_widget(details, chunks[2]);
+    f.render_widget(details, chunks[1]);
 }
 
 /// What is recorded about the entry on the view screen, one fact per line.
@@ -579,7 +580,7 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
     lines.push(format!("Created: {}   Password changed: {}   (UTC)", date(record.created_at), date(record.changed_at)));
     if !record.fields.is_empty() {
         let names: Vec<&str> = record.fields.iter().map(|field| field.name.as_str()).collect();
-        lines.push(format!("Secrets:   {}   (apppass get NAME --field SECRET)", names.join(", ")));
+        lines.push(format!("Secrets:   {}   (f: open them)", names.join(", ")));
     }
     if record.totp.is_some() {
         lines.push("One-time codes: yes   (t: copy the current one)".to_string());
@@ -592,7 +593,7 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
 
 /// A text that is being typed and must not be read over a shoulder: one dot per character
 /// unless the user asked to see it.
-fn masked(text: &str, reveal: bool) -> String {
+pub(super) fn masked(text: &str, reveal: bool) -> String {
     if reveal {
         text.to_string()
     } else {
@@ -605,7 +606,7 @@ fn masked(text: &str, reveal: bool) -> String {
 fn render_unlock(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Length(3), Constraint::Length(4), Constraint::Min(0)])
+        .constraints([Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -622,7 +623,6 @@ fn render_unlock(f: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
         .block(Block::default().title("Master password (F2: show/hide)").borders(Borders::ALL));
     f.render_widget(input, chunks[1]);
-    render_status(f, chunks[2], app);
 
     let column = typed_password_cursor(app).min(chunks[1].width.saturating_sub(2));
     f.set_cursor_position((chunks[1].x + column + 1, chunks[1].y + 1));
@@ -640,7 +640,7 @@ fn render_master_password(f: &mut Frame, area: Rect, app: &App) {
     fields.push((&app.app_name_input, "The same again"));
 
     let mut constraints = vec![Constraint::Length(3); fields.len()];
-    constraints.extend([Constraint::Length(8), Constraint::Length(4), Constraint::Min(0)]);
+    constraints.extend([Constraint::Length(8), Constraint::Min(0)]);
     let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).margin(1).split(area);
     let style_of = |field: usize| {
         if app.active_input == field {
@@ -674,7 +674,6 @@ fn render_master_password(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[fields.len()]);
-    render_status(f, chunks[fields.len() + 1], app);
 
     let active = app.active_input.min(fields.len() - 1);
     let (field, input) = (chunks[active], fields[active].0);
@@ -722,15 +721,8 @@ fn render_trash(f: &mut Frame, area: Rect, app: &App) {
         render_scrolling(f, chunks[0], list, app.selected_trash, app);
     }
 
-    let (text, color) = if app.status_message.is_empty() {
-        ("Enter restores the selected entry as it was; x destroys everything in the trash.".to_string(), Color::Gray)
-    } else if app.status_message.starts_with('✓') {
-        (app.status_message.clone(), Color::Green)
-    } else {
-        (app.status_message.clone(), Color::Yellow)
-    };
-    let info = Paragraph::new(text)
-        .style(Style::default().fg(color))
+    let info = Paragraph::new("Enter restores the selected entry as it was; x destroys everything in the trash.")
+        .style(Style::default().fg(Color::Gray))
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
@@ -778,15 +770,8 @@ fn render_history(f: &mut Frame, area: Rect, app: &App) {
     );
     render_scrolling(f, chunks[0], list, app.selected_version, app);
 
-    let (text, color) = if app.status_message.is_empty() {
-        ("c or Enter copies the selected one; r brings it back as the current password.".to_string(), Color::Gray)
-    } else if app.status_message.starts_with('✓') {
-        (app.status_message.clone(), Color::Green)
-    } else {
-        (app.status_message.clone(), Color::Yellow)
-    };
-    let info = Paragraph::new(text)
-        .style(Style::default().fg(color))
+    let info = Paragraph::new("c or Enter copies the selected one; r brings it back as the current password.")
+        .style(Style::default().fg(Color::Gray))
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
@@ -812,6 +797,13 @@ fn render_details(f: &mut Frame, area: Rect, app: &App) {
         .margin(1)
         .split(area);
 
+    // The last two share a row: with one each, a terminal of 24 rows would have no room to say
+    // what is wrong.
+    let shared = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(34)])
+        .split(chunks[NOTES_FIELD]);
+    let places = [chunks[0], chunks[1], chunks[2], shared[0], shared[1]];
     for (number, (input, title)) in app.detail_inputs.iter().zip(DETAIL_FIELDS).enumerate() {
         let style = if app.active_input == number {
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
@@ -821,28 +813,21 @@ fn render_details(f: &mut Frame, area: Rect, app: &App) {
         let field = Paragraph::new(shown_in_details_form(&input.value))
             .style(style)
             .block(Block::default().title(title).borders(Borders::ALL));
-        f.render_widget(field, chunks[number]);
+        f.render_widget(field, places[number]);
     }
 
     let name = app.viewed_record.as_ref().map_or("", |record| record.name.as_str());
-    let (text, color) = if app.status_message.is_empty() {
-        (format!("What is recorded about '{name}'. Leave a field empty to clear it."), Color::Cyan)
-    } else if app.status_message.starts_with('✓') {
-        (app.status_message.clone(), Color::Green)
-    } else {
-        (app.status_message.clone(), Color::Red)
-    };
-    let status = Paragraph::new(text)
-        .style(Style::default().fg(color))
+    let status = Paragraph::new(format!("What is recorded about '{name}'. Leave a field empty to clear it."))
+        .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(status, chunks[4]);
 
-    let active = app.active_input.min(NOTES_FIELD);
+    let active = app.active_input.min(places.len() - 1);
     let before = shown_in_details_form(app.detail_inputs[active].before_cursor());
     let column = ratatui::text::Line::from(before).width().min(u16::MAX as usize) as u16;
-    let cursor_x = chunks[active].x + column.min(chunks[active].width.saturating_sub(2)) + 1;
-    f.set_cursor_position((cursor_x, chunks[active].y + 1));
+    let cursor_x = places[active].x + column.min(places[active].width.saturating_sub(2)) + 1;
+    f.set_cursor_position((cursor_x, places[active].y + 1));
 }
 
 /// Renders the update password form
@@ -859,7 +844,7 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(5), Constraint::Length(3)])
+        .constraints([Constraint::Min(5), Constraint::Length(5)])
         .margin(2)
         .split(area);
 
@@ -919,15 +904,6 @@ fn render_update_auto(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
-
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
 }
 
 /// Renders the update custom password form (list selection + name and/or password change)
@@ -945,7 +921,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
     if app.is_editing {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Length(3)])
+            .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Min(0)])
             .margin(2)
             .split(area);
 
@@ -983,15 +959,6 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             .wrap(Wrap { trim: false });
         f.render_widget(info, chunks[2]);
 
-        // Status message
-        if !app.status_message.is_empty() {
-            let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-            let status = Paragraph::new(app.status_message.as_str())
-                .style(Style::default().fg(status_color))
-                .block(Block::default().borders(Borders::ALL).title("Status"));
-            f.render_widget(status, chunks[3]);
-        }
-
         // Set cursor position
         if app.active_input == 0 {
             let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
@@ -1006,7 +973,7 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
         // Show list for selection
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(5), Constraint::Length(5), Constraint::Length(3)])
+            .constraints([Constraint::Min(5), Constraint::Length(5)])
             .margin(2)
             .split(area);
 
@@ -1048,15 +1015,6 @@ fn render_update_custom(f: &mut Frame, area: Rect, app: &App) {
             .block(Block::default().borders(Borders::ALL).title("Info"))
             .wrap(Wrap { trim: false });
         f.render_widget(info, chunks[1]);
-
-        // Status message
-        if !app.status_message.is_empty() {
-            let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-            let status = Paragraph::new(app.status_message.as_str())
-                .style(Style::default().fg(status_color))
-                .block(Block::default().borders(Borders::ALL).title("Status"));
-            f.render_widget(status, chunks[2]);
-        }
     }
 }
 
@@ -1073,7 +1031,7 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(5), Constraint::Length(3)])
+        .constraints([Constraint::Min(8), Constraint::Length(5)])
         .margin(2)
         .split(area);
 
@@ -1112,28 +1070,13 @@ fn render_delete(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
-
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
 }
 
 /// Renders the OTP generation form
 fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(5), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -1175,15 +1118,6 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[2]);
 
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[3]);
-    }
-
     // Set cursor position
     if app.active_input == 0 {
         let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
@@ -1200,7 +1134,7 @@ fn render_generate_otp(f: &mut Frame, area: Rect, app: &App) {
 fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(5), Constraint::Min(0)])
         .margin(2)
         .split(area);
 
@@ -1218,15 +1152,6 @@ fn render_memorizable(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[1]);
-
-    // Status message
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"));
-        f.render_widget(status, chunks[2]);
-    }
 
     // Set cursor position
     let cursor_x = chunks[0].x + app.app_name_input.cursor_column().min(chunks[0].width.saturating_sub(2)) + 1;
@@ -1266,13 +1191,7 @@ fn render_import(f: &mut Frame, area: Rect, app: &App) {
 fn render_file_form(f: &mut Frame, area: Rect, app: &App, passphrase_title: &str, info_text: &str) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Length(4),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(6), Constraint::Min(0)])
         .margin(1)
         .split(area);
     let style_of = |field: usize| {
@@ -1298,15 +1217,6 @@ fn render_file_form(f: &mut Frame, area: Rect, app: &App, passphrase_title: &str
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, chunks[2]);
-
-    if !app.status_message.is_empty() {
-        let status_color = if app.status_message.starts_with('✓') { Color::Green } else { Color::Red };
-        let status = Paragraph::new(app.status_message.as_str())
-            .style(Style::default().fg(status_color))
-            .block(Block::default().borders(Borders::ALL).title("Status"))
-            .wrap(Wrap { trim: false });
-        f.render_widget(status, chunks[3]);
-    }
 
     let (field, column) = if app.active_input == 1 {
         (chunks[1], typed_password_cursor(app))

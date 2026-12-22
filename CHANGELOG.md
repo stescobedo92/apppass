@@ -38,6 +38,10 @@
 - `apppass edit github --totp --image FILE` sets up the one-time codes from a screenshot of the QR code
   of the site, and `apppass get NAME --qr` shows a password as a QR code for a phone. With the tag
   `wifi`, that code joins the wireless network.
+- The interactive interface has what until now needed a command: the audit, with the leaks if you agree,
+  synchronising with a file, choosing or creating a vault, the other secrets of an entry, its key for
+  one-time codes, its name, its page and how often to change its password. In the unlock screen `F3` uses
+  Windows Hello and `F6` goes to another vault.
 - On Windows, `apppass master-password biometric` makes the vault open also with Windows Hello, and
   `apppass unlock --biometric` opens it for a while. The master password still works.
 - `apppass master-password recovery-code` prints a code to write on paper. If the master password is
@@ -56,6 +60,8 @@ instead of losing what it does not know. One that has none still can.
 
 ### Fixed
 
+- In a terminal of 80 columns the interactive interface cut long messages short, and with them the
+  "Press y to confirm" of some questions.
 - Importing hundreds of entries took much longer than it had to: the list of the vault was written
   again for each of them.
 - Renaming an entry in the interactive interface only to change its capital letters was refused on

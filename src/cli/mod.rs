@@ -36,15 +36,15 @@ use crate::app::run;
 use crate::app::search::closest;
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
-use crate::app::sync::{self, Outcome};
+use crate::app::sync;
 use crate::app::totp;
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
-    describe_kind, describe_problem, describe_record, describe_time, describe_trash, export_warning,
-    print_recovery_code, read_master_password, read_new_password, read_passphrase, read_recovery_code, read_secret,
-    someone_can_answer, strength, Delivery,
+    describe_kind, describe_record, describe_time, describe_trash, export_warning, print_recovery_code,
+    read_master_password, read_new_password, read_passphrase, read_recovery_code, read_secret, someone_can_answer,
+    strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -284,25 +284,8 @@ fn synchronise_with(path: &str, passphrase_from: Option<&str>, dry_run: bool) ->
         );
     }
     for (name, outcome) in &report.outcomes {
-        let what = match outcome {
-            Outcome::Received => "received   ",
-            Outcome::Sent => "sent       ",
-            Outcome::Trashed => "to trash   ",
-            Outcome::Removed => "removed    ",
-            Outcome::ConflictReceived | Outcome::ConflictSent => "conflict   ",
-        };
-        let detail = match outcome {
-            Outcome::Trashed => "  (deleted on another computer)",
-            Outcome::Removed => "  (deleted here, and now also in the file)",
-            Outcome::ConflictReceived => {
-                "  (changed in both places: the one in the file is more recent, and the one here is in its history)"
-            }
-            Outcome::ConflictSent => {
-                "  (changed in both places: the one here is more recent, and the one in the file is in its history)"
-            }
-            Outcome::Received | Outcome::Sent => "",
-        };
-        println!("  {what}{}{detail}", printable(name));
+        let (what, detail) = outcome.describe();
+        println!("  {what:<11}{}{detail}", printable(name));
     }
     for (name, why) in &report.left_out {
         println!("  left out   {}  ({why})", printable(name));
@@ -413,7 +396,7 @@ fn run_audit(old_days: u32, leaked: bool, as_json: bool) -> AppResult<()> {
         for finding in &found.findings {
             println!("  {}", printable(&finding.name));
             for problem in &finding.problems {
-                println!("      {}", describe_problem(problem));
+                println!("      {}", problem.describe());
             }
         }
         if found.of_unknown_age > 0 {

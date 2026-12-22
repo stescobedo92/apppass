@@ -1,6 +1,5 @@
 //! How the command line hands things over: secrets, prompts and summaries.
 
-use crate::app::audit::Problem;
 use crate::app::clipboard::{copy_secret, parse_clear_after};
 use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
@@ -196,25 +195,6 @@ pub(super) fn read_secret(prompt: &str) -> AppResult<zeroize::Zeroizing<String>>
     // Only the last line break is removed: the rest is part of it.
     let secret = text.strip_suffix('\n').unwrap_or(&text);
     Ok(zeroize::Zeroizing::new(secret.strip_suffix('\r').unwrap_or(secret).replace("\r\n", "\n")))
-}
-
-/// Something that could be better about a password, in a line.
-pub(super) fn describe_problem(problem: &Problem) -> String {
-    match problem {
-        Problem::Leaked(times) => {
-            let times = if *times == 1 { "once".to_string() } else { format!("{times} times") };
-            format!("leaked, seen {times} in what was stolen from sites: change it first")
-        }
-        Problem::Reused(others) => {
-            format!("used also for {}", others.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", "))
-        }
-        Problem::Weak { guessed_in, why } => {
-            let why = why.as_ref().map_or(String::new(), |why| format!(": {}", why.trim_end_matches('.')));
-            format!("weak, it could be guessed in {guessed_in}{why}")
-        }
-        Problem::Old(days) => format!("old, the same for {days} days"),
-        Problem::Due(due) => due.describe(),
-    }
 }
 
 /// The words used for each kind of password when listing.

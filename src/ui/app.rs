@@ -1,3 +1,10 @@
+#[cfg(feature = "console")]
+pub(super) mod audit;
+pub(super) mod entry;
+#[cfg(feature = "console")]
+pub(super) mod sync;
+pub(super) mod vaults;
+
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::generator::{Recipe, DEFAULT_SYMBOLS};
 use crate::app::index::{Kind, Record, Trashed};
@@ -56,10 +63,74 @@ pub enum Mode {
     Unlock,
     /// Set, change or remove the master password
     MasterPassword,
+    /// The passwords that should be changed, and why
+    #[cfg(feature = "console")]
+    Audit,
+    /// Bring the vault and a file to the same state
+    #[cfg(feature = "console")]
+    Sync,
+    /// The vaults that there are, to choose one or create another
+    Vaults,
+    /// The other secrets of the entry being viewed
+    Secrets,
+    /// Keep the seed of the one-time codes of the entry being viewed
+    Seed,
+    /// Give another name to the entry being viewed
+    Rename,
 }
 
+/// An entry of the main menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MenuItem {
+    Create,
+    CreateCustom,
+    List,
+    UpdateAuto,
+    UpdateCustom,
+    Delete,
+    Temporary,
+    Memorizable,
+    Export,
+    Import,
+    Length,
+    AutoLock,
+    Trash,
+    MasterPassword,
+    #[cfg(feature = "console")]
+    Audit,
+    #[cfg(feature = "console")]
+    Sync,
+    Vaults,
+    Exit,
+}
+
+/// The main menu, in order.
+pub const MENU: &[MenuItem] = &[
+    MenuItem::Create,
+    MenuItem::CreateCustom,
+    MenuItem::List,
+    MenuItem::UpdateAuto,
+    MenuItem::UpdateCustom,
+    MenuItem::Delete,
+    MenuItem::Temporary,
+    MenuItem::Memorizable,
+    MenuItem::Export,
+    MenuItem::Import,
+    MenuItem::Length,
+    MenuItem::AutoLock,
+    MenuItem::Trash,
+    MenuItem::MasterPassword,
+    #[cfg(feature = "console")]
+    MenuItem::Audit,
+    #[cfg(feature = "console")]
+    MenuItem::Sync,
+    MenuItem::Vaults,
+    MenuItem::Exit,
+];
+
 /// The fields of the details form, in the order they are walked.
-pub const DETAIL_FIELDS: [&str; 4] = ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)"];
+pub const DETAIL_FIELDS: [&str; 5] =
+    ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)", "Change it every (90d, 12w, 1y)"];
 /// Position of the notes among [`DETAIL_FIELDS`]: the only field that can have several lines.
 pub const NOTES_FIELD: usize = 3;
 
@@ -76,6 +147,13 @@ pub enum Pending {
     EmptyTrash,
     /// Remove the master password: everything is stored unencrypted again
     RemoveMasterPassword,
+    /// Destroy one of the other secrets of the entry `name`
+    DestroySecret { name: String, secret: String },
+    /// Destroy the seed of the one-time codes of this application
+    DestroySeed(String),
+    /// Ask someone else about the leaked passwords
+    #[cfg(feature = "console")]
+    LookForLeaks,
 }
 
 /// Input field for forms. It may hold a password, so its text is wiped when it is cleared or
@@ -89,6 +167,17 @@ pub struct InputField {
 impl InputField {
     pub fn new() -> Self {
         Self { value: String::new(), cursor_position: 0 }
+    }
+
+    /// Does what `key` does in any field: type, delete or move. Any other key does nothing.
+    pub fn edit(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c) => self.insert_char(c),
+            KeyCode::Backspace => self.delete_char(),
+            KeyCode::Left => self.move_cursor_left(),
+            KeyCode::Right => self.move_cursor_right(),
+            _ => {}
+        }
     }
 
     /// Replaces the text and puts the cursor at its end.
@@ -256,7 +345,7 @@ pub struct App {
     /// What is recorded about the entry being viewed, held only while its screen is open
     pub viewed_record: Option<Record>,
     /// The fields of the details form, in the order of [`DETAIL_FIELDS`]
-    pub detail_inputs: [InputField; 4],
+    pub detail_inputs: [InputField; DETAIL_FIELDS.len()],
     /// Selected previous password in the history screen: 0 is the most recent
     pub selected_version: usize,
     /// Whether generated passwords have symbols (F3 in the create screen)
@@ -273,6 +362,44 @@ pub struct App {
     pub reveal: bool,
     /// The current master password, typed again before it is changed or removed
     pub current_master_input: InputField,
+    /// The screen that the entry being viewed was opened from, where leaving it leads
+    back: Mode,
+    /// What the audit found, held only while its screen is open
+    #[cfg(feature = "console")]
+    pub audited: Option<crate::app::audit::Audit>,
+    /// Selected row of what the audit found, or of what the last synchronisation did
+    #[cfg(feature = "console")]
+    pub selected_line: usize,
+    /// What the last synchronisation did, one line for each entry
+    #[cfg(feature = "console")]
+    pub synced: Vec<String>,
+    /// The vaults that there are, the default one first
+    pub vault_list: Vec<String>,
+    /// Selected vault in their list
+    pub selected_vault: usize,
+    /// Selected secret of the entry being viewed
+    pub selected_secret: usize,
+    /// The secret on the screen, held only while it is
+    pub shown_secret: Option<Zeroizing<String>>,
+    /// The secret whose value is being typed again; `None` if it is a new one
+    pub changing: Option<String>,
+}
+
+/// The screen on which the vault in use is opened, and what to say there. One with a master
+/// password starts locked: nothing else can be done first. If it cannot be found out whether it
+/// has one, it is not opened as if it had none.
+fn first_screen() -> (Mode, String) {
+    match crate::app::lock::is_locked() {
+        Ok(false) => (Mode::Menu, String::new()),
+        Ok(true) => (Mode::Unlock, String::new()),
+        Err(e) => (Mode::Unlock, format!("✗ Error: {}", e)),
+    }
+}
+
+/// Whether the vault opens when the computer recognises its user, and they are in front of it:
+/// from another computer the question would be on a screen that nobody is looking at.
+pub fn the_computer_can_open_it() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_none() && crate::app::lock::has_biometrics().unwrap_or(false)
 }
 
 impl App {
@@ -284,13 +411,7 @@ impl App {
         // Load default password length from keyring (persistent setting)
         let default_password_length = crate::app::limits::configured_length();
 
-        // A vault with a master password starts locked: nothing else can be done first. If
-        // it cannot be found out whether it has one, it is not opened as if it had none.
-        let (mode, status_message) = match crate::app::lock::is_locked() {
-            Ok(false) => (Mode::Menu, String::new()),
-            Ok(true) => (Mode::Unlock, String::new()),
-            Err(e) => (Mode::Unlock, format!("✗ Error: {}", e)),
-        };
+        let (mode, status_message) = first_screen();
 
         Self {
             mode,
@@ -325,6 +446,18 @@ impl App {
             selected_trash: 0,
             reveal: false,
             current_master_input: InputField::new(),
+            back: Mode::List,
+            #[cfg(feature = "console")]
+            audited: None,
+            #[cfg(feature = "console")]
+            selected_line: 0,
+            #[cfg(feature = "console")]
+            synced: Vec::new(),
+            vault_list: Vec::new(),
+            selected_vault: 0,
+            selected_secret: 0,
+            shown_secret: None,
+            changing: None,
         }
     }
 
@@ -389,6 +522,21 @@ impl App {
         self.reveal = false;
         self.pending = None;
         self.current_master_input.clear();
+        self.vault_list.clear();
+        self.shown_secret = None;
+        self.changing = None;
+        self.is_editing = false;
+        #[cfg(feature = "console")]
+        {
+            self.audited = None;
+            self.synced.clear();
+        }
+    }
+
+    /// What is done when a vault can be read, before anything else in it.
+    fn prepare(&mut self) {
+        self.load_settings();
+        crate::app::keyring::purge_old_trash();
     }
 
     /// Reads the settings again. In a vault with a master password they are encrypted with
@@ -448,8 +596,13 @@ impl App {
 
     /// Handles keyboard input
     pub fn handle_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let handled = self.act_on(key);
+        // From when it was done: the time that something took is not time without input.
         self.last_activity = Instant::now();
+        handled
+    }
 
+    fn act_on(&mut self, key: KeyEvent) -> io::Result<()> {
         // A destructive action waits for "y". Any other key cancels it, and that key is
         // consumed: it must not also act on the screen underneath.
         if let Some(pending) = self.pending.take() {
@@ -510,6 +663,14 @@ impl App {
             Mode::Trash => self.handle_trash_key(key),
             Mode::Unlock => self.handle_unlock_key(key),
             Mode::MasterPassword => self.handle_master_password_key(key),
+            #[cfg(feature = "console")]
+            Mode::Audit => self.handle_audit_key(key),
+            #[cfg(feature = "console")]
+            Mode::Sync => self.handle_sync_key(key),
+            Mode::Vaults => self.handle_vaults_key(key),
+            Mode::Secrets => self.handle_secrets_key(key),
+            Mode::Seed => self.handle_seed_key(key),
+            Mode::Rename => self.handle_rename_key(key),
         }
     }
 
@@ -579,6 +740,19 @@ impl App {
             Pending::EmptyTrash => {
                 "Destroy everything in the trash? This cannot be undone. Press y to confirm".to_string()
             }
+            Pending::DestroySecret { name, secret } => {
+                format!("Destroy '{secret}' of '{name}'? This cannot be undone. Press y to confirm")
+            }
+            Pending::DestroySeed(name) => format!(
+                "Destroy the seed of the one-time codes of '{name}'? Without another way to sign in to the site you \
+                 are left out of it. This cannot be undone. Press y to confirm"
+            ),
+            #[cfg(feature = "console")]
+            Pending::LookForLeaks => format!(
+                "Ask {} about the leaks? It is told the first 5 of the 40 characters of the hash of each password, \
+                 and neither the passwords nor what they are of. Press y to confirm",
+                crate::app::leaks::SERVICE
+            ),
             Pending::RemoveMasterPassword => "Remove the master password? Everything will be stored unencrypted, \
                                               protected by the credential store alone. Press y to confirm"
                 .to_string(),
@@ -613,6 +787,10 @@ impl App {
                 }
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
             },
+            Pending::DestroySecret { name, secret } => self.destroy_secret(&name, &secret),
+            Pending::DestroySeed(name) => self.destroy_seed(&name),
+            #[cfg(feature = "console")]
+            Pending::LookForLeaks => self.look_at_the_passwords(true),
             Pending::RemoveMasterPassword => {
                 self.current_master_input.clear();
                 self.status_message = match crate::app::lock::unprotect() {
@@ -680,10 +858,7 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if self.selected_menu < 14 {
-                    // 15 menu items (0-14)
-                    self.selected_menu += 1;
-                }
+                self.selected_menu = (self.selected_menu + 1).min(MENU.len() - 1);
             }
             KeyCode::Enter => {
                 self.status_message.clear();
@@ -694,15 +869,15 @@ impl App {
                 let has_auto = has_auto_passwords();
                 let has_custom = has_custom_passwords();
 
-                match self.selected_menu {
-                    0 => {
+                match MENU[self.selected_menu.min(MENU.len() - 1)] {
+                    MenuItem::Create => {
                         // Create New Password (auto-generated)
                         self.mode = Mode::Create;
                         self.app_name_input.clear();
                         self.length_input.clear();
                         self.active_input = 0;
                     }
-                    1 => {
+                    MenuItem::CreateCustom => {
                         // Create Custom Password
                         self.mode = Mode::CreateCustom;
                         self.app_name_input.clear();
@@ -710,7 +885,7 @@ impl App {
                         self.reveal = false;
                         self.active_input = 0;
                     }
-                    2 => {
+                    MenuItem::List => {
                         // List All Passwords
                         if !has_passwords {
                             self.status_message = "✗ No passwords to list".to_string();
@@ -719,7 +894,7 @@ impl App {
                         self.mode = Mode::List;
                         self.load_passwords();
                     }
-                    3 => {
+                    MenuItem::UpdateAuto => {
                         // Update Auto-generated Password
                         if !has_auto {
                             self.status_message = "✗ No auto-generated passwords to update".to_string();
@@ -731,7 +906,7 @@ impl App {
                         self.load_passwords_of(Kind::Auto); // Load only auto passwords
                         self.selected_list_item = 0;
                     }
-                    4 => {
+                    MenuItem::UpdateCustom => {
                         // Update Custom Password
                         if !has_custom {
                             self.status_message = "✗ No custom passwords to update".to_string();
@@ -745,7 +920,7 @@ impl App {
                         self.selected_list_item = 0;
                         self.active_input = 0;
                     }
-                    5 => {
+                    MenuItem::Delete => {
                         // Delete Password
                         if !has_passwords {
                             self.status_message = "✗ No passwords to delete".to_string();
@@ -756,19 +931,19 @@ impl App {
                         self.load_passwords(); // Load passwords for selection
                         self.selected_list_item = 0;
                     }
-                    6 => {
+                    MenuItem::Temporary => {
                         // Generate OTP: creates a new entry, so it never needs existing ones
                         self.mode = Mode::GenerateOTP;
                         self.app_name_input.clear();
                         self.length_input.clear(); // Use for TTL
                         self.active_input = 0;
                     }
-                    7 => {
+                    MenuItem::Memorizable => {
                         // Generate Memorizable Password: creates a new entry too
                         self.mode = Mode::Memorizable;
                         self.app_name_input.clear();
                     }
-                    8 => {
+                    MenuItem::Export => {
                         // Export Passwords
                         if !has_passwords {
                             self.status_message = "✗ No passwords to export".to_string();
@@ -777,36 +952,46 @@ impl App {
                         self.mode = Mode::Export;
                         self.leave_file_form_fields(); // the file path and the passphrase
                     }
-                    9 => {
+                    MenuItem::Import => {
                         // Import Passwords
                         self.mode = Mode::Import;
                         self.leave_file_form_fields();
                     }
-                    10 => {
+                    MenuItem::Length => {
                         // Settings (Password Length)
                         self.mode = Mode::Settings;
                         self.length_input.set(self.default_password_length.to_string());
                     }
-                    11 => {
+                    MenuItem::AutoLock => {
                         // Auto-Lock: idle time after which the interface closes
                         self.mode = Mode::AutoLock;
                         self.length_input.set(self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string());
                     }
-                    12 => {
+                    MenuItem::Trash => {
                         // Trash: deleted entries that can still be restored
                         self.mode = Mode::Trash;
                         self.load_trash();
                     }
-                    13 => {
+                    MenuItem::MasterPassword => {
                         // Master Password: set, change or remove it
                         self.mode = Mode::MasterPassword;
                         self.leave_file_form_fields(); // the same two fields, emptied
                     }
-                    14 => {
+                    MenuItem::Exit => {
                         // Exit
                         self.should_quit = true;
                     }
-                    _ => {}
+                    #[cfg(feature = "console")]
+                    MenuItem::Audit => {
+                        if !has_passwords {
+                            self.status_message = "✗ No passwords to audit".to_string();
+                            return Ok(());
+                        }
+                        self.open_audit();
+                    }
+                    #[cfg(feature = "console")]
+                    MenuItem::Sync => self.open_sync(),
+                    MenuItem::Vaults => self.open_vaults(),
                 }
             }
             _ => {}
@@ -978,17 +1163,8 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                // The password is read now, for this screen only, and starts out masked.
                 if let Some(name) = self.selected_name() {
-                    match get_from_keyring(&name) {
-                        Ok(password) => {
-                            self.viewed = Some(Zeroizing::new(password));
-                            self.viewed_record = record_for(&name).ok();
-                            self.reveal = false;
-                            self.mode = Mode::View;
-                        }
-                        Err(e) => self.status_message = format!("✗ Error: {}", e),
-                    }
+                    self.view(&name, Mode::List);
                 }
             }
             KeyCode::Char('c') => {
@@ -1005,6 +1181,21 @@ impl App {
         Ok(())
     }
 
+    /// Opens the screen of the entry `name`. Leaving it leads to `back`.
+    fn view(&mut self, name: &str, back: Mode) {
+        // The password is read now, for this screen only, and starts out masked.
+        match get_from_keyring(name) {
+            Ok(password) => {
+                self.viewed = Some(Zeroizing::new(password));
+                self.viewed_record = record_for(name).ok();
+                self.reveal = false;
+                self.back = back;
+                self.mode = Mode::View;
+            }
+            Err(e) => self.status_message = format!("✗ Error: {}", e),
+        }
+    }
+
     /// Handles keys in view mode
     fn handle_view_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
@@ -1013,8 +1204,17 @@ impl App {
                 self.viewed = None;
                 self.viewed_record = None;
                 self.reveal = false;
-                self.mode = Mode::List;
+                self.mode = self.back;
+                #[cfg(feature = "console")]
+                if self.mode == Mode::Audit && self.audited.is_none() {
+                    // It was changed from its screen, and what the audit said is not so.
+                    self.look_at_the_passwords(false);
+                }
             }
+            KeyCode::Char('f') => self.open_secrets(),
+            KeyCode::Char('k') => self.open_seed(),
+            KeyCode::Char('n') => self.open_rename(),
+            KeyCode::Char('o') => self.open_page(),
             KeyCode::Char('s') => {
                 self.reveal = !self.reveal;
             }
@@ -1047,7 +1247,8 @@ impl App {
             KeyCode::Char('e') => {
                 if let Some(record) = &self.viewed_record {
                     let details = &record.details;
-                    let values = [&details.username, &details.url, &details.tags.join(", "), &details.notes];
+                    let every = details.rotate_every.map_or(String::new(), |days| format!("{days}d"));
+                    let values = [&details.username, &details.url, &details.tags.join(", "), &details.notes, &every];
                     for (input, value) in self.detail_inputs.iter_mut().zip(values) {
                         input.set(value.clone());
                     }
@@ -1073,21 +1274,13 @@ impl App {
         match key.code {
             KeyCode::Esc => self.should_quit = true,
             KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::F(6) => self.open_vaults(),
+            KeyCode::F(3) if the_computer_can_open_it() => {
+                self.after_unlocking(crate::app::lock::unlock_with_biometrics());
+            }
             KeyCode::Enter => {
                 let unlocked = crate::app::lock::unlock(&self.password_input.value);
-                self.password_input.clear();
-                self.reveal = false;
-                match unlocked {
-                    Ok(()) => {
-                        // What a start with an open vault does, now that it can be read.
-                        self.load_settings();
-                        crate::app::keyring::purge_old_trash();
-                        self.status_message.clear();
-                        self.selected_menu = 0;
-                        self.mode = Mode::Menu;
-                    }
-                    Err(e) => self.status_message = format!("✗ {}", e),
-                }
+                self.after_unlocking(unlocked);
             }
             KeyCode::Char(c) => self.password_input.insert_char(c),
             KeyCode::Backspace => self.password_input.delete_char(),
@@ -1096,6 +1289,29 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Goes on from the unlock screen, if the vault was `unlocked`.
+    fn after_unlocking(&mut self, unlocked: crate::app::error::AppResult<()>) {
+        use crate::app::{error::AppError, lock};
+        self.password_input.clear();
+        self.reveal = false;
+        match unlocked {
+            Ok(()) => {
+                self.prepare();
+                self.status_message.clear();
+                self.selected_menu = 0;
+                self.mode = Mode::Menu;
+            }
+            Err(e) => {
+                self.status_message = format!("✗ {}", e);
+                if matches!(e, AppError::WrongMasterPassword) && lock::has_recovery_code().unwrap_or(false) {
+                    self.status_message.push_str(
+                        ". If you forgot it, `apppass master-password recover` opens the vault with its recovery code",
+                    );
+                }
+            }
+        }
     }
 
     /// Handles keys in the master password screen: a new password typed twice sets it, or
@@ -1285,15 +1501,21 @@ impl App {
                 let Some(name) = self.viewed_record.as_ref().map(|record| record.name.clone()) else {
                     return Ok(());
                 };
-                let [username, url, tags, notes] = &self.detail_inputs;
+                let [username, url, tags, notes, every] = &self.detail_inputs;
+                let every = match crate::app::rotation::parse_interval(&every.value) {
+                    Ok(every) => every,
+                    Err(e) => {
+                        self.status_message = format!("✗ Error: {}", e);
+                        return Ok(());
+                    }
+                };
                 // Every field is sent: what the form shows is what gets recorded.
                 let change = DetailsChange {
                     username: Some(username.value.clone()),
                     url: Some(url.value.clone()),
                     notes: Some(notes.value.clone()),
                     tags: Some(parse_tags(&tags.value)),
-                    // Not in the form: it stays as it is.
-                    rotate_every: None,
+                    rotate_every: Some(every),
                 };
                 match change_details(&name, change) {
                     Ok(record) => {
@@ -1879,16 +2101,22 @@ mod tests {
     use crate::app::keyring::{save_temporary, save_to_keyring};
     use crossterm::event::KeyModifiers;
 
-    fn fresh_app() -> App {
+    pub(super) fn fresh_app() -> App {
         crate::app::teststore::memory::fresh();
         App::new()
     }
 
-    fn press(app: &mut App, code: KeyCode) {
+    pub(super) fn press(app: &mut App, code: KeyCode) {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
     }
 
-    fn type_text(app: &mut App, text: &str) {
+    /// Opens `item` from the main menu.
+    pub(super) fn choose(app: &mut App, item: MenuItem) {
+        app.selected_menu = MENU.iter().position(|listed| *listed == item).unwrap();
+        press(app, KeyCode::Enter);
+    }
+
+    pub(super) fn type_text(app: &mut App, text: &str) {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
         }
@@ -1973,7 +2201,7 @@ mod tests {
     // --- What the screen shows ---------------------------------------------------------------
 
     /// The interface drawn on an 110x40 screen, one string per row.
-    fn screen(app: &App) -> Vec<String> {
+    pub(super) fn screen(app: &App) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
         let mut terminal = Terminal::new(TestBackend::new(110, 40)).unwrap();
         terminal.draw(|frame| crate::ui::ui_render::render(frame, app)).unwrap();
@@ -1987,33 +2215,40 @@ mod tests {
         rows.iter().find(|row| row.contains(text)).unwrap_or_else(|| panic!("no row shows {text:?}"))
     }
 
+    const ALL_MODES: [Mode; 25] = [
+        Mode::Menu,
+        Mode::Create,
+        Mode::CreateCustom,
+        Mode::List,
+        Mode::UpdateAuto,
+        Mode::UpdateCustom,
+        Mode::Delete,
+        Mode::View,
+        Mode::GenerateOTP,
+        Mode::Memorizable,
+        Mode::Export,
+        Mode::Import,
+        Mode::Settings,
+        Mode::AutoLock,
+        Mode::Details,
+        Mode::History,
+        Mode::Trash,
+        Mode::Unlock,
+        Mode::MasterPassword,
+        Mode::Audit,
+        Mode::Sync,
+        Mode::Vaults,
+        Mode::Secrets,
+        Mode::Seed,
+        Mode::Rename,
+    ];
+
     #[test]
     fn every_screen_can_be_drawn_on_large_and_tiny_terminals() {
         use ratatui::{backend::TestBackend, Terminal};
-        let modes = [
-            Mode::Menu,
-            Mode::Create,
-            Mode::CreateCustom,
-            Mode::List,
-            Mode::UpdateAuto,
-            Mode::UpdateCustom,
-            Mode::Delete,
-            Mode::View,
-            Mode::GenerateOTP,
-            Mode::Memorizable,
-            Mode::Export,
-            Mode::Import,
-            Mode::Settings,
-            Mode::AutoLock,
-            Mode::Details,
-            Mode::History,
-            Mode::Trash,
-            Mode::Unlock,
-            Mode::MasterPassword,
-        ];
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
-                for mode in modes {
+                for mode in ALL_MODES {
                     let mut app = app_with_three_entries(2); // a list is loaded
                     app.mode = mode;
                     app.is_editing = editing;
@@ -2047,7 +2282,7 @@ mod tests {
         assert!(!rows.iter().any(|row| row.contains("12345") || row.contains(&"x".repeat(30))));
     }
 
-    fn shows(app: &App, text: &str) -> bool {
+    pub(super) fn shows(app: &App, text: &str) -> bool {
         screen(app).iter().any(|row| row.contains(text))
     }
 
@@ -2382,7 +2617,7 @@ mod tests {
 
     // --- Auto-lock: the interface closes itself when nobody is using it --------------------
 
-    fn idle_for(app: &mut App, seconds: u64) {
+    pub(super) fn idle_for(app: &mut App, seconds: u64) {
         let now = app.last_activity + Duration::from_secs(seconds);
         app.tick_at(now);
     }
@@ -2488,7 +2723,7 @@ mod tests {
 
     // --- What is recorded about an entry besides its password -------------------------------
 
-    fn app_viewing_gmail() -> App {
+    pub(super) fn app_viewing_gmail() -> App {
         crate::app::teststore::memory::fresh();
         let details = crate::app::details::Details {
             username: "me@example.com".into(),
@@ -2599,7 +2834,7 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
 
         press(&mut app, KeyCode::BackTab);
-        assert_eq!(app.active_input, 3, "from the first field back to the last");
+        assert_eq!(app.active_input, DETAIL_FIELDS.len() - 1, "from the first field back to the last");
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.active_input, 0);
         press(&mut app, KeyCode::Down);
@@ -2617,6 +2852,28 @@ mod tests {
 
         assert!(app.viewed_record.is_none());
         assert!(app.detail_inputs.iter().all(|input| input.value.is_empty()));
+    }
+
+    #[test]
+    fn how_often_to_change_a_password_is_one_of_its_details() {
+        let mut app = app_viewing_gmail();
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::BackTab); // the last field
+        type_text(&mut app, "soon");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Details);
+        assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_text(&mut app, "12w");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(details_of_gmail().rotate_every, Some(84), "{}", app.status_message);
+        press(&mut app, KeyCode::Char('e'));
+        assert!(shows(&app, "84d"), "the form starts with what is recorded");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(details_of_gmail().rotate_every, Some(84));
     }
 
     // --- Previous passwords -------------------------------------------------------------------
@@ -3007,7 +3264,7 @@ mod tests {
     // --- Long lists: the selection is always on the screen ------------------------------------
 
     /// What a terminal of `width` by `height` shows.
-    fn screen_of(app: &App, width: u16, height: u16) -> Vec<String> {
+    pub(super) fn screen_of(app: &App, width: u16, height: u16) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| crate::ui::ui_render::render(frame, app)).unwrap();
@@ -3088,12 +3345,73 @@ mod tests {
     #[test]
     fn the_menu_keeps_its_selection_on_the_screen_of_a_short_terminal() {
         let mut app = fresh_app();
-        for _ in 0..14 {
+        for _ in 0..MENU.len() {
             press(&mut app, KeyCode::Down);
             screen_of(&app, 80, 12);
         }
 
         assert!(screen_of(&app, 80, 12).iter().any(|row| row.contains("Exit")));
+    }
+
+    // --- A terminal of the usual size --------------------------------------------------------
+
+    /// Whether `text` is read on a terminal of 80 columns and 24 rows, on one row or on several.
+    pub(super) fn is_read(app: &App, text: &str) -> bool {
+        let rows = screen_of(app, 80, 24);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_matches(['│', ' '])).collect();
+        rows.join(" ").contains(text)
+    }
+
+    #[test]
+    fn what_the_keys_do_fits_at_the_foot_of_every_screen() {
+        for mode in ALL_MODES {
+            for editing in [false, true] {
+                let mut app = app_with_three_entries(2);
+                (app.mode, app.is_editing) = (mode, editing);
+                let foot = screen_of(&app, 80, 24)[22].trim_matches(['│', ' ']).to_string();
+                assert!(["Back", "Cancel", "Quit"].iter().any(|end| foot.ends_with(end)), "{mode:?}: {foot}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_is_read_to_its_end() {
+        let mut app = app_viewing_gmail();
+        crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
+        let questions = [
+            (Mode::Audit, Pending::LookForLeaks),
+            (Mode::Seed, Pending::DestroySeed("gmail".into())),
+            (Mode::Secrets, Pending::DestroySecret { name: "gmail".into(), secret: "x".repeat(64) }),
+            (Mode::Delete, Pending::Delete("x".repeat(128))),
+            (Mode::MasterPassword, Pending::RemoveMasterPassword),
+        ];
+        for (mode, question) in questions {
+            app.mode = mode;
+            app.ask(question);
+            assert!(is_read(&app, "Press y to confirm"), "{mode:?}: {:#?}", screen_of(&app, 80, 24));
+        }
+    }
+
+    #[test]
+    fn everything_that_an_entry_has_is_seen_on_its_screen() {
+        let mut app = app_viewing_gmail();
+        crate::app::fields::set("gmail", "pin", "1111").unwrap();
+        crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
+        crate::app::keyring::replace_password("gmail", "another-one", Kind::Custom).unwrap();
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+
+        for expected in ["gmail", "me@example.com", "second line", "Created", "pin", "One-time codes", "Previous"] {
+            assert!(is_read(&app, expected), "'{expected}' is not on the screen: {:#?}", screen_of(&app, 80, 24));
+        }
+    }
+
+    #[test]
+    fn the_auto_lock_screen_says_all_that_it_has_to_say() {
+        let mut app = fresh_app();
+        choose(&mut app, MenuItem::AutoLock);
+
+        assert!(is_read(&app, "or 0 to turn it off."));
     }
 
     // --- Searching a list ------------------------------------------------------------------------
@@ -3249,10 +3567,10 @@ mod tests {
 
     use crate::app::lock;
 
-    const MASTER: &str = "correct horse battery staple";
+    pub(super) const MASTER: &str = "correct horse battery staple";
 
     /// The interface as it starts on a vault that has "bank" in it and a master password.
-    fn app_on_a_protected_vault() -> App {
+    pub(super) fn app_on_a_protected_vault() -> App {
         crate::app::teststore::memory::fresh();
         crate::app::keyring::save_password("bank", "Sup3rS3cretBank", Kind::Custom).unwrap();
         lock::protect(MASTER).unwrap();
@@ -3260,7 +3578,7 @@ mod tests {
         App::new()
     }
 
-    fn unlocked_app() -> App {
+    pub(super) fn unlocked_app() -> App {
         let mut app = app_on_a_protected_vault();
         type_text(&mut app, MASTER);
         press(&mut app, KeyCode::Enter);
@@ -3367,6 +3685,57 @@ mod tests {
 
         assert_eq!(app.mode, Mode::Unlock, "it went on as if the vault had no master password");
         assert!(app.status_message.starts_with('✗'), "{}", app.status_message);
+    }
+
+    #[test]
+    fn who_forgot_the_master_password_is_told_about_the_recovery_code_if_there_is_one() {
+        let mut app = app_on_a_protected_vault();
+        type_text(&mut app, "not the master password");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.status_message.contains("recover"), "{}", app.status_message);
+
+        lock::unlock(MASTER).unwrap();
+        lock::set_recovery_code("7K3QD0XV9MR2T5HC8WNA4JZ6PE1BYG").unwrap();
+        lock::lock();
+        type_text(&mut app, "not the master password");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.status_message.contains("`apppass master-password recover`"), "{}", app.status_message);
+    }
+
+    #[test]
+    fn the_computer_opens_the_vault_if_it_was_set_up_to() {
+        let mut app = app_on_a_protected_vault();
+        press(&mut app, KeyCode::F(3));
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(!shows(&app, "F3"), "it is not offered");
+
+        let answer = |answer: &str| {
+            crate::app::store::shared_entry("apppass-test-hello", "answer").unwrap().set_password(answer).unwrap();
+        };
+        answer("yes");
+        lock::unlock(MASTER).unwrap();
+        lock::set_biometrics().unwrap();
+        lock::lock();
+        let mut app = App::new();
+        assert!(shows(&app, "F3"), "it is offered");
+        answer("no");
+        press(&mut app, KeyCode::F(3));
+        assert_eq!(app.mode, Mode::Unlock);
+        assert!(app.status_message.contains("Windows Hello did not open the vault"), "{}", app.status_message);
+        answer("yes");
+        press(&mut app, KeyCode::F(3));
+
+        assert_eq!(app.mode, Mode::Menu, "{}", app.status_message);
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+    }
+
+    #[test]
+    fn the_auto_lock_screen_says_what_happens_with_a_master_password_and_without_it() {
+        let mut app = fresh_app();
+        choose(&mut app, MenuItem::AutoLock);
+
+        assert!(shows(&app, "master password it locks"));
+        assert!(!shows(&app, "apppass has no master password"));
     }
 
     #[test]

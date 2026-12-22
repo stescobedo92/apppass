@@ -245,7 +245,8 @@ are done: while it is set, `apppass` refuses to work with a vault that has no ma
 
 Press `/` to search a list, `Enter` to open an entry, and there `s` to show its password, `e` to edit
 its details and `h` to see its previous passwords. Leave it alone for a minute and it closes, or
-locks if the vault has a master password.
+locks if the vault has a master password. From the menu you can also audit the passwords, synchronise them
+and create other vaults.
 
 ### **Clean up**
 
@@ -824,7 +825,7 @@ Delete the picture now: whoever has it can make the same codes.
 ```
 
 In a script, `code` prints only the digits. In the interactive interface, press `t` on an open
-entry. `--remove-totp` destroys the seed. The codes depend on the clock of the computer: if a site
+entry, and `k` to keep the key of the site. `--remove-totp` destroys the seed. The codes depend on the clock of the computer: if a site
 refuses them, check that it is right.
 
 **Think about whether you want it here.** With the password and the second factor in the same
@@ -1410,9 +1411,12 @@ The TUI provides a menu-driven interface with keyboard navigation:
 - **c**: Copy the selected password to the clipboard (in the list and in the view screen)
 - **s**: Show or hide the password in the view screen
 - **e**, **h**: Edit the details of an open entry, or see its previous passwords
-- **t**: Copy the current one-time code of an open entry, if it has them
+- **t**, **k**: Copy the current one-time code of an open entry, or keep the key that a site gives for them
+- **f**: The [other secrets](#other-secrets) of an open entry: see, copy, add, change and destroy them
+- **n**, **o**: Give an open entry another name, or open its page in the browser
 - **F2**: Show or hide a password while typing it
 - **F3**, **F4**: In the create screen, use symbols and leave out look-alike characters
+- **F3**, **F6**: In the unlock screen, use [Windows Hello](#windows-hello) if it was set up, or go to another vault
 
 Passwords stay masked until you ask to see them. Lists hold only names: a password is read from
 the credential store at the moment you view, copy or edit it, and forgotten when you leave that
@@ -1430,6 +1434,15 @@ Features available in TUI:
 - Configure default password length
 - Configure the auto-lock idle time
 - Set, change or remove the master password; with one, the interface starts locked
+- Audit the passwords and open the ones that should be changed; `l` looks for them in the leaks too, once
+  you agree
+- Synchronise with a file, and see before what it would do
+- Go to another vault, or create one
+- Keep other secrets and the key of the one-time codes of an entry, and rename it
+- Set how often a password should be changed, with the rest of the details
+
+What the menu does not have is done with commands: moving entries between vaults, destroying a vault, copies,
+the recovery code, setting up Windows Hello, and everything about Git, SSH and running programs.
 
 ---
 

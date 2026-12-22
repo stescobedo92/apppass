@@ -130,6 +130,27 @@ pub enum Outcome {
     ConflictSent,
 }
 
+impl Outcome {
+    /// What happened in a word, to go before the name of the entry, and what there is to
+    /// explain about it, to go after.
+    pub fn describe(self) -> (&'static str, &'static str) {
+        match self {
+            Outcome::Received => ("received", ""),
+            Outcome::Sent => ("sent", ""),
+            Outcome::Trashed => ("to trash", "  (deleted on another computer)"),
+            Outcome::Removed => ("removed", "  (deleted here, and now also in the file)"),
+            Outcome::ConflictReceived => (
+                "conflict",
+                "  (changed in both places: the one in the file is more recent, and the one here is in its history)",
+            ),
+            Outcome::ConflictSent => (
+                "conflict",
+                "  (changed in both places: the one here is more recent, and the one in the file is in its history)",
+            ),
+        }
+    }
+}
+
 /// What a synchronisation did, or would do.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {

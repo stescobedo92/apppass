@@ -10,6 +10,7 @@
 //! of characters. It is told what is recorded about the entry, so that the name of the site
 //! or of the user does not count for anything in its password.
 
+use crate::app::display::printable;
 use crate::app::error::AppResult;
 use crate::app::index::{Kind, Record};
 use crate::app::rotation::{due, Due};
@@ -34,6 +35,28 @@ pub enum Problem {
     Old(u64),
     /// The entry has a reminder, and it is time.
     Due(Due),
+}
+
+impl Problem {
+    /// The problem in a few words, to go after the name of the application.
+    pub fn describe(&self) -> String {
+        match self {
+            Problem::Leaked(times) => {
+                let times = if *times == 1 { "once".to_string() } else { format!("{times} times") };
+                format!("leaked, seen {times} in what was stolen from sites: change it first")
+            }
+            Problem::Reused(others) => format!(
+                "used also for {}",
+                others.iter().map(|name| printable(name).to_string()).collect::<Vec<_>>().join(", ")
+            ),
+            Problem::Weak { guessed_in, why } => {
+                let why = why.as_ref().map_or(String::new(), |why| format!(": {}", why.trim_end_matches('.')));
+                format!("weak, it could be guessed in {guessed_in}{why}")
+            }
+            Problem::Old(days) => format!("old, the same for {days} days"),
+            Problem::Due(due) => due.describe(),
+        }
+    }
 }
 
 /// An application whose password has some problem.
