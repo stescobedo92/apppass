@@ -550,7 +550,6 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
     }
 
     // Then the file, with what is here now and what was left alone.
-    let was_broken = broken;
     let Here { entries: now_here, broken, .. } = entries_here()?;
     // What is broken here and is not in the file cannot be made whole, and is not sent.
     let mut entries: Vec<Entry> = now_here
@@ -567,19 +566,20 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
             there.get(&entry.name).is_some_and(|theirs| mark_of(theirs, &salt).print == mark_of(entry, &salt).print)
         });
     if !same || diverged || bytes.is_none() {
-        // If it has what the last one seen here had, it comes from that one too. What was whole
-        // here was compared, and is in it as it should. What was not, because it was broken,
-        // temporary or never was here, is in it as this file had it: if that is older than it
-        // was, or nothing, the others would take it for changed or for deleted.
-        let not_compared = was_broken.iter().chain(&broken).chain(&temporary);
-        let has_all_of_it = not_compared
-            .filter_map(|name| Some((name, shared.marks.get(name)?)))
-            .chain(&shared.left_in_file)
-            .all(|(name, mark)| {
-                there
-                    .get(name)
-                    .is_some_and(|theirs| theirs.updated_at > mark.at || mark_of(theirs, &salt).print == mark.print)
-            });
+        // If it has what the last one seen here had, it comes from that one too. What decides it
+        // is what is going to be written, and not what is remembered of how it came to be so:
+        // an attempt that was interrupted may have left here something older than it was.
+        let written = |name: &str| entries.iter().find(|entry| entry.name == *name);
+        let went_back =
+            |entry: &Entry, mark: &Mark| entry.updated_at <= mark.at && mark_of(entry, &salt).print != mark.print;
+        let has_all_of_it = shared.marks.iter().all(|(name, mark)| match written(name) {
+            Some(entry) => !went_back(entry, mark),
+            // Not in it because it was deleted here, unless it is here and cannot be sent.
+            None => !broken.contains(name) && !temporary.contains(name),
+        }) && shared
+            .left_in_file
+            .iter()
+            .all(|(name, mark)| written(name).is_some_and(|entry| !went_back(entry, mark)));
         if diverged && has_all_of_it {
             revisions.push(shared.revision.clone());
         }
@@ -1182,6 +1182,31 @@ mod tests {
         on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "newer"));
         sync("two", &file);
         on("two", || assert_eq!(get_from_keyring("bank").unwrap(), "newer", "and it gets the good one back"));
+    }
+
+    #[test]
+    fn nor_does_it_if_it_was_made_whole_by_an_attempt_that_did_not_get_to_write_the_file() {
+        let file = both_with_gmail();
+        on("one", || {
+            create_password("bank", "older", Kind::Custom).unwrap();
+            changed_at("bank", now() - 500);
+        });
+        sync("one", &file);
+        let before = std::fs::read(file.as_str()).unwrap();
+        on("one", || replace_password("bank", "newer", Kind::Custom).unwrap());
+        sync("one", &file);
+        sync("two", &file);
+        on("two", || {
+            crate::app::store::entry(crate::app::SECRET_SERVICE, "bank").unwrap().delete_credential().unwrap();
+            // What an attempt does before the file, and then something stops it.
+            std::fs::write(file.as_str(), &before).unwrap();
+            let (_, _, there) = read(file.as_str(), PASSPHRASE).unwrap().unwrap();
+            keyring::replace_whole(there["bank"].as_new().unwrap()).unwrap();
+            assert_eq!(get_from_keyring("bank").unwrap(), "older");
+        });
+
+        assert_eq!(after_two_starts_again_from(&before, &file), did("bank", Sent));
+        on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "newer"));
     }
 
     #[test]
