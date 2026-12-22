@@ -16,7 +16,7 @@ categories = ["command-line-utilities"]
 
 [features]
 default = ["console", "tui"]
-console = ["clap", "clap_mangen", "png", "qrcode", "rpassword", "rqrr", "strsim", "zxcvbn"]
+console = ["clap", "clap_mangen", "png", "qrcode", "rpassword", "rqrr", "ssh-key", "signature", "interprocess", "signal-hook", "strsim", "zxcvbn"]
 tui = ["ratatui", "crossterm"]
 # Test-suite only: replaces the system credential store with plain files in the directory
 # named by APPPASS_TEST_STORE. Never enable it in a release build.
@@ -64,11 +64,24 @@ zxcvbn = { version = "3", default-features = false, optional = true }
 # for the same with its commands.
 strsim = { version = "0.11", optional = true }
 
+# SSH keys. Only Ed25519: an RSA key does not fit in the credential store of Windows, and the
+# crate that signs with them has a known weakness (RUSTSEC-2023-0071).
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ed25519", "encryption"], optional = true }
+# What its keys sign with.
+signature = { version = "3", default-features = false, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 # Two calls that the standard library does not expose: SetHandleInformation (app::clipboard)
 # and SetConsoleCtrlHandler (app::run). The crate is already in the tree through arboard and
 # rpassword.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+# The pipe that `ssh` asks for signatures through: the standard library has only the Unix ones.
+interprocess = { version = "2.4", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# To let a program decide what Ctrl-C does while `apppass ssh-agent` waits for it. The crate is
+# already in the tree through crossterm.
+signal-hook = { version = "0.3", default-features = false, optional = true }
 
 [profile.release]
 # Stop on integer overflow instead of wrapping around silently. Debug and test builds already

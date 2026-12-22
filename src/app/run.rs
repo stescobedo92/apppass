@@ -131,7 +131,21 @@ pub fn command(
     arguments: &[OsString],
     values: &[(String, Zeroizing<String>)],
 ) -> AppResult<Command> {
-    let found = find(program, std::env::var_os("PATH"), std::env::var_os("PATHEXT")).ok_or_else(|| {
+    command_found_in(std::env::var_os("PATH"), program, arguments, values)
+}
+
+/// Like [`command`], with the program looked for in the directories of `path`.
+///
+/// # Errors
+///
+/// [`AppError::File`] if there is no such program.
+pub fn command_found_in(
+    path: Option<OsString>,
+    program: &OsString,
+    arguments: &[OsString],
+    values: &[(String, Zeroizing<String>)],
+) -> AppResult<Command> {
+    let found = find(program, path, std::env::var_os("PATHEXT")).ok_or_else(|| {
         AppError::file(
             &program.to_string_lossy(),
             std::io::Error::new(std::io::ErrorKind::NotFound, "there is no program called like that"),
@@ -213,13 +227,27 @@ pub fn run(mut command: Command) -> AppResult<i32> {
 ///
 /// [`AppError::File`] if it cannot be started.
 #[cfg(not(unix))]
-pub fn run(mut command: Command) -> AppResult<i32> {
+pub fn run(command: Command) -> AppResult<i32> {
+    run_beside(command)
+}
+
+/// Runs `command` while this process goes on doing something for it, waits for it and returns
+/// the exit code to end with.
+///
+/// # Errors
+///
+/// [`AppError::File`] if it cannot be started.
+pub fn run_beside(mut command: Command) -> AppResult<i32> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command.spawn().map_err(|error| AppError::file(&program, error))?;
-    #[cfg(windows)]
     leave_interruptions_to_the_program();
     let status = child.wait().map_err(|error| AppError::file(&program, error))?;
-    Ok(status.code().unwrap_or(1))
+    // What a shell says of a program that a signal ended.
+    #[cfg(unix)]
+    let by_a_signal = std::os::unix::process::ExitStatusExt::signal(&status).map(|signal| 128 + signal);
+    #[cfg(not(unix))]
+    let by_a_signal = None;
+    Ok(status.code().or(by_a_signal).unwrap_or(1))
 }
 
 /// Makes this process ignore Ctrl-C from now on.
@@ -240,7 +268,17 @@ fn leave_interruptions_to_the_program() {
     }
 }
 
-#[cfg(all(windows, test))]
+/// The terminal also tells every process in it, by means of signals. One that is attended to
+/// does not end the process, and a program that starts from here does not inherit that.
+#[cfg(all(unix, not(test)))]
+fn leave_interruptions_to_the_program() {
+    use signal_hook::consts::{SIGINT, SIGQUIT};
+    for signal in [SIGINT, SIGQUIT] {
+        let _ = signal_hook::flag::register(signal, Default::default());
+    }
+}
+
+#[cfg(test)]
 fn leave_interruptions_to_the_program() {}
 
 #[cfg(test)]

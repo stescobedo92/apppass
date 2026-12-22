@@ -94,6 +94,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 💾 **Copies That Make Themselves**: [Encrypted copies](#backup) of the vault in the folder you choose, as often as you say, keeping the last ones.
 - ⌨️ **Commands and Completion**: `apppass get gmail`, with the names in your vault completed by bash, zsh, fish and PowerShell.
 - 🚀 **Secrets for Programs**: [Run a program](#run) with its passwords in the environment instead of in a `.env` file, and [let Git use your tokens](#git).
+- 🗝️ **SSH Keys**: [Sign in with ssh and git](#ssh) with keys that are in the vault and never in a file.
 - 🚪 **Guided Sign-In**: `apppass login github` [opens the page](#login) and copies the user name, the password and the one-time code, one after another.
 - 🔢 **One-Time Codes**: The six digits of the [second factor](#one-time-codes) (TOTP), and [other secrets](#other-secrets) such as PINs and recovery codes.
 - 🩺 **Audit and Reminders**: Find the passwords that are reused, weak or old, and [be reminded](#rotation) to change them.
@@ -278,8 +279,8 @@ and scripts written with options keep working. The examples below use the option
 | `apppass ui` | `--ui` |
 
 What came later has only a command: [`login`](#login), [`rename`](#rename), [`move`](#separate-vaults),
-[`sync`](#sync), [`backup`](#backup), [`run`](#run), [`audit`](#audit), [`unlock`](#unlock-session) and
-[`vault`](#separate-vaults).
+[`sync`](#sync), [`backup`](#backup), [`run`](#run), [`ssh-key` and `ssh-agent`](#ssh),
+[`audit`](#audit), [`unlock`](#unlock-session) and [`vault`](#separate-vaults).
 
 A command does one thing and takes only the options that belong to it. `apppass help` lists them,
 and `apppass help get` says what one takes.
@@ -626,6 +627,63 @@ for `http`. If the
 vault has a master password, open it for a while with [`apppass unlock`](#unlock-session): Git leaves
 no way to ask for it. To use a [separate vault](#separate-vaults), write `'!apppass --vault work
 git-credential'`.
+
+---
+
+<a id="ssh"></a>
+### 🗝️ **Sign In With SSH Keys**
+
+The keys of `ssh` are usually files in `~/.ssh`, where any program that runs as you can copy them.
+`apppass` keeps them in the vault and signs with them when `ssh` asks, without ever handing them over.
+
+Make a key for an entry that you have. What it prints is the public half, the line that a server
+wants in its `authorized_keys`, or a site such as GitHub in its settings:
+
+```bash
+$ ./apppass ssh-key new github --comment me@laptop
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPq1… me@laptop
+```
+
+Then run `ssh`, `git` or anything that uses them through the agent:
+
+```bash
+$ ./apppass ssh-agent -- git push
+$ ./apppass ssh-agent --key github -- ssh git@github.com
+$ ./apppass ssh-agent --for 8h -- bash
+```
+
+The last one opens a shell where `ssh` works for as long as you are in it. Without a program, the
+agent prints its address and stays until you press Ctrl-C: set `SSH_AUTH_SOCK` to it in the terminals
+where you want it.
+
+If you already have a key in a file, `add` keeps it, asking for its passphrase if it has one.
+`public` prints the public half again:
+
+```bash
+$ ./apppass ssh-key add github --file ~/.ssh/id_ed25519
+$ ./apppass ssh-key public github
+```
+
+The file is not deleted: do it yourself once you have seen that the one in the vault works. In the vault
+the key has no passphrase, because the [master password](#master-password) is what protects it. If the vault
+has none, `add` asks before it keeps a key that has a passphrase in its file.
+
+- **Only Ed25519 keys**, the ones that `ssh-keygen` makes if it is not told otherwise. An RSA key does
+  not fit in the credential store of Windows.
+- **While the agent is there, programs that run as you can ask it to sign**, as with any SSH agent. None
+  gets the key. Use `--key` to give it only the ones it needs, and do not forward it (`ssh -A`) to a
+  computer that you do not trust.
+- **It forgets the keys when nothing is signed for the [auto-lock](#auto-lock) time**, five minutes if
+  you have not changed it, or for what `--for` says. The program goes on, and `ssh` says that the
+  agent refused. `apppass lock` does not end an agent that is running.
+- **A server lets in only some attempts**, often six, and `ssh` tries every key that it is offered. If you
+  have many, say which one with `--key`.
+- **On Windows it works with the OpenSSH that comes with the system.** The `ssh` that comes with Git
+  cannot use it, so `ssh-agent` tells Git to use the other one, unless `GIT_SSH_COMMAND` or `GIT_SSH`
+  already say which. That is also instead of what `core.sshCommand` says in the settings of Git.
+- **The key is one more [secret](#other-secrets) of the entry**, called `ssh key`: it is exported and
+  synchronised with it, and encrypted if the vault has a [master password](#master-password). `apppass get github --field "ssh key"` gives the private key, to
+  use it without `apppass`.
 
 ---
 
@@ -1060,8 +1118,8 @@ from 5 to 12 words.
 <a id="auto-lock"></a>
 ### 🕗 **Auto-Lock**
 
-Auto-lock belongs to the interactive interface (`--ui`), the only part of `apppass` that stays
-running. When no key is pressed for five minutes it forgets every password it is holding, so that
+Auto-lock belongs to the interactive interface (`--ui`), the part of `apppass` that stays running.
+When no key is pressed for five minutes it forgets every password it is holding, so that
 nothing is left on an unattended screen. What happens next depends on the vault:
 
 - **With a [master password](#master-password)** the vault is locked: the key that reads it is
@@ -1076,8 +1134,9 @@ apppass closed after 300 seconds without input (auto-lock).
 Change the idle time, or turn it off with `0`, from the **Auto-Lock** entry of the menu or with
 `apppass --config auto-lock=120`. The value is remembered.
 
-It does not apply to single commands such as `apppass --get gmail`, which end as soon as they
-have answered: with a master password, each of them asks for it. The old `--lock` option printed
+The commands that wait with something of the vault, [`login`](#login) and [`ssh-agent`](#ssh), do not
+wait longer than that either. It does not apply to the others, such as `apppass --get gmail`, which end
+as soon as they have answered: with a master password, each of them asks for it. The old `--lock` option printed
 a message and did nothing; it has been removed.
 
 ---

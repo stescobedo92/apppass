@@ -27,6 +27,8 @@
   environment, instead of a `.env` file in plain text.
 - `apppass git-credential` is a credential helper for Git, which then takes its tokens from the
   vault. It uses only the entries with the tag `git`.
+- `apppass ssh-key` keeps SSH keys in the vault, new ones or those of a file, and `apppass ssh-agent --
+  git push` runs a program that signs in with them. The program gets signatures and never the key.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
   without any connection. Exit code 8 means that it found something. With `--leaked` it also looks for
   them in Have I Been Pwned, which is told a part of the hash of each password and never the password.

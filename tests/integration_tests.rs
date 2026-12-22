@@ -105,10 +105,15 @@ impl Sandbox {
 
     /// Runs `apppass` feeding `input` to its standard input.
     fn run_with_input(&self, args: &[&str], input: &str) -> Output {
+        self.run_with_env_and_input(&[], args, input)
+    }
+
+    fn run_with_env_and_input(&self, env: &[(&str, &str)], args: &[&str], input: &str) -> Output {
         use std::io::Write;
         let mut child = Command::new(env!("CARGO_BIN_EXE_apppass"))
             .args(args)
             .env("APPPASS_TEST_STORE", self.dir.join("store"))
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -4385,4 +4390,197 @@ fn an_audit_that_could_not_ask_about_the_leaks_does_not_say_that_all_is_well() {
     assert_eq!(output.status.code(), Some(6), "stderr={}", stderr_of(&output));
     assert_eq!(stdout_of(&output), "");
     assert!(sandbox.run(&["audit"]).status.success(), "without it nobody is asked");
+}
+
+// ---------------------------------------------------------------------------------------
+// SSH keys and their agent
+// ---------------------------------------------------------------------------------------
+
+/// The `ssh-keygen` of the system. On Windows, the one that speaks to an agent through a pipe,
+/// which the one that comes with Git does not.
+fn ssh_keygen() -> String {
+    if cfg!(windows) {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        format!("{system}\\System32\\OpenSSH\\ssh-keygen.exe")
+    } else {
+        "ssh-keygen".to_string()
+    }
+}
+
+/// A vault with "github" in it and a key for it. Returns it and the file with the public half.
+fn vault_with_a_key() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "github"]).status.success());
+    let made = sandbox.run(&["ssh-key", "new", "github", "--comment", "me@laptop"]);
+    assert!(made.status.success(), "stderr={}", stderr_of(&made));
+    let public = sandbox.file("key.pub");
+    std::fs::write(&public, stdout_of(&made)).unwrap();
+    (sandbox, public)
+}
+
+/// Whether the system says that `signature` is of `data` and was made with the key in `public`.
+fn is_signed_with(sandbox: &Sandbox, public: &str, data: &str, signature: &str) -> bool {
+    let key = std::fs::read_to_string(public).unwrap();
+    let allowed = sandbox.file("allowed");
+    std::fs::write(&allowed, format!("someone {key}")).unwrap();
+    let output = Command::new(ssh_keygen())
+        .args(["-Y", "verify", "-f", &allowed, "-I", "someone", "-n", "file", "-s", signature])
+        .stdin(std::fs::File::open(data).unwrap())
+        .output()
+        .expect("the tests need the OpenSSH of the system");
+    output.status.success()
+}
+
+#[test]
+fn a_program_signs_with_a_key_of_the_vault_without_having_it() {
+    let (sandbox, public) = vault_with_a_key();
+    let data = sandbox.file("data");
+    std::fs::write(&data, "something to sign").unwrap();
+    // It is told the public half, and asks the agent for the rest.
+    let sign = [&ssh_keygen()[..], "-Y", "sign", "-n", "file", "-f", &public, &data];
+
+    let signed = sandbox.run(&[&["ssh-agent", "--key", "github", "--"][..], &sign].concat());
+
+    assert!(signed.status.success(), "stderr={}", stderr_of(&signed));
+    assert!(is_signed_with(&sandbox, &public, &data, &format!("{data}.sig")));
+    // The check says no when it has to.
+    std::fs::write(&data, "something else").unwrap();
+    assert!(!is_signed_with(&sandbox, &public, &data, &format!("{data}.sig")));
+}
+
+#[test]
+fn a_key_of_ssh_keygen_is_kept_in_the_vault() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "github"]).status.success());
+    let file = sandbox.file("id_test");
+    let made = Command::new(ssh_keygen())
+        .args(["-q", "-t", "ed25519", "-C", "me@laptop", "-N", "open sesame", "-f", &file])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "stderr={}", stderr_of(&made));
+
+    // In this vault it would have less than the passphrase that it has in its file.
+    let unsaid = sandbox.run_with_input(&["ssh-key", "add", "github", "--file", &file], "open sesame\n");
+    assert_eq!(unsaid.status.code(), Some(5), "stderr={}", stderr_of(&unsaid));
+    assert_eq!(sandbox.run(&["ssh-key", "public", "github"]).status.code(), Some(5));
+
+    let wrong = sandbox.run_with_input(&["ssh-key", "add", "github", "--file", &file, "--yes"], "sesame\n");
+    assert_eq!(wrong.status.code(), Some(5), "stderr={}", stderr_of(&wrong));
+    let kept = sandbox.run_with_input(&["ssh-key", "add", "github", "--file", &file, "--yes"], "open sesame\n");
+    assert!(kept.status.success(), "stderr={}", stderr_of(&kept));
+
+    let public = std::fs::read_to_string(format!("{file}.pub")).unwrap();
+    assert_eq!(stdout_of(&kept).trim(), public.trim());
+    assert_eq!(sandbox.stdout(&["ssh-key", "public", "github"]).trim(), public.trim());
+    let again = sandbox.run(&["ssh-key", "new", "github"]);
+    assert_eq!(again.status.code(), Some(5), "stderr={}", stderr_of(&again));
+    let missing = sandbox.run(&["ssh-key", "add", "github", "--file", &sandbox.file("nothing")]);
+    assert_eq!(missing.status.code(), Some(6), "stderr={}", stderr_of(&missing));
+    assert_eq!(sandbox.run(&["ssh-key", "public", "nope"]).status.code(), Some(3));
+}
+
+#[test]
+fn the_program_is_told_where_the_agent_is_and_its_exit_code_is_the_one_that_counts() {
+    let (sandbox, _) = vault_with_a_key();
+    let line = format!("echo {}", variable("SSH_AUTH_SOCK"));
+
+    let told = sandbox.run(&[&["ssh-agent", "--"][..], &SHELL, &[&line]].concat());
+    let address = stdout_of(&told).trim().to_string();
+    assert!(address.contains("apppass-ssh-"), "stdout={address} stderr={}", stderr_of(&told));
+    if cfg!(unix) {
+        assert!(!std::path::Path::new(&address).exists(), "nothing is left behind");
+    }
+
+    let ended = sandbox.run(&[&["ssh-agent", "--"][..], &SHELL, &["exit 42"]].concat());
+    assert_eq!(ended.status.code(), Some(42), "stderr={}", stderr_of(&ended));
+    let unknown = sandbox.run(&["ssh-agent", "--", "no-such-program-at-all"]);
+    assert_eq!(unknown.status.code(), Some(6), "stderr={}", stderr_of(&unknown));
+    let nothing = sandbox.run(&["ssh-agent", "--key", "nope", "--", "no-such-program-at-all"]);
+    assert_eq!(nothing.status.code(), Some(3), "stderr={}", stderr_of(&nothing));
+}
+
+/// Git comes with an `ssh` of its own, which cannot open the pipe.
+#[cfg(windows)]
+#[test]
+fn git_is_told_to_use_the_ssh_of_windows_unless_it_was_told_something_else() {
+    let (sandbox, _) = vault_with_a_key();
+    let args = ["ssh-agent", "--", "cmd", "/c", "echo %GIT_SSH_COMMAND%"];
+
+    let told = sandbox.run_with_env(&[], &args);
+    assert!(stdout_of(&told).contains("/System32/OpenSSH/ssh.exe"), "stdout={}", stdout_of(&told));
+    let chosen = sandbox.run_with_env(&[("GIT_SSH_COMMAND", "ssh -v")], &args);
+    assert_eq!(stdout_of(&chosen).trim(), "ssh -v");
+}
+
+#[test]
+fn an_agent_without_a_program_says_where_it_is_and_ends_when_it_is_not_used() {
+    let (sandbox, _) = vault_with_a_key();
+    let started = std::time::Instant::now();
+
+    let output = sandbox.run(&["ssh-agent", "--for", "1s"]);
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(stdout_of(&output).starts_with("SSH_AUTH_SOCK="), "stdout={}", stdout_of(&output));
+    assert_eq!(stdout_of(&output).lines().count(), 1);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+}
+
+/// Sends the signal of Ctrl-C to a process that has had time to start, and returns its exit code.
+#[cfg(unix)]
+fn interrupted(mut child: std::process::Child) -> Option<i32> {
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    child.wait().unwrap().code()
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_an_agent_without_a_program_and_leaves_no_socket() {
+    let (sandbox, _) = vault_with_a_key();
+    // Not in the sandbox: the path of a socket has a hundred characters at most.
+    let folder = format!("/tmp/apppass-{}", std::process::id());
+    std::fs::create_dir(&folder).unwrap();
+    let agent = Command::new(env!("CARGO_BIN_EXE_apppass"))
+        .args(["ssh-agent", "--for", "30s"])
+        .env("APPPASS_TEST_STORE", sandbox.dir.join("store"))
+        .env("TMPDIR", &folder)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = interrupted(agent);
+    // It can only be removed if there is nothing in it.
+    let left_empty = std::fs::remove_dir(&folder);
+    assert_eq!(ended, Some(0));
+    assert!(left_empty.is_ok(), "{left_empty:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_is_for_the_program_and_the_agent_waits_for_it() {
+    let (sandbox, _) = vault_with_a_key();
+    // Only `apppass` gets it here. The program ends when it wants to.
+    let agent = sandbox.spawn(&["ssh-agent", "--", "sh", "-c", "sleep 2; exit 7"]);
+    assert_eq!(interrupted(agent), Some(7));
+}
+
+#[test]
+fn the_agent_needs_the_master_password_and_does_not_hand_it_on() {
+    let (sandbox, _) = protected_vault();
+    assert!(sandbox.unlocked(&["ssh-key", "new", "gmail"]).status.success());
+
+    // Nor does a key with a passphrase lose anything in a vault with a master password.
+    let file = sandbox.file("id_test");
+    let args = ["-q", "-t", "ed25519", "-N", "open sesame", "-f", &file];
+    assert!(Command::new(ssh_keygen()).args(args).output().unwrap().status.success());
+    assert!(sandbox.unlocked(&["add", "server"]).status.success());
+    let given = [("APPPASS_MASTER_PASSWORD", MASTER)];
+    let kept = sandbox.run_with_env_and_input(&given, &["ssh-key", "add", "server", "--file", &file], "open sesame\n");
+    assert!(kept.status.success(), "stderr={}", stderr_of(&kept));
+
+    let locked = sandbox.run(&["ssh-agent", "--for", "1s"]);
+    assert_eq!(locked.status.code(), Some(7), "stderr={}", stderr_of(&locked));
+    let line = format!("echo [{}]", variable("APPPASS_MASTER_PASSWORD"));
+    let told = sandbox.unlocked(&[&["ssh-agent", "--"][..], &SHELL, &[&line]].concat());
+    assert!(told.status.success(), "stderr={}", stderr_of(&told));
+    assert!(!stdout_of(&told).contains(MASTER));
 }

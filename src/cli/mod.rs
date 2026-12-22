@@ -7,6 +7,7 @@ mod copies;
 mod json;
 mod login;
 mod output;
+mod ssh;
 
 use crate::app::audit::audit;
 use crate::app::details::{parse_tags, DetailsChange};
@@ -224,6 +225,22 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
             move_to_vault(&names, text("to").unwrap_or_default(), given.get_flag("keep"), given.get_flag("yes"))
         }
         "run" => run_program(given),
+        "ssh-key" => {
+            let (action, given) = given.subcommand().expect("clap requires it");
+            // Each action has only some of them.
+            let text = |id: &str| given.try_get_one::<String>(id).ok().flatten().map(String::as_str);
+            unlock_vault()?;
+            prepare_vault();
+            let assume_yes = given.try_get_one::<bool>("yes").ok().flatten().copied().unwrap_or(false);
+            ssh::manage_key(action, text("entry").unwrap_or_default(), text("comment"), text("file"), assume_yes)
+        }
+        "ssh-agent" => {
+            let names: Vec<String> = given.get_many("key").into_iter().flatten().cloned().collect();
+            let limit = text("for").map(parse_session).transpose()?.map(std::time::Duration::from_secs);
+            let program: Vec<std::ffi::OsString> = given.get_many("program").into_iter().flatten().cloned().collect();
+            unlock_vault()?;
+            std::process::exit(ssh::attend(&names, limit, &program)?)
+        }
         "sync" => {
             synchronise_with(text("file").unwrap_or_default(), text("passphrase-from"), given.get_flag("dry-run"))
         }

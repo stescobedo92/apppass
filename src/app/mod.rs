@@ -36,6 +36,10 @@ pub mod seal;
 pub mod search;
 pub mod session;
 pub mod settings;
+#[cfg(feature = "console")]
+pub mod ssh;
+#[cfg(feature = "console")]
+pub mod ssh_agent;
 pub mod store;
 #[cfg(feature = "console")]
 pub mod sync;

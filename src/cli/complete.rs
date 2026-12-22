@@ -174,7 +174,7 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
             names.applications()
         }
         "restore" => names.trashed(),
-        "passphrase-from" | "old" | "names" => names.applications(),
+        "passphrase-from" | "old" | "names" | "entry" | "key" => names.applications(),
         "vault" | "to" => names.vaults(),
         "name" if within == "login" => names.applications(),
         "name" if within == "delete" => names.vaults().into_iter().filter(|name| name != vaults::DEFAULT).collect(),
@@ -261,6 +261,9 @@ mod tests {
         assert_eq!(offered(&["backup", "--to", "w"]), [FILES], "here it is a folder");
         assert_eq!(offered(&["backup", "--passphrase-from", "gm"]), ["gmail"]);
         assert_eq!(offered(&["rename", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["ssh-key", "public", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["ssh-agent", "--key", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["ssh-agent", "--key", "gmail", "--", ""]), [FILES]);
         assert_eq!(offered(&["login", "gm"]), ["gmail"]);
         assert!(offered(&["rename", "gmail", "g"]).is_empty(), "the new name is new");
     }

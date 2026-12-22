@@ -493,6 +493,62 @@ pub fn command() -> Command {
                     .arg(option(&options, "yes").help("Do not ask before destroying it")),
             ),
     );
+    let of = || Arg::new("entry").value_name("NAME").required(true).help("The application that the key is of");
+    command =
+        command.subcommand(
+            Command::new("ssh-key")
+                .about("Keep the SSH key of an application, for `apppass ssh-agent` to sign with")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("new").about("Make a new Ed25519 key and print its public half").arg(of()).arg(
+                        Arg::new("comment")
+                            .long("comment")
+                            .value_name("TEXT")
+                            .help("What the public half ends with, to know it by; the name if nothing is said"),
+                    ),
+                )
+                .subcommand(
+                    Command::new("add")
+                        .about("Keep an Ed25519 key that there is in a file")
+                        .arg(of())
+                        .arg(
+                            Arg::new("file").long("file").value_name("FILE").required(true).help(
+                                "The private key, as ssh-keygen wrote it. If it has a passphrase, it is asked for",
+                            ),
+                        )
+                        .arg(option(&options, "yes").help(
+                            "Do not ask before a key with a passphrase goes to a vault without a master password",
+                        )),
+                )
+                .subcommand(
+                    Command::new("public")
+                        .about("Print the public half of a key, which is what a server or a site wants")
+                        .arg(of()),
+                ),
+        );
+    command = command.subcommand(
+        Command::new("ssh-agent")
+            .about("Run a program, such as ssh or git, that signs in with the SSH keys of the vault")
+            .arg(
+                Arg::new("key")
+                    .long("key")
+                    .value_name("NAME")
+                    .action(ArgAction::Append)
+                    .help("Sign only with the key of NAME. It can be given several times; without it, all of them"),
+            )
+            .arg(Arg::new("for").long("for").value_name("TIME").help(
+                "Forget the keys when nothing was signed for this long, as in 8h; without it, the auto-lock time",
+            ))
+            .arg(
+                Arg::new("program")
+                    .value_name("PROGRAM")
+                    .num_args(1..)
+                    .last(true)
+                    .value_parser(clap::value_parser!(std::ffi::OsString))
+                    .help("The program and its arguments, after --. Without it, the address of the agent is printed"),
+            ),
+    );
     #[cfg(feature = "tui")]
     let command = command.subcommand(Command::new("ui").about("Launch the interactive interface"));
     command
