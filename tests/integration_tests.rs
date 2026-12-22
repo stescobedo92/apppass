@@ -2754,6 +2754,7 @@ fn project_files_under(relative: &str) -> Vec<(String, String)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
     walk(&root.join(relative), root, &mut found);
+    found.sort(); // each system lists a directory in an order of its own
     found
 }
 
