@@ -51,16 +51,24 @@ impl Delivery {
 
     /// Hands over the password the user asked for with `--get`.
     pub(super) fn requested(&self, name: &str, secret: &str) -> AppResult<()> {
+        self.asked_for("Password", name, secret)
+    }
+
+    /// Hands over something secret of `name` that the user asked for; `what` is what to call
+    /// it, with a capital letter.
+    pub(super) fn asked_for(&self, what: &str, name: &str, secret: &str) -> AppResult<()> {
         if !at_a_terminal() {
             println!("{secret}");
         } else if self.show {
             println!("Application Name: {}", printable(name));
-            println!("Password: {}", printable(secret));
+            // It can have several lines, like recovery codes.
+            println!("{}: {}", printable(what), secret.split('\n').map(printable).collect::<Vec<_>>().join("\n"));
         } else {
             let clear_after = self.clear_after();
             copy_secret(secret, clear_after)?;
             println!(
-                "Password for '{}' copied to the clipboard. It will be cleared in {} seconds.",
+                "{} for '{}' copied to the clipboard. It will be cleared in {} seconds.",
+                printable(what),
                 printable(name),
                 clear_after
             );
@@ -145,6 +153,20 @@ pub(super) fn read_new_password(prompt: &str) -> AppResult<String> {
         let password = line.strip_suffix('\n').unwrap_or(&line);
         Ok(password.strip_suffix('\r').unwrap_or(password).to_string())
     }
+}
+
+/// Reads a secret that is not a password. Like [`read_new_password`], but standard input is
+/// read whole: recovery codes come one on each line.
+pub(super) fn read_secret(prompt: &str) -> AppResult<zeroize::Zeroizing<String>> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return read_new_password(prompt).map(zeroize::Zeroizing::new);
+    }
+    let mut text = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut text).map_err(|error| AppError::file("standard input", error))?;
+    // Only the last line break is removed: the rest is part of it.
+    let secret = text.strip_suffix('\n').unwrap_or(&text);
+    Ok(zeroize::Zeroizing::new(secret.strip_suffix('\r').unwrap_or(secret).replace("\r\n", "\n")))
 }
 
 /// The words used for each kind of password when listing.
@@ -280,6 +302,10 @@ pub(super) fn describe_record(record: &Record) -> String {
     if !details.notes.is_empty() {
         lines.push("Notes:".to_string());
         lines.extend(details.notes.lines().map(|line| format!("  {}", printable(line))));
+    }
+    if !record.fields.is_empty() {
+        let names: Vec<_> = record.fields.iter().map(|field| printable(&field.name)).collect();
+        lines.push(format!("Secrets: {} (read one with `apppass get NAME --field SECRET`)", names.join(", ")));
     }
     if let Some(created_at) = record.created_at {
         lines.push(format!("Created: {} (UTC)", date_utc(created_at)));

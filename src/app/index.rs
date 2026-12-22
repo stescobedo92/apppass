@@ -13,7 +13,15 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the index format written by this build: the list is one JSON document, cut
 /// into pieces wherever the size limit falls.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
+
+/// What an index is written in when there is nothing in it that apppass 2.0 does not know.
+///
+/// An older version ignores what it does not know, and would write the list again without it:
+/// the secrets of the entries would stay in the store with nothing listing them. So an index
+/// that has something of the kind says that it is of a later format, which 2.0 refuses, and
+/// one that has not can still be used by it.
+const FORMAT_OF_2_0: u32 = 3;
 
 /// The format in which every piece was a complete JSON array of records. It could not hold a
 /// record larger than a piece. Still read; never written.
@@ -63,6 +71,19 @@ pub struct Record {
     /// themselves are in the credential store, each under the key of its [`Version`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Version>,
+    /// The secrets the entry has besides its password. As with the previous passwords, only
+    /// what they are called is here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field>,
+}
+
+/// A secret of an entry besides its password.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    /// What the user calls it.
+    pub name: String,
+    /// The random key under which its value is kept among the secrets.
+    pub id: String,
 }
 
 /// A password that an entry had before its current one.
@@ -88,7 +109,13 @@ impl Record {
             created_at: None,
             changed_at: None,
             history: Vec::new(),
+            fields: Vec::new(),
         }
+    }
+
+    /// Whether it has something that apppass 2.0 does not know, and would lose.
+    fn is_beyond_2_0(&self) -> bool {
+        !self.fields.is_empty()
     }
 
     /// Whether this is a temporary password whose time is up at `now`.
@@ -201,6 +228,16 @@ impl Index {
     /// Takes the deleted entry kept under the key `id` out of the trash.
     pub fn trash_take(&mut self, id: &str) -> Option<Trashed> {
         self.trash.iter().position(|deleted| deleted.id == id).map(|at| self.trash.remove(at))
+    }
+
+    /// The format that says what is needed to understand this index.
+    fn format(&self) -> u32 {
+        let mut records = self.entries.iter().chain(self.trash.iter().map(|deleted| &deleted.record));
+        if records.any(Record::is_beyond_2_0) {
+            FORMAT_VERSION
+        } else {
+            FORMAT_OF_2_0
+        }
     }
 
     fn position(&self, name: &str) -> Result<usize, usize> {
@@ -391,7 +428,7 @@ fn pieces_of(index: &Index, generation: u64) -> AppResult<Vec<String>> {
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
     // Encrypted, when the vault has a master password: the names and the details are as much
     // the user's business as the passwords.
-    Ok(split(&crate::app::lock::sealed_index(&text, FORMAT_VERSION, generation)?, MAX_PIECE_UNITS))
+    Ok(split(&crate::app::lock::sealed_index(&text, index.format(), generation)?, MAX_PIECE_UNITS))
 }
 
 /// Cuts `text` into pieces of at most `max_units` UTF-16 code units, never inside a
@@ -441,7 +478,7 @@ fn save_and_clean(index: &Index, current: Option<Head>) -> AppResult<(Head, bool
         stale += 1;
     }
 
-    let head = Head { version: FORMAT_VERSION, slot, pieces: pieces.len(), generation };
+    let head = Head { version: index.format(), slot, pieces: pieces.len(), generation };
     let text = serde_json::to_string(&head)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
     write(HEAD_KEY, &text)?;
@@ -799,6 +836,35 @@ mod tests {
     }
 
     #[test]
+    fn an_index_that_an_older_version_would_damage_is_written_in_a_format_it_refuses() {
+        // Version 2.0 ignores what it does not know and would write the list again without
+        // it: the secrets would stay in the store with nothing listing them.
+        let version = || serde_json::from_str::<Head>(&raw_get(META_SERVICE, "index").unwrap()).unwrap().version;
+        memory::fresh();
+        store_all(&[record("gmail", Kind::Auto)]);
+        assert_eq!(version(), 3, "without anything new it is still read by 2.0");
+
+        update(|index| {
+            let mut gmail = index.get("gmail").unwrap().clone();
+            gmail.fields.push(Field { name: "pin".into(), id: "an-id".into() });
+            index.upsert(gmail);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(version(), 4);
+        assert_eq!(load().unwrap().get("gmail").unwrap().fields.len(), 1);
+
+        // Also when the entry that has them is in the trash.
+        update(|index| {
+            let record = index.remove("gmail").unwrap();
+            index.trash_add(Trashed { id: "x".into(), deleted_at: 1, record });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(version(), 4);
+    }
+
+    #[test]
     fn an_index_written_by_a_newer_version_is_refused_and_left_alone() {
         memory::fresh();
         let newer = r#"{"version":99,"slot":"a","pieces":0,"generation":1}"#;
@@ -880,7 +946,7 @@ mod tests {
         store_all(&many_records(2));
 
         let head = raw_get(META_SERVICE, "index").unwrap();
-        assert!(head.contains(&format!(r#""version":{FORMAT_VERSION}"#)), "{head}");
+        assert!(head.contains(&format!(r#""version":{FORMAT_OF_2_0}"#)), "{head}");
     }
 
     #[test]
@@ -899,7 +965,7 @@ mod tests {
         assert_eq!(names_of(&load().unwrap()), ["alpha", "beta", "gamma"]);
         let head = raw_get(META_SERVICE, "index").unwrap();
         assert!(
-            head.contains(&format!(r#""version":{FORMAT_VERSION}"#)) && head.contains(r#""generation":8"#),
+            head.contains(&format!(r#""version":{FORMAT_OF_2_0}"#)) && head.contains(r#""generation":8"#),
             "{head}"
         );
     }

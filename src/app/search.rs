@@ -2,7 +2,8 @@
 //!
 //! The same rule serves `apppass --list TEXT` and the search of the interactive interface:
 //! an entry is found when every word of the text appears somewhere in its name, user name,
-//! address, tags or notes, whatever the case of the letters.
+//! address, tags or notes, or in what its secrets are called, whatever the case of the
+//! letters.
 
 use crate::app::index::Record;
 
@@ -12,6 +13,7 @@ pub fn matches(record: &Record, text: &str) -> bool {
     let haystack = [record.name.as_str(), details.username.as_str(), details.url.as_str(), details.notes.as_str()]
         .into_iter()
         .chain(details.tags.iter().map(String::as_str))
+        .chain(record.fields.iter().map(|field| field.name.as_str()))
         .map(str::to_lowercase)
         .collect::<Vec<_>>();
     text.split_whitespace().map(str::to_lowercase).all(|word| haystack.iter().any(|field| field.contains(&word)))

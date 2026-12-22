@@ -85,6 +85,7 @@ fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>, detai
                 None if read_secret(name)?.is_some() => return Err(AppError::Unlisted(name.to_string())),
                 None => {}
             }
+            make_way(index, name)?;
             let at = now();
             index.upsert(Record {
                 expires_at,
@@ -358,6 +359,7 @@ pub fn rename_and_replace(old: &str, new: &str, password: &str, kind: Kind) -> A
                 None if read_secret(new)?.is_some() => return Err(AppError::Unlisted(new.to_string())),
                 _ => {}
             }
+            make_way(index, new)?;
             *retired.borrow_mut() = retire_current(&mut moved, old, password)?;
             index.remove(old);
             index.upsert(Record { name: new.to_string(), kind, expires_at: None, changed_at: Some(now()), ..moved });
@@ -432,6 +434,9 @@ fn put(name: &str, password: &str, kind: Kind, expires_at: Option<u64>) -> AppRe
             let at = now();
             // An entry that is still alive keeps what was recorded about it.
             let kept = index.get(name).filter(|existing| !existing.is_expired(at)).cloned();
+            if kept.is_none() {
+                make_way(index, name)?;
+            }
             let mut record = kept.unwrap_or_else(|| Record { created_at: Some(at), ..Record::new(name, kind) });
             if expires_at.is_none() {
                 *retired.borrow_mut() = retire_current(&mut record, name, password)?;
@@ -456,7 +461,7 @@ pub fn record_for(name: &str) -> AppResult<Record> {
 }
 
 /// The record of `name` in `index`, if it is listed and alive.
-fn listed(index: &index::Index, name: &str) -> AppResult<Record> {
+pub fn listed(index: &index::Index, name: &str) -> AppResult<Record> {
     match index.get(name) {
         Some(record) if !record.is_expired(now()) => Ok(record.clone()),
         Some(_) => Err(AppError::NotFound(name.to_string())),
@@ -511,10 +516,11 @@ pub fn get_from_keyring(name: &str) -> AppResult<String> {
 /// [`AppError::NotFound`] if the vault has neither a password nor a record for `name`.
 pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     let (had_password, had_record) = index::update(|index| {
-        // Its previous passwords go first, while the record still lists them: if one cannot
-        // be removed, the deletion fails with everything still listed and can be tried again.
-        for version in index.get(name).iter().flat_map(|record| &record.history) {
-            delete_previous(&version.id)?;
+        // Its previous passwords and its other secrets go first, while the record still lists
+        // them: if one cannot be removed, the deletion fails with everything still listed and
+        // can be tried again.
+        if let Some(record) = index.get(name) {
+            delete_what_goes_with(record)?;
         }
         let had_password = match secret(name)?.delete_credential() {
             Ok(()) => true,
@@ -529,6 +535,25 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
     } else {
         Err(AppError::NotFound(name.to_string()))
     }
+}
+
+/// The keys under which everything that `record` lists besides its password is stored.
+fn ids_that_go_with(record: &Record) -> impl Iterator<Item = &str> {
+    let previous = record.history.iter().map(|version| version.id.as_str());
+    previous.chain(record.fields.iter().map(|field| field.id.as_str()))
+}
+
+/// Removes from the credential store everything that `record` lists besides its password.
+fn delete_what_goes_with(record: &Record) -> AppResult<()> {
+    record.history.iter().try_for_each(|version| delete_previous(&version.id))?;
+    record.fields.iter().try_for_each(|field| crate::app::fields::delete_value(&field.id))
+}
+
+/// Removes what goes with the entry that `name` has, if it has one, because another is about to
+/// take its place in the index: a temporary one, or one whose time is up. Its password is
+/// written over; the rest would stay in the store with nothing listing it.
+fn make_way(index: &index::Index, name: &str) -> AppResult<()> {
+    index.get(name).map_or(Ok(()), delete_what_goes_with)
 }
 
 /// How long a deleted entry stays in the trash before it is destroyed, in seconds (30 days),
@@ -661,6 +686,7 @@ fn restore_the_one(wanted: impl Fn(&Trashed) -> bool, described: &str) -> AppRes
             Err(error) => return Err(AppError::Store(error)),
         };
 
+        make_way(vault.index(), name)?;
         vault.save(|index| index.upsert(deleted.record.clone()))?;
         if let Err(error) = write_secret(name, &password) {
             let _ = vault.save(|index| drop(index.remove(name)));
@@ -704,12 +730,13 @@ fn destroy_trashed(doomed: impl Fn(&Trashed) -> bool) -> AppResult<usize> {
     index::transaction(|vault| {
         let mut destroyed = Vec::new();
         let mut failure = None;
+        // An entry that was restored can still have its copy here, if the copy could not be
+        // removed then. What goes with it belongs to the entry in use, and is not destroyed.
+        let in_use: std::collections::HashSet<String> =
+            vault.index().records().iter().flat_map(ids_that_go_with).map(String::from).collect();
         for deleted in vault.index().trash().iter().filter(|deleted| doomed(deleted)) {
-            let gone = deleted
-                .record
-                .history
-                .iter()
-                .try_for_each(|version| delete_previous(&version.id))
+            let shared = ids_that_go_with(&deleted.record).any(|id| in_use.contains(id));
+            let gone = if shared { Ok(()) } else { delete_what_goes_with(&deleted.record) }
                 .and_then(|()| delete_trashed(&deleted.id));
             match gone {
                 Ok(()) => destroyed.push(deleted.id.clone()),
@@ -783,6 +810,11 @@ pub enum Health {
     /// As [`Health::Missing`], but the entry still has this many previous passwords, so
     /// `roll_back` can bring it back.
     Recoverable(usize),
+    /// As [`Health::Missing`], but the entry still has this many secrets of its own, which
+    /// would be lost with it.
+    KeepsSecrets(usize),
+    /// The password is there, and the secrets with these names are not.
+    LostSecrets(Vec<String>),
     /// The store could not be read, so nothing is known about this entry.
     Unreadable(AppError),
 }
@@ -796,8 +828,9 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
                 Ok(Some(password)) if crate::app::passphrase::is_from_the_old_generator(&password) => Health::Weak(
                     "made by the old memorizable generator, which had only 5,696 possible values".to_string(),
                 ),
-                Ok(Some(_)) => Health::Ok,
+                Ok(Some(_)) => check_secrets(&record),
                 Ok(None) if !record.history.is_empty() => Health::Recoverable(record.history.len()),
+                Ok(None) if !record.fields.is_empty() => Health::KeepsSecrets(record.fields.len()),
                 Ok(None) => Health::Missing,
                 Err(error) => Health::Unreadable(error),
             };
@@ -806,11 +839,28 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
         .collect())
 }
 
+/// Whether every secret that `record` lists besides its password is in the store.
+fn check_secrets(record: &Record) -> Health {
+    let mut lost = Vec::new();
+    for field in &record.fields {
+        match crate::app::fields::read_value(&field.id) {
+            Ok(Some(_)) => {}
+            Ok(None) => lost.push(field.name.clone()),
+            Err(error) => return Health::Unreadable(error),
+        }
+    }
+    if lost.is_empty() {
+        Health::Ok
+    } else {
+        Health::LostSecrets(lost)
+    }
+}
+
 /// Removes from the index the applications whose password is confirmed to be absent, and
 /// returns their names. Entries that merely could not be read are left untouched, and so are
-/// those that still have previous passwords ([`Health::Recoverable`]): removing the record
-/// would leave those passwords in the store with nothing listing them, and they are also
-/// what can bring the entry back.
+/// those that still have previous passwords ([`Health::Recoverable`]) or other secrets
+/// ([`Health::KeepsSecrets`]): removing the record would leave those in the store with
+/// nothing listing them, and the previous passwords are also what can bring the entry back.
 pub fn repair() -> AppResult<Vec<String>> {
     let missing: Vec<String> =
         diagnose()?.into_iter().filter(|(_, health)| matches!(health, Health::Missing)).map(|(name, _)| name).collect();

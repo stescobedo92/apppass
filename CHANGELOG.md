@@ -14,6 +14,9 @@
 - `apppass unlock --for 15m` keeps a vault with a master password unlocked for a while, so that it
   is not asked for in every command, and `apppass lock` ends it. The key stays in the memory of a
   background process.
+- An entry can keep other secrets besides its password: `apppass edit bank --secret pin` and
+  `apppass get bank --field pin`. Their names are shown and their values are not, and they are
+  encrypted, trashed, restored and exported with the entry.
 
 ## 2.0.0 (2026-12-21)
 

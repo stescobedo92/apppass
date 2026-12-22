@@ -106,7 +106,7 @@ const ALIASES: [Alias; 18] = [
         about: "Get a password: copied to the clipboard at a terminal, printed when the output is captured",
         option: "get",
         subject: AN_APPLICATION,
-        takes: &["previous", "show", "clipboard-timeout"],
+        takes: &["field", "previous", "show", "clipboard-timeout"],
         variants: &[],
     },
     Alias {
@@ -133,7 +133,7 @@ const ALIASES: [Alias; 18] = [
         about: "Change what is recorded about an application, without touching its password",
         option: "edit",
         subject: AN_APPLICATION,
-        takes: &["username", "url", "notes", "tags"],
+        takes: &["username", "url", "notes", "tags", "secret", "remove-secret"],
         variants: &[],
     },
     Alias {
@@ -484,6 +484,8 @@ mod tests {
             (vec!["add", "gmail", "--temporary", "--ttl", "60"], vec!["--temporary=gmail", "--ttl=60"]),
             (vec!["add", "gmail", "--custom"], vec!["--app-custom=gmail"]),
             (vec!["update", "gmail", "--custom"], vec!["--update-custom=gmail"]),
+            (vec!["get", "bank", "--field", "pin"], vec!["--get=bank", "--field=pin"]),
+            (vec!["edit", "bank", "--secret", "pin"], vec!["--edit=bank", "--secret=pin"]),
             (vec!["list"], vec!["--list"]),
             (vec!["ls", "work"], vec!["--list=work"]),
             (vec!["rm", "gmail", "--yes"], vec!["--delete=gmail", "--yes"]),

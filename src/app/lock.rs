@@ -69,7 +69,7 @@ use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{self, Record};
 use crate::app::seal::{self, Cost, Key, KEY_BYTES, SALT_BYTES};
-use crate::app::{store, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE, TRASH_SERVICE};
+use crate::app::{store, FIELDS_SERVICE, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE, TRASH_SERVICE};
 use keyring::Error as KeyringError;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -748,6 +748,11 @@ pub fn previous_context(id: &str) -> String {
     format!("{HISTORY_SERVICE}\n{id}")
 }
 
+/// Where a secret of an entry that is not its password is stored.
+pub fn field_context(id: &str) -> String {
+    format!("{FIELDS_SERVICE}\n{id}")
+}
+
 /// Where the password of a deleted entry is stored.
 pub fn trashed_context(id: &str) -> String {
     format!("{TRASH_SERVICE}\n{id}")
@@ -765,15 +770,23 @@ struct Stored {
 }
 
 /// Every value of the vault besides the list: the passwords in use, the previous ones, the
-/// ones in the trash and the settings.
+/// ones in the trash, the other secrets of the entries and the settings.
 fn values_of(index: &index::Index) -> Vec<Stored> {
-    fn previous(record: &Record) -> impl Iterator<Item = Stored> + '_ {
-        record.history.iter().map(|version| Stored {
+    // What goes with an entry wherever the entry is, in use or in the trash.
+    fn kept_with(record: &Record) -> impl Iterator<Item = Stored> + '_ {
+        let previous = record.history.iter().map(|version| Stored {
             service: HISTORY_SERVICE,
             user: version.id.clone(),
             context: previous_context(&version.id),
             what: format!("a previous password of '{}'", printable(&record.name)),
-        })
+        });
+        let fields = record.fields.iter().map(|field| Stored {
+            service: FIELDS_SERVICE,
+            user: field.id.clone(),
+            context: field_context(&field.id),
+            what: format!("the secret '{}' of '{}'", printable(&field.name), printable(&record.name)),
+        });
+        previous.chain(fields)
     }
     let mut values = Vec::new();
     for record in index.records() {
@@ -783,7 +796,7 @@ fn values_of(index: &index::Index) -> Vec<Stored> {
             context: secret_context(&record.name),
             what: format!("the password of '{}'", printable(&record.name)),
         });
-        values.extend(previous(record));
+        values.extend(kept_with(record));
     }
     for deleted in index.trash() {
         values.push(Stored {
@@ -792,7 +805,7 @@ fn values_of(index: &index::Index) -> Vec<Stored> {
             context: trashed_context(&deleted.id),
             what: format!("the password of '{}', which is in the trash", printable(&deleted.record.name)),
         });
-        values.extend(previous(&deleted.record));
+        values.extend(kept_with(&deleted.record));
     }
     for key in crate::app::settings::Setting::stored_keys() {
         values.push(Stored {

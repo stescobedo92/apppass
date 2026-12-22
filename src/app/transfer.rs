@@ -37,12 +37,18 @@ use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::foreign::{self, Columns};
 use crate::app::index::Kind;
-use crate::app::{envelope, keyring, names, seal};
+use crate::app::index::Record;
+use crate::app::{envelope, fields, keyring, names, seal};
 use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 /// First row of a file in the current format.
 pub const HEADER: [&str; 6] = ["application", "password", "username", "url", "notes", "tags"];
+
+/// Columns that come after those of [`HEADER`], only in a file that has something in them: a
+/// vault that does not use them is exported as before, and read by any version.
+const SECRETS: &str = "secrets";
+const EXTRA: [&str; 1] = [SECRETS];
 
 /// First row of a file written before entries had details.
 const HEADER_WITHOUT_DETAILS: [&str; 2] = ["application", "password"];
@@ -82,6 +88,8 @@ struct Row {
     /// What the file says about the application. A cell that is empty, or a column the file
     /// does not have, leaves that detail as it is.
     details: DetailsChange,
+    /// The secrets it has besides its password, with their names.
+    secrets: Vec<(String, Zeroizing<String>)>,
     /// Whether the vault already has a password under this name.
     exists: bool,
 }
@@ -167,7 +175,8 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         seal::check_new_password("passphrase", passphrase)?;
     }
     let mut summary = ExportSummary::default();
-    let mut rows: Vec<[String; 6]> = Vec::new();
+    // What goes in the columns of `HEADER`, and in those of `EXTRA`.
+    let mut rows: Vec<([String; 6], [String; EXTRA.len()])> = Vec::new();
     let mut without_password: Vec<String> = Vec::new();
 
     keyring::purge_expired();
@@ -178,8 +187,12 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         }
         match password {
             Some(password) => {
+                let extra = [secrets_of(&record)?];
                 let details = record.details;
-                rows.push([record.name, password, details.username, details.url, details.notes, details.tags.join(",")])
+                rows.push((
+                    [record.name, password, details.username, details.url, details.notes, details.tags.join(",")],
+                    extra,
+                ))
             }
             None => without_password.push(record.name),
         }
@@ -198,9 +211,12 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
     let mut writer = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(Vec::new());
     let file_error = |error: std::io::Error| AppError::file(path, error);
     let csv_error = |error: csv::Error| AppError::file(path, std::io::Error::other(error));
-    writer.write_record(HEADER).map_err(csv_error)?;
-    for row in &rows {
-        writer.write_record(row.iter().map(|value| protect(value).into_owned())).map_err(csv_error)?;
+    let used: Vec<usize> =
+        (0..EXTRA.len()).filter(|&column| rows.iter().any(|(_, extra)| !extra[column].is_empty())).collect();
+    writer.write_record(HEADER.iter().copied().chain(used.iter().map(|&column| EXTRA[column]))).map_err(csv_error)?;
+    for (row, extra) in &rows {
+        let values = row.iter().chain(used.iter().map(|&column| &extra[column]));
+        writer.write_record(values.map(|value| protect(value).into_owned())).map_err(csv_error)?;
     }
     let content = Zeroizing::new(writer.into_inner().map_err(|error| file_error(error.into_error()))?);
 
@@ -212,6 +228,44 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
     summary.encrypted = passphrase.is_some();
     summary.exported = rows.len();
     Ok(summary)
+}
+
+/// The secrets of an entry besides its password as a cell of the file: a JSON object from
+/// their names to their values, or nothing if it has none.
+fn secrets_of(record: &Record) -> AppResult<String> {
+    let mut values = serde_json::Map::new();
+    for field in &record.fields {
+        let value = fields::read_value(&field.id)?.ok_or_else(|| {
+            AppError::Inconsistent(format!(
+                "nothing was exported: the secret '{}' of '{}' is listed but is not in the credential store. \
+                 Run `apppass --doctor` to see what is missing",
+                printable(&field.name),
+                printable(&record.name)
+            ))
+        })?;
+        values.insert(field.name.clone(), value.into());
+    }
+    Ok(if values.is_empty() { String::new() } else { serde_json::Value::Object(values).to_string() })
+}
+
+/// What [`secrets_of`] wrote, checked. An empty cell has none.
+fn parse_secrets(cell: &str) -> AppResult<Vec<(String, Zeroizing<String>)>> {
+    if cell.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values: std::collections::BTreeMap<String, String> = serde_json::from_str(cell)
+        .map_err(|_| AppError::InvalidInput("its secrets are not a JSON object of texts".to_string()))?;
+    if values.len() > fields::MAX_FIELDS {
+        return Err(AppError::InvalidInput(format!("it has more than {} secrets", fields::MAX_FIELDS)));
+    }
+    values
+        .into_iter()
+        .map(|(name, value)| {
+            let name = fields::valid_name(&name)?;
+            fields::valid_value(&name, &value)?;
+            Ok((name, Zeroizing::new(value)))
+        })
+        .collect()
 }
 
 /// Writes `content` to `path` as a file created by this call, and returns whether the file
@@ -420,9 +474,9 @@ pub fn is_encrypted(path: &str) -> AppResult<bool> {
 
 /// What the first row of a file says about the rest.
 enum Layout {
-    /// Written by apppass: this many columns, in the order of [`HEADER`], with the values
-    /// marked against spreadsheet formulas.
-    Own(usize),
+    /// Written by apppass: this many columns, in the order of [`HEADER`], and then these of
+    /// [`EXTRA`], with the values marked against spreadsheet formulas.
+    Own(usize, Vec<&'static str>),
     /// Written by apppass 1.x: no header, two columns, every value literal.
     Legacy,
     /// Written by another program: the columns are where its header says.
@@ -480,8 +534,26 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         let line = record.position().map_or(number as u64 + 1, |position| line_of(&content, position.byte()));
 
         if number == 0 {
-            if record.iter().eq(HEADER) || record.iter().eq(HEADER_WITHOUT_DETAILS) {
-                layout = Layout::Own(record.len());
+            if record.iter().eq(HEADER_WITHOUT_DETAILS) {
+                layout = Layout::Own(record.len(), Vec::new());
+                continue;
+            }
+            if record.len() >= HEADER.len() && record.iter().take(HEADER.len()).eq(HEADER) {
+                let known: Vec<&'static str> = record
+                    .iter()
+                    .skip(HEADER.len())
+                    .filter_map(|title| EXTRA.into_iter().find(|extra| *extra == title))
+                    .collect();
+                if HEADER.len() + known.len() != record.len() {
+                    // Leaving a column out without a word would lose what it holds.
+                    problems.push(
+                        "it was written by a newer apppass, and has columns that this one does not know; update \
+                         apppass to import it"
+                            .to_string(),
+                    );
+                    break;
+                }
+                layout = Layout::Own(HEADER.len(), known);
                 continue;
             }
             if let Some(columns) = Columns::recognise(record.iter()) {
@@ -499,6 +571,7 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
             }
         }
 
+        let mut secrets = Ok(Vec::new());
         let (name, password, details) = match &layout {
             Layout::Foreign(columns) => {
                 let Some(entry) = columns.entry(record.iter()) else {
@@ -508,15 +581,17 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
                 // Another program's file can repeat a name; apppass cannot.
                 (foreign::tell_apart(&entry.name, &entry.username, &seen), entry.password, entry.details)
             }
-            Layout::Own(_) | Layout::Legacy => {
-                let (columns, marked) = match layout {
-                    Layout::Own(columns) => (columns, true),
-                    _ => (HEADER_WITHOUT_DETAILS.len(), false),
+            Layout::Own(..) | Layout::Legacy => {
+                let none = Vec::new();
+                let (columns, extra, marked) = match &layout {
+                    Layout::Own(columns, extra) => (*columns, extra, true),
+                    _ => (HEADER_WITHOUT_DETAILS.len(), &none, false),
                 };
-                if record.len() != columns {
+                if record.len() != columns + extra.len() {
                     problems.push(format!(
-                        "line {line}: expected {columns} fields ({}), found {}",
-                        HEADER[..columns].join(","),
+                        "line {line}: expected {} fields ({}), found {}",
+                        columns + extra.len(),
+                        [&HEADER[..columns], extra].concat().join(","),
                         record.len()
                     ));
                     continue;
@@ -535,6 +610,10 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
                     notes: detail(4),
                     tags: detail(5).map(|tags| parse_tags(&tags)),
                 };
+                let extra_cell = |title: &str| {
+                    extra.iter().position(|known| *known == title).map_or("", |column| cell(columns + column))
+                };
+                secrets = parse_secrets(extra_cell(SECRETS));
                 (cell(0).to_string(), cell(1).to_string(), details)
             }
         };
@@ -546,8 +625,8 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         } else if !seen.insert(name.clone()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
-            match details.validated() {
-                Ok(details) => rows.push(Row { name, password, details, exists: false }),
+            match details.validated().and_then(|details| Ok((details, secrets?))) {
+                Ok((details, secrets)) => rows.push(Row { name, password, details, secrets, exists: false }),
                 Err(error) => problems.push(format!("line {line}: '{name}': {error}")),
             }
         }
@@ -613,6 +692,10 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict, passphrase: Option<
                 keyring::create_password_with_details(&row.name, &row.password, Kind::Custom, details).map(|()| false)
             }
         };
+        let written = written.and_then(|replaced| {
+            // The ones that the entry had and the file does not say anything about stay.
+            row.secrets.iter().try_for_each(|(field, value)| fields::set(&row.name, field, value)).map(|()| replaced)
+        });
         match written {
             Ok(true) => summary.replaced += 1,
             Ok(false) => summary.created += 1,
@@ -743,6 +826,58 @@ mod tests {
         for (name, password) in dangerous {
             assert_eq!(get_from_keyring(name).unwrap(), password, "{name}");
             assert_eq!(record_of(name).unwrap().unwrap().details, details, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_secrets_of_the_entries_are_exported_and_imported() {
+        memory::fresh();
+        save_password("mail", "mail-password", Kind::Custom).unwrap();
+        save_password("bank", "bank-password", Kind::Custom).unwrap();
+        fields::set("bank", "pin", "=4321").unwrap();
+        fields::set("bank", "recovery codes", "aaaa, \"1111\"\nbbbb").unwrap();
+        let file = TempPath::new("secrets.csv");
+
+        export_passwords(file.as_str(), false, Some("a passphrase")).unwrap();
+        for name in ["mail", "bank"] {
+            delete_from_keyring(name).unwrap();
+        }
+        import_passwords(file.as_str(), OnConflict::Fail, Some("a passphrase")).unwrap();
+
+        assert_eq!(fields::get("bank", "pin").unwrap(), "=4321");
+        assert_eq!(fields::get("bank", "recovery codes").unwrap(), "aaaa, \"1111\"\nbbbb");
+        assert!(record_of("mail").unwrap().unwrap().fields.is_empty());
+    }
+
+    #[test]
+    fn a_backup_that_would_lack_a_secret_is_not_written() {
+        memory::fresh();
+        save_password("bank", "bank-password", Kind::Custom).unwrap();
+        fields::set("bank", "pin", "4321").unwrap();
+        fields::delete_value(&record_of("bank").unwrap().unwrap().fields[0].id).unwrap();
+        let file = TempPath::new("incomplete-secrets.csv");
+
+        assert!(matches!(export_passwords(file.as_str(), false, None), Err(AppError::Inconsistent(_))));
+
+        assert!(!std::path::Path::new(file.as_str()).exists());
+    }
+
+    #[test]
+    fn a_file_with_secrets_or_columns_that_cannot_be_used_is_refused_whole() {
+        for (columns, row) in [
+            ("secrets", "bank,x,,,,,not json"),
+            ("secrets", "bank,x,,,,,\"{\"\"pin\"\":1}\""),
+            ("secrets", "bank,x,,,,,\"{\"\"username\"\":\"\"a\"\"}\""),
+            ("secrets", "bank,x,,,,,\"{\"\"pin\"\":\"\"\"\"}\""),
+            ("something new", "bank,x,,,,,value"),
+        ] {
+            memory::fresh();
+            let file = file_with(&format!("{},{columns}\nmail,ok,,,,,\n{row}\n", HEADER.join(",")));
+
+            let refused = import_passwords(file.as_str(), OnConflict::Fail, None);
+
+            assert!(matches!(refused, Err(AppError::InvalidInput(_))), "{row}: {refused:?}");
+            assert!(names().is_empty(), "{row}: something was imported");
         }
     }
 

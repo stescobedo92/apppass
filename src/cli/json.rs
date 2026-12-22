@@ -29,6 +29,8 @@ pub(super) struct Entry<'a> {
     url: &'a str,
     tags: &'a [String],
     notes: &'a str,
+    /// What its secrets are called: never their values.
+    secrets: Vec<&'a str>,
     created_at: Option<u64>,
     changed_at: Option<u64>,
     expires_at: Option<u64>,
@@ -51,6 +53,7 @@ impl<'a> Entry<'a> {
             url: &record.details.url,
             tags: &record.details.tags,
             notes: &record.details.notes,
+            secrets: record.fields.iter().map(|field| field.name.as_str()).collect(),
             created_at: record.created_at,
             changed_at: record.changed_at,
             expires_at: record.expires_at,
@@ -157,6 +160,12 @@ pub(super) fn report(checked: &[(String, Health)]) -> Report<'_> {
                 Health::Missing => ("missing", "listed, but no password is stored".to_string(), 0),
                 Health::Recoverable(previous) => {
                     ("missing", "no password is stored, but previous passwords are kept".to_string(), *previous)
+                }
+                Health::KeepsSecrets(_) => {
+                    ("missing", "no password is stored, but its other secrets are kept".to_string(), 0)
+                }
+                Health::LostSecrets(names) => {
+                    ("incomplete", format!("listed, but not stored: {}", names.join(", ")), 0)
                 }
                 Health::Unreadable(error) => ("unreadable", error.to_string(), 0),
             };

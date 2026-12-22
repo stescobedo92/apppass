@@ -4,6 +4,7 @@ pub mod details;
 pub mod display;
 pub mod envelope;
 pub mod error;
+pub mod fields;
 pub mod foreign;
 pub mod generator;
 pub mod guard;
@@ -38,6 +39,11 @@ pub const HISTORY_SERVICE: &str = "apppass-history";
 /// are restored or destroyed. As in [`HISTORY_SERVICE`], the user name of each entry is a
 /// random key recorded in the index.
 pub const TRASH_SERVICE: &str = "apppass-trash";
+
+/// Namespace of the credential store that holds the secrets of the entries that are not their
+/// password. As in [`HISTORY_SERVICE`], the user name of each is a random key recorded in the
+/// index.
+pub const FIELDS_SERVICE: &str = "apppass-fields";
 
 /// Namespace of the credential store that holds what apppass records for itself: the list of
 /// applications and the settings. No user-supplied name is ever used here, so an application

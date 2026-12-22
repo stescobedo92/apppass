@@ -441,6 +441,29 @@ an entry and press `e` to edit them.
 
 ---
 
+<a id="other-secrets"></a>
+### 🔐 **Keep Other Secrets With an Entry**
+
+A PIN, an API key or the recovery codes of an account are as secret as its password. Notes are
+not the place for them, since `info` prints them. `--secret` keeps them the way passwords are kept,
+under a name that you choose:
+
+```bash
+$ ./apppass edit bank --secret pin                        # typed at a hidden prompt
+$ ./apppass edit github --secret "recovery codes" < codes.txt
+$ ./apppass get bank --field pin                          # copied, like a password; --show prints it
+$ ./apppass edit bank --remove-secret pin                 # destroys it
+```
+
+`info` and `list --json` say what the secrets of an entry are called and never what they are. They
+go to the trash and come back with the entry, and they are part of an export, in a column called
+`secrets`. Replacing one does not keep the one before: only passwords have a history. An entry can
+have up to 20.
+
+`--field` also reads what is recorded as `username`, `url` or `notes`, which is handy in a script.
+
+---
+
 ### ❌ **Delete a Password**
 
 Delete an application. You are asked first, and it goes to the trash instead of being destroyed:
@@ -553,7 +576,8 @@ What to expect from an export:
 - **It round-trips exactly.** The file is standard CSV (RFC 4180) with the header
   `application,password,username,url,notes,tags`; commas, quotes, spaces and line breaks are
   preserved. Values that a spreadsheet would run as a formula are written with a leading
-  apostrophe, which `--import` removes again.
+  apostrophe, which `--import` removes again. A column called `secrets` follows if some entry has
+  [other secrets](#other-secrets); apppass 2.0 does not know it.
 - Temporary passwords are left out.
 
 ---
@@ -720,7 +744,7 @@ What it means in practice:
   `--master-password status` do not ask. `--config` and `--generate` do: the settings are part
   of what is protected, so that nobody else can turn the auto-lock off or make your next
   generated password a short one.
-- **What is encrypted**: passwords, previous passwords, what is in the trash, what is recorded
+- **What is encrypted**: passwords, previous passwords, other secrets, what is in the trash, what is recorded
   about each entry (user name, address, notes, tags, dates) and the settings.
 - **What is not: the names.** Each password is an entry of the credential store labelled with the
   name of its application, as it always was. Whatever can list the store sees those labels, and
@@ -907,7 +931,8 @@ what it does not, is the difference between using it well and trusting it with t
 | Linux | The Secret Service (GNOME Keyring, KWallet, KeePassXC…) | Your login password; unlocked while you are logged in |
 
 Each password is one entry under the service `apppass`, named after the application. Previous
-passwords and deleted entries are under `apppass-history` and `apppass-trash`, and
+passwords, deleted entries and other secrets are under `apppass-history`, `apppass-trash` and
+`apppass-fields`, and
 `apppass-meta` holds the list of applications with what is recorded about each, and your settings.
 A [separate vault](#separate-vaults) called `work` uses the same names followed by `@work`.
 Nothing is written anywhere else: there is no database file, no configuration file and no log.

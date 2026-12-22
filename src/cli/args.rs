@@ -323,6 +323,32 @@ pub fn command() -> Command {
                 .help("Change what is recorded about an application (--username, --url, --notes, --tags) without touching its password"),
         )
         .arg(
+            Arg::new("secret")
+                .long("secret")
+                .action(ArgAction::Set)
+                .value_name("NAME")
+                .requires("edit")
+                .conflicts_with("remove-secret")
+                .help("With --edit: keep another secret of the application under NAME (a PIN, an API key, recovery codes), typed at a hidden prompt or read from standard input"),
+        )
+        .arg(
+            Arg::new("remove-secret")
+                .long("remove-secret")
+                .action(ArgAction::Set)
+                .value_name("NAME")
+                .requires("edit")
+                .help("With --edit: destroy the secret called NAME"),
+        )
+        .arg(
+            Arg::new("field")
+                .long("field")
+                .action(ArgAction::Set)
+                .value_name("NAME")
+                .requires("get")
+                .conflicts_with("previous")
+                .help("With --get: get the secret called NAME instead of the password, or what is recorded as username, url or notes"),
+        )
+        .arg(
             Arg::new("info")
                 .long("info")
                 .action(ArgAction::Set)

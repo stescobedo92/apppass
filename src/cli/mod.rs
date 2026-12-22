@@ -9,6 +9,7 @@ mod output;
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
+use crate::app::fields;
 use crate::app::generator::Recipe;
 use crate::app::index::Kind;
 use crate::app::keyring::{
@@ -31,7 +32,7 @@ use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
     describe_kind, describe_record, describe_time, describe_trash, export_warning, read_master_password,
-    read_new_password, read_passphrase, strength, Delivery,
+    read_new_password, read_passphrase, read_secret, strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -234,9 +235,12 @@ fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
 
     let targets = DETAIL_TARGETS.iter().filter(|id| arguments.get_one::<String>(id).is_some()).count();
     let problem = match (change.is_empty(), targets) {
+        (true, _) if ["secret", "remove-secret"].iter().any(|id| arguments.get_one::<String>(id).is_some()) => {
+            return Ok(change)
+        }
         (true, _) if arguments.get_one::<String>("edit").is_some() => {
             "--edit needs something to change: add --username, --url, --notes or --tags \
-             (an empty value clears what was recorded)"
+             (an empty value clears what was recorded), or --secret"
         }
         (true, _) | (false, 1) => return Ok(change),
         (false, 0) => {
@@ -686,7 +690,7 @@ fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
         return Ok(());
     }
 
-    let (mut missing, mut unreadable, mut weak, mut recoverable) = (0, 0, 0, 0);
+    let (mut missing, mut unreadable, mut weak, mut recoverable, mut incomplete) = (0, 0, 0, 0, 0);
     for (name, health) in &report {
         match health {
             Health::Ok => println!("  ok          {}", printable(name)),
@@ -709,6 +713,25 @@ fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
                     if *previous == 1 { "password is" } else { "passwords are" }
                 );
             }
+            Health::KeepsSecrets(secrets) => {
+                missing += 1;
+                recoverable += 1;
+                println!(
+                    "  missing     {}  (no password is stored, but it still has {} {})",
+                    printable(name),
+                    secrets,
+                    if *secrets == 1 { "secret" } else { "secrets" }
+                );
+            }
+            Health::LostSecrets(names) => {
+                incomplete += 1;
+                println!(
+                    "  incomplete  {}  (listed, but not stored: {}; `apppass edit NAME --remove-secret SECRET` \
+                     removes one from the list)",
+                    printable(name),
+                    names.iter().map(|name| printable(name)).collect::<Vec<_>>().join(", ")
+                );
+            }
             Health::Unreadable(error) => {
                 unreadable += 1;
                 println!("  unreadable  {}  ({})", printable(name), error);
@@ -718,7 +741,7 @@ fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
     println!(
         "{} applications: {} ok, {} weak, {} missing, {} unreadable.",
         report.len(),
-        report.len() - weak - missing - unreadable,
+        report.len() - weak - missing - unreadable - incomplete,
         weak,
         missing,
         unreadable
@@ -730,11 +753,15 @@ fn run_doctor(repair_requested: bool, as_json: bool) -> AppResult<()> {
         println!("Run `apppass --doctor --repair` to remove from the list the ones that nothing can bring back.");
     }
     if recoverable > 0 {
-        println!("An entry with previous passwords is never removed by --repair: roll it back, or delete it.");
+        println!(
+            "An entry with previous passwords or other secrets is never removed by --repair: roll it back, or \
+             delete it."
+        );
     }
-    if weak + missing + unreadable > 0 {
+    if weak + missing + unreadable + incomplete > 0 {
+        let incomplete = if incomplete > 0 { format!(", {incomplete} incomplete") } else { String::new() };
         return Err(AppError::Inconsistent(format!(
-            "the vault needs attention: {weak} weak, {missing} missing, {unreadable} unreadable"
+            "the vault needs attention: {weak} weak, {missing} missing, {unreadable} unreadable{incomplete}"
         )));
     }
     Ok(())
@@ -807,8 +834,22 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("edit") {
-        change_details(name, details.clone())?;
-        println!("What is recorded about '{}' was updated.", printable(name));
+        if !details.is_empty() {
+            change_details(name, details.clone())?;
+            println!("What is recorded about '{}' was updated.", printable(name));
+        }
+        if let Some(field) = apppass.get_one::<String>("secret") {
+            let field = fields::valid_name(field)?;
+            // Said before anything is typed.
+            record_for(name)?;
+            let value = read_secret(&format!("Secret '{}' of '{}'", printable(&field), printable(name)))?;
+            fields::set(name, &field, &value)?;
+            println!("The secret '{}' of '{}' was saved.", printable(&field), printable(name));
+        }
+        if let Some(field) = apppass.get_one::<String>("remove-secret") {
+            fields::remove(name, field)?;
+            println!("The secret '{}' of '{}' was destroyed.", printable(field), printable(name));
+        }
     }
 
     if let Some(name) = apppass.get_one::<String>("info") {
@@ -834,11 +875,16 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(name) = apppass.get_one::<String>("get") {
-        let password = match previous {
-            Some(number) => previous_password(name, number)?,
-            None => get_password_for_specify_app(name)?,
-        };
-        delivery.requested(name, &password)?;
+        if let Some(field) = apppass.get_one::<String>("field") {
+            let value = zeroize::Zeroizing::new(fields::get(name, field)?);
+            delivery.asked_for(&format!("'{field}'"), name, &value)?;
+        } else {
+            let password = match previous {
+                Some(number) => previous_password(name, number)?,
+                None => get_password_for_specify_app(name)?,
+            };
+            delivery.requested(name, &password)?;
+        }
     }
 
     if let Some(name) = apppass.get_one::<String>("history") {

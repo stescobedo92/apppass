@@ -3375,3 +3375,31 @@ fn a_session_is_of_one_vault() {
     assert_eq!(sandbox.run(&["--vault", "two", "list"]).status.code(), Some(7));
     assert!(sandbox.run(&["--vault", "one", "lock"]).status.success());
 }
+
+// ---------------------------------------------------------------------------------------
+// Secrets of an entry besides its password.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_entry_keeps_other_secrets_that_are_never_shown_unless_asked_for() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "bank", "--username", "me@example.com"]).status.success());
+
+    let saved = sandbox.run_with_input(&["edit", "bank", "--secret", "pin"], "4321\n");
+    assert!(saved.status.success(), "stderr={}", stderr_of(&saved));
+    let codes = sandbox.run_with_input(&["edit", "bank", "--secret", "recovery codes"], "aaaa-1111\r\nbbbb-2222\r\n");
+    assert!(codes.status.success(), "stderr={}", stderr_of(&codes));
+
+    assert_eq!(sandbox.stdout(&["get", "bank", "--field", "pin"]), "4321\n");
+    assert_eq!(sandbox.stdout(&["get", "bank", "--field", "recovery codes"]), "aaaa-1111\nbbbb-2222\n");
+    assert_eq!(sandbox.stdout(&["get", "bank", "--field", "username"]), "me@example.com\n");
+    for shown in [sandbox.stdout(&["info", "bank"]), sandbox.stdout(&["info", "bank", "--json"])] {
+        assert!(shown.contains("pin") && !shown.contains("4321"), "{shown}");
+    }
+    assert!(!sandbox.stdout(&["list", "--show"]).contains("4321"));
+
+    assert_eq!(sandbox.run(&["get", "bank", "--field", "nothing"]).status.code(), Some(5));
+    assert!(sandbox.run(&["edit", "bank", "--remove-secret", "pin"]).status.success());
+    assert_eq!(sandbox.run(&["get", "bank", "--field", "pin"]).status.code(), Some(5));
+    assert!(sandbox.run(&["doctor"]).status.success());
+}

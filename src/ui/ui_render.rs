@@ -572,6 +572,10 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
     }
     let date = |seconds: Option<u64>| seconds.map_or("unknown".to_string(), date_utc);
     lines.push(format!("Created: {}   Password changed: {}   (UTC)", date(record.created_at), date(record.changed_at)));
+    if !record.fields.is_empty() {
+        let names: Vec<&str> = record.fields.iter().map(|field| field.name.as_str()).collect();
+        lines.push(format!("Secrets:   {}   (apppass get NAME --field SECRET)", names.join(", ")));
+    }
     if !record.history.is_empty() {
         lines.push(format!("Previous passwords: {}   (h: open the history)", record.history.len()));
     }
