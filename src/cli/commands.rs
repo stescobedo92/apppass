@@ -68,6 +68,7 @@ const ALIASES: [Alias; 19] = [
             "url",
             "notes",
             "tags",
+            "rotate-every",
             "show",
             "clipboard-timeout",
         ],
@@ -124,7 +125,7 @@ const ALIASES: [Alias; 19] = [
         about: "List the applications, or only those with TEXT in what is recorded about them",
         option: "list",
         subject: Subject::Optional("TEXT", "What to look for in names, user names, addresses, tags and notes"),
-        takes: &["show", "json"],
+        takes: &["due", "show", "json"],
         variants: &[],
     },
     Alias {
@@ -142,7 +143,7 @@ const ALIASES: [Alias; 19] = [
         about: "Change what is recorded about an application, without touching its password",
         option: "edit",
         subject: AN_APPLICATION,
-        takes: &["username", "url", "notes", "tags", "secret", "remove-secret", "totp", "remove-totp"],
+        takes: &["username", "url", "notes", "tags", "rotate-every", "secret", "remove-secret", "totp", "remove-totp"],
         variants: &[],
     },
     Alias {
@@ -161,6 +162,7 @@ const ALIASES: [Alias; 19] = [
             "url",
             "notes",
             "tags",
+            "rotate-every",
             "show",
             "clipboard-timeout",
         ],
@@ -386,10 +388,10 @@ impl Alias {
             match *id {
                 "words" => arg = arg.requires("memorizable"),
                 "ttl" => arg = arg.requires("temporary"),
-                // As an option it requires `--doctor`, which here is the command itself.
-                "repair" => {
+                // As options they require `--doctor` and `--list`, which here are the command.
+                "repair" | "due" => {
                     let help = arg.get_help().cloned().unwrap_or_default();
-                    arg = Arg::new("repair").long("repair").action(ArgAction::SetTrue).help(help);
+                    arg = Arg::new(*id).long(*id).action(ArgAction::SetTrue).help(help);
                 }
                 _ => {}
             }
@@ -495,6 +497,8 @@ mod tests {
             (vec!["update", "gmail", "--custom"], vec!["--update-custom=gmail"]),
             (vec!["get", "bank", "--field", "pin"], vec!["--get=bank", "--field=pin"]),
             (vec!["edit", "bank", "--secret", "pin"], vec!["--edit=bank", "--secret=pin"]),
+            (vec!["add", "bank", "--rotate-every", "90d"], vec!["--app=bank", "--rotate-every=90d"]),
+            (vec!["list", "--due"], vec!["--list", "--due"]),
             (vec!["list"], vec!["--list"]),
             (vec!["ls", "work"], vec!["--list=work"]),
             (vec!["rm", "gmail", "--yes"], vec!["--delete=gmail", "--yes"]),

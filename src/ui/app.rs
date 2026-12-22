@@ -553,6 +553,10 @@ impl App {
                 if !record.details.tags.is_empty() {
                     summary.push_str(&format!("  [{}]", record.details.tags.join(", ")));
                 }
+                let due = crate::app::rotation::due(record, crate::app::keyring::now());
+                if let Some(due) = due.filter(|due| due.is_now()) {
+                    summary.push_str(&format!("  ({})", due.describe()));
+                }
                 PasswordEntry {
                     password_type: kind_label(record.kind).to_string(),
                     app_name: record.name.clone(),
@@ -1288,6 +1292,8 @@ impl App {
                     url: Some(url.value.clone()),
                     notes: Some(notes.value.clone()),
                     tags: Some(parse_tags(&tags.value)),
+                    // Not in the form: it stays as it is.
+                    rotate_every: None,
                 };
                 match change_details(&name, change) {
                     Ok(record) => {
@@ -2489,6 +2495,7 @@ mod tests {
             url: "https://mail.example.com".into(),
             notes: "first line\nsecond line".into(),
             tags: vec!["mail".into()],
+            rotate_every: None,
         };
         crate::app::keyring::create_password_with_details("gmail", "s3cret-password", Kind::Custom, details).unwrap();
         let mut app = App::new();

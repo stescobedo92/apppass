@@ -119,7 +119,7 @@ impl Record {
 
     /// Whether it has something that apppass 2.0 does not know, and would lose.
     fn is_beyond_2_0(&self) -> bool {
-        !self.fields.is_empty() || self.totp.is_some()
+        !self.fields.is_empty() || self.totp.is_some() || self.details.rotate_every.is_some()
     }
 
     /// Whether this is a temporary password whose time is up at `now`.

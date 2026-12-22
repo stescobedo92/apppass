@@ -120,6 +120,7 @@ impl Columns {
             url: recorded(url),
             notes: recorded(tidy_notes(cell(self.notes))),
             tags: Some(tags).filter(|tags| !tags.is_empty()),
+            rotate_every: None,
         };
         Some(Entry {
             name,

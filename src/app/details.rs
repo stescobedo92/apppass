@@ -35,12 +35,19 @@ pub struct Details {
     /// Labels to find the entry by, in the order they were given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// How often the password should be changed, in days (see [`crate::app::rotation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_every: Option<u32>,
 }
 
 impl Details {
     /// Whether nothing was recorded.
     pub fn is_empty(&self) -> bool {
-        self.username.is_empty() && self.url.is_empty() && self.notes.is_empty() && self.tags.is_empty()
+        self.username.is_empty()
+            && self.url.is_empty()
+            && self.notes.is_empty()
+            && self.tags.is_empty()
+            && self.rotate_every.is_none()
     }
 
     /// The same details, tidied and checked as [`DetailsChange::validated`] does.
@@ -50,6 +57,7 @@ impl Details {
             url: Some(self.url),
             notes: Some(self.notes),
             tags: Some(self.tags),
+            rotate_every: Some(self.rotate_every),
         };
         Ok(all.validated()?.into_details())
     }
@@ -63,12 +71,18 @@ pub struct DetailsChange {
     pub url: Option<String>,
     pub notes: Option<String>,
     pub tags: Option<Vec<String>>,
+    /// `Some(None)` removes the reminder.
+    pub rotate_every: Option<Option<u32>>,
 }
 
 impl DetailsChange {
     /// Whether the change leaves every field as it is.
     pub fn is_empty(&self) -> bool {
-        self.username.is_none() && self.url.is_none() && self.notes.is_none() && self.tags.is_none()
+        self.username.is_none()
+            && self.url.is_none()
+            && self.notes.is_none()
+            && self.tags.is_none()
+            && self.rotate_every.is_none()
     }
 
     /// The same change with every value tidied (surrounding white space removed, line breaks
@@ -84,6 +98,7 @@ impl DetailsChange {
             url: self.url.map(|value| single_line("address", &value, MAX_URL_CHARS)).transpose()?,
             notes: self.notes.map(|value| notes(&value)).transpose()?,
             tags: self.tags.map(tags).transpose()?,
+            rotate_every: self.rotate_every,
         })
     }
 
@@ -100,6 +115,9 @@ impl DetailsChange {
         }
         if let Some(tags) = &self.tags {
             details.tags.clone_from(tags);
+        }
+        if let Some(rotate_every) = self.rotate_every {
+            details.rotate_every = rotate_every;
         }
     }
 
@@ -205,6 +223,7 @@ mod tests {
             url: Some(" https://example.com/login\t".into()),
             notes: Some("\n first line \r\nsecond line\n\n".into()),
             tags: Some(vec![" work ".into(), "mail".into()]),
+            rotate_every: None,
         }
         .validated()
         .unwrap();
@@ -253,6 +272,7 @@ mod tests {
             url: Some(long(MAX_URL_CHARS)),
             notes: Some(long(MAX_NOTES_CHARS)),
             tags: Some((0..MAX_TAGS).map(|n| format!("t{n}")).collect()),
+            rotate_every: None,
         };
         assert!(at_the_limit.validated().is_ok());
     }

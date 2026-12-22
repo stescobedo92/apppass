@@ -38,6 +38,7 @@ use crate::app::error::{AppError, AppResult};
 use crate::app::foreign::{self, Columns};
 use crate::app::index::Kind;
 use crate::app::index::Record;
+use crate::app::rotation::parse_interval;
 use crate::app::{envelope, fields, keyring, names, seal, totp};
 use std::collections::HashSet;
 use zeroize::Zeroizing;
@@ -49,7 +50,8 @@ pub const HEADER: [&str; 6] = ["application", "password", "username", "url", "no
 /// vault that does not use them is exported as before, and read by any version.
 const SECRETS: &str = "secrets";
 const TOTP: &str = "totp";
-const EXTRA: [&str; 2] = [SECRETS, TOTP];
+const ROTATE_EVERY: &str = "rotate_every";
+const EXTRA: [&str; 3] = [SECRETS, TOTP, ROTATE_EVERY];
 
 /// First row of a file written before entries had details.
 const HEADER_WITHOUT_DETAILS: [&str; 2] = ["application", "password"];
@@ -197,7 +199,8 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
         match password {
             Some(password) => {
                 let seed = totp::link_of(&record)?.map(|link| link.to_string()).unwrap_or_default();
-                let extra = [secrets_of(&record)?, seed];
+                let every = record.details.rotate_every.map(|days| format!("{days}d")).unwrap_or_default();
+                let extra = [secrets_of(&record)?, seed, every];
                 let details = record.details;
                 rows.push((
                     [record.name, password, details.username, details.url, details.notes, details.tags.join(",")],
@@ -583,6 +586,7 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         }
 
         let mut secrets = Ok(Vec::new());
+        let mut every = Ok(None);
         let seed;
         let checked = |text: &str| match text.is_empty() {
             true => Ok(None),
@@ -630,12 +634,14 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
                     url: detail(3),
                     notes: detail(4),
                     tags: detail(5).map(|tags| parse_tags(&tags)),
+                    rotate_every: None,
                 };
                 let extra_cell = |title: &str| {
                     extra.iter().position(|known| *known == title).map_or("", |column| cell(columns + column))
                 };
                 secrets = parse_secrets(extra_cell(SECRETS));
                 seed = checked(extra_cell(TOTP));
+                every = parse_interval(extra_cell(ROTATE_EVERY));
                 (cell(0).to_string(), cell(1).to_string(), details)
             }
         };
@@ -647,8 +653,9 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
         } else if !seen.insert(name.clone()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
-            match details.validated().and_then(|details| Ok((details, secrets?, seed?))) {
-                Ok((details, secrets, totp)) => {
+            match details.validated().and_then(|details| Ok((details, secrets?, seed?, every?))) {
+                Ok((mut details, secrets, totp, every)) => {
+                    details.rotate_every = every.map(Some);
                     rows.push(Row { name, password, details, secrets, totp, exists: false })
                 }
                 Err(error) => problems.push(format!("line {line}: '{name}': {error}")),
@@ -830,6 +837,7 @@ mod tests {
             url: "+1".into(),
             notes: "-1".into(),
             tags: vec!["@tag".into()],
+            rotate_every: None,
         };
         for (name, password) in dangerous {
             keyring::create_password_with_details(name, password, Kind::Custom, details.clone()).unwrap();
@@ -864,6 +872,8 @@ mod tests {
         fields::set("bank", "pin", "=4321").unwrap();
         fields::set("bank", "recovery codes", "aaaa, \"1111\"\nbbbb").unwrap();
         totp::set("mail", "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ&digits=8").unwrap();
+        let every = DetailsChange { rotate_every: Some(Some(90)), ..DetailsChange::default() };
+        keyring::change_details("bank", every).unwrap();
         let file = TempPath::new("secrets.csv");
 
         export_passwords(file.as_str(), false, Some("a passphrase")).unwrap();
@@ -877,6 +887,8 @@ mod tests {
         assert!(record_of("mail").unwrap().unwrap().fields.is_empty());
         assert_eq!(totp::code_of("mail").unwrap().digits.len(), 8);
         assert!(totp::code_of("bank").is_err());
+        assert_eq!(record_of("bank").unwrap().unwrap().details.rotate_every, Some(90));
+        assert_eq!(record_of("mail").unwrap().unwrap().details.rotate_every, None);
     }
 
     #[test]
@@ -918,6 +930,7 @@ mod tests {
             ("secrets", "bank,x,,,,,\"{\"\"username\"\":\"\"a\"\"}\""),
             ("secrets", "bank,x,,,,,\"{\"\"pin\"\":\"\"\"\"}\""),
             ("totp", "bank,x,,,,,not-a-seed!"),
+            ("rotate_every", "bank,x,,,,,sometimes"),
             ("something new", "bank,x,,,,,value"),
         ] {
             memory::fresh();

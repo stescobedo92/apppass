@@ -8,7 +8,8 @@
 use crate::app::display::is_unsafe_to_print;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record, Trashed, Version};
-use crate::app::keyring::Health;
+use crate::app::keyring::{now, Health};
+use crate::app::rotation::{due, Due};
 use crate::app::settings::{trash_retention_seconds, Setting};
 use serde::Serialize;
 
@@ -33,6 +34,10 @@ pub(super) struct Entry<'a> {
     secrets: Vec<&'a str>,
     /// Whether it has one-time codes.
     one_time_codes: bool,
+    /// How often its password should be changed, in days.
+    rotate_every_days: Option<u32>,
+    /// Whether it is time to change it.
+    due: bool,
     created_at: Option<u64>,
     changed_at: Option<u64>,
     expires_at: Option<u64>,
@@ -57,6 +62,8 @@ impl<'a> Entry<'a> {
             notes: &record.details.notes,
             secrets: record.fields.iter().map(|field| field.name.as_str()).collect(),
             one_time_codes: record.totp.is_some(),
+            rotate_every_days: record.details.rotate_every,
+            due: due(record, now()).is_some_and(Due::is_now),
             created_at: record.created_at,
             changed_at: record.changed_at,
             expires_at: record.expires_at,

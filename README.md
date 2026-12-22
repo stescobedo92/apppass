@@ -441,6 +441,26 @@ an entry and press `e` to edit them.
 
 ---
 
+### 📅 **Be Reminded to Change a Password**
+
+Some passwords have to be changed every so often, because a policy asks for it or because you want
+to. Say how often, with `d`, `w` or `y`, and `apppass` says when it is time:
+
+```bash
+$ ./apppass edit bank --rotate-every 90d        # or with add and update; never removes it
+$ ./apppass list
+  bank  (generated)  me@example.com  (to be changed, 12 days late)
+$ ./apppass list --due                          # only the ones it is time to change
+$ ./apppass update bank                         # and then change it on the site
+```
+
+You are also reminded when you `get` it at a terminal. The time is counted from the last change,
+which the vault has always recorded; for an entry of 1.x, where it is not known, it is time at once.
+`list --due` prints nothing when there is nothing to change, so a scheduled task can run it and
+warn you when it says something. Nothing is changed by itself: only the site can do that.
+
+---
+
 <a id="other-secrets"></a>
 ### 🔐 **Keep Other Secrets With an Entry**
 
@@ -610,8 +630,8 @@ What to expect from an export:
   `application,password,username,url,notes,tags`; commas, quotes, spaces and line breaks are
   preserved. Values that a spreadsheet would run as a formula are written with a leading
   apostrophe, which `--import` removes again. A column called `secrets` follows if some entry has
-  [other secrets](#other-secrets), and one called `totp` if some has one-time codes; apppass 2.0 does
-  not know them.
+  [other secrets](#other-secrets), one called `totp` if some has one-time codes and one called
+  `rotate_every` if some has a reminder; apppass 2.0 does not know them.
 - Temporary passwords are left out.
 
 ---

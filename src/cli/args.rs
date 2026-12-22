@@ -323,6 +323,20 @@ pub fn command() -> Command {
                 .help("Change what is recorded about an application (--username, --url, --notes, --tags) without touching its password"),
         )
         .arg(
+            Arg::new("rotate-every")
+                .long("rotate-every")
+                .action(ArgAction::Set)
+                .value_name("TIME")
+                .help("Remind to change the password every so often: a number followed by d, w or y, as in 90d, or never (used like --username)"),
+        )
+        .arg(
+            Arg::new("due")
+                .long("due")
+                .action(ArgAction::SetTrue)
+                .requires("list")
+                .help("With --list: only the applications whose password it is time to change"),
+        )
+        .arg(
             Arg::new("secret")
                 .long("secret")
                 .action(ArgAction::Set)

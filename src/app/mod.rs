@@ -16,6 +16,7 @@ pub mod names;
 pub mod otp;
 pub mod passphrase;
 pub mod password;
+pub mod rotation;
 pub mod seal;
 pub mod search;
 pub mod session;

@@ -14,7 +14,7 @@ use crate::app::generator::Recipe;
 use crate::app::index::Kind;
 use crate::app::keyring::{
     adopt, change_details, create_password_with_details, delete_from_keyring, diagnose, empty_trash, history_of,
-    list_applications, move_to_trash, previous_password, record_for, repair, restore, roll_back, trash, Disposal,
+    list_applications, move_to_trash, now, previous_password, record_for, repair, restore, roll_back, trash, Disposal,
     Health,
 };
 use crate::app::limits::{configured_length, parse_length, parse_session, parse_ttl, DEFAULT_TTL_SECONDS};
@@ -25,6 +25,7 @@ use crate::app::password::{
     create_generated, generate, generate_memorizable_password, get_password_for_specify_app, regenerate,
     update_password,
 };
+use crate::app::rotation::{due, parse_interval, Due};
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
 use crate::app::totp;
@@ -233,6 +234,7 @@ fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
         url: text("url"),
         notes: text("notes"),
         tags: text("tags").map(|tags| parse_tags(&tags)),
+        rotate_every: text("rotate-every").map(|every| parse_interval(&every)).transpose()?,
     }
     .validated()?;
 
@@ -245,10 +247,12 @@ fn details_requested(arguments: &clap::ArgMatches) -> AppResult<DetailsChange> {
         }
         (true, _) | (false, 1) => return Ok(change),
         (false, 0) => {
-            "--username, --url, --notes and --tags describe an application: use them with --app, \
+            "--username, --url, --notes, --tags and --rotate-every describe an application: use them with --app, \
              --memorizable, --temporary, --update, --update-custom or --edit"
         }
-        (false, _) => "--username, --url, --notes and --tags can describe only one application in a command",
+        (false, _) => {
+            "--username, --url, --notes, --tags and --rotate-every can describe only one application in a command"
+        }
     };
     Err(AppError::InvalidInput(problem.to_string()))
 }
@@ -611,9 +615,12 @@ fn json_requested(arguments: &clap::ArgMatches) -> AppResult<bool> {
 
 /// Prints the applications in the vault that `text` finds (all of them when it is empty).
 /// Their passwords are included only when asked for.
-fn print_applications(show: bool, text: &str, as_json: bool) -> AppResult<()> {
+fn print_applications(show: bool, text: &str, only_due: bool, as_json: bool) -> AppResult<()> {
     let mut applications = list_applications()?;
     applications.retain(|(record, _)| crate::app::search::matches(record, text));
+    if only_due {
+        applications.retain(|(record, _)| due(record, now()).is_some_and(Due::is_now));
+    }
 
     if as_json {
         let entries: Vec<json::Entry> = applications
@@ -623,7 +630,9 @@ fn print_applications(show: bool, text: &str, as_json: bool) -> AppResult<()> {
         return json::print(&entries);
     }
     if applications.is_empty() {
-        let nothing = if text.trim().is_empty() {
+        let nothing = if only_due {
+            "It is not time to change any password.".to_string()
+        } else if text.trim().is_empty() {
             "No applications stored.".to_string()
         } else {
             format!("No application has '{}' in what is recorded about it.", printable(text))
@@ -631,7 +640,9 @@ fn print_applications(show: bool, text: &str, as_json: bool) -> AppResult<()> {
         // A program reading the list must get an empty list, not a sentence.
         if at_a_terminal() {
             println!("{nothing}");
-        } else {
+        } else if !only_due {
+            // Nothing to change is the usual answer, and a scheduled task takes whatever is
+            // said for something to tell.
             eprintln!("{nothing}");
         }
         return Ok(());
@@ -877,7 +888,7 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
     }
 
     if let Some(text) = apppass.get_one::<String>("list") {
-        print_applications(delivery.show, text, as_json)?;
+        print_applications(delivery.show, text, given("due"), as_json)?;
     }
 
     if let Some(name) = apppass.get_one::<String>("adopt") {
@@ -899,6 +910,12 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
                 None => get_password_for_specify_app(name)?,
             };
             delivery.requested(name, &password)?;
+            // Said where it can be acted on, and never to a program that reads the password.
+            if previous.is_none() && at_a_terminal() {
+                if let Some(due) = due(&record_for(name)?, now()).filter(|due| due.is_now()) {
+                    eprintln!("Note: this password is {}.", due.describe());
+                }
+            }
         }
     }
 

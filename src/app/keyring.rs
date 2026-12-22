@@ -1535,6 +1535,7 @@ mod tests {
             url: "https://mail.example.com".into(),
             notes: "recovery codes in the safe".into(),
             tags: vec!["mail".into(), "personal".into()],
+            rotate_every: None,
         }
     }
 

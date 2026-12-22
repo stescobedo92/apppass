@@ -20,8 +20,10 @@
 - One-time codes (TOTP, 2FA): `apppass edit github --totp` keeps the seed that a site gives, and
   `apppass code github` gives the current code. The seeds in the files of other password managers
   are imported.
+- Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and
+  when the password is used, and `apppass list --due` lists the ones it is time to change.
 
-A vault that has other secrets or one-time codes cannot be opened by apppass 2.0, which says so
+A vault that has other secrets, one-time codes or reminders cannot be opened by apppass 2.0, which says so
 instead of losing what it does not know. One that has none still can.
 
 ### Fixed

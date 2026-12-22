@@ -570,6 +570,11 @@ fn recorded_about_the_viewed_entry(app: &App) -> String {
     if details.is_empty() {
         lines.push("Nothing else is recorded. Press e to add a user name, an address, tags or notes.".to_string());
     }
+    if let (Some(days), Some(due)) =
+        (details.rotate_every, crate::app::rotation::due(record, crate::app::keyring::now()))
+    {
+        lines.push(format!("Change it every {days} days: {}", due.describe()));
+    }
     let date = |seconds: Option<u64>| seconds.map_or("unknown".to_string(), date_utc);
     lines.push(format!("Created: {}   Password changed: {}   (UTC)", date(record.created_at), date(record.changed_at)));
     if !record.fields.is_empty() {

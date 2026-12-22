@@ -4,6 +4,8 @@ use crate::app::clipboard::{copy_secret, parse_clear_after};
 use crate::app::display::{date_utc, printable};
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{Kind, Record, Trashed, Version};
+use crate::app::keyring::now;
+use crate::app::rotation::due;
 use crate::app::settings::{configured_clear_after, trash_retention_seconds};
 use crate::app::totp::Code;
 use crate::app::transfer::{ExportSummary, ImportSummary};
@@ -296,6 +298,9 @@ pub(super) fn describe_details_briefly(record: &Record) -> String {
     if !record.details.tags.is_empty() {
         shown.push_str(&format!("  [{}]", printable(&record.details.tags.join(", "))));
     }
+    if let Some(due) = due(record, now()).filter(|due| due.is_now()) {
+        shown.push_str(&format!("  ({})", due.describe()));
+    }
     shown
 }
 
@@ -330,6 +335,9 @@ pub(super) fn describe_record(record: &Record) -> String {
     }
     if let Some(changed_at) = record.changed_at {
         lines.push(format!("Password changed: {} (UTC)", date_utc(changed_at)));
+    }
+    if let (Some(days), Some(due)) = (details.rotate_every, due(record, now())) {
+        lines.push(format!("Change it every: {days} days ({})", due.describe()));
     }
     if !record.history.is_empty() {
         lines.push(format!("Previous passwords: {}", record.history.len()));

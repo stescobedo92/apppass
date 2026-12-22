@@ -3430,3 +3430,37 @@ fn an_entry_gives_its_one_time_codes() {
     assert!(sandbox.run(&["edit", "github", "--remove-totp"]).status.success());
     assert_eq!(sandbox.run(&["code", "github"]).status.code(), Some(5));
 }
+
+// ---------------------------------------------------------------------------------------
+// Reminders to change a password.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn it_is_said_when_it_is_time_to_change_a_password() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "bank", "--rotate-every", "90d"]).status.success());
+    assert!(sandbox.run(&["add", "mail"]).status.success());
+    let nothing = sandbox.run(&["list", "--due"]);
+    assert_eq!((stdout_of(&nothing), stderr_of(&nothing)), (String::new(), String::new()), "it was just set");
+    assert!(sandbox.stdout(&["info", "bank"]).contains("to be changed in 90 days"));
+    assert_eq!(sandbox.run(&["edit", "bank", "--rotate-every", "sometimes"]).status.code(), Some(5));
+
+    // As if it had been set a hundred days ago.
+    let piece = sandbox.stored_file("apppass-meta", "index.b.0");
+    let piece = if piece.exists() { piece } else { sandbox.stored_file("apppass-meta", "index.a.0") };
+    let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&piece).unwrap()).unwrap();
+    let changed_at = index["entries"][0]["changed_at"].as_u64().unwrap();
+    index["entries"][0]["changed_at"] = (changed_at - 100 * 24 * 60 * 60).into();
+    std::fs::write(&piece, index.to_string()).unwrap();
+
+    assert_eq!(sandbox.stdout(&["list", "--due"]), "bank\n");
+    let listed: serde_json::Value = serde_json::from_str(&sandbox.stdout(&["list", "--json"])).unwrap();
+    assert_eq!((&listed[0]["due"], &listed[1]["due"]), (&true.into(), &false.into()));
+    let read = sandbox.run(&["get", "bank"]);
+    assert_eq!(stderr_of(&read), "", "a program that reads the password is not told anything else");
+
+    assert!(sandbox.run(&["update", "bank"]).status.success());
+    assert_eq!(sandbox.stdout(&["list", "--due"]), "", "it was changed");
+    assert!(sandbox.run(&["edit", "bank", "--rotate-every", "never"]).status.success());
+    assert!(!sandbox.stdout(&["info", "bank"]).contains("Change it every"));
+}
