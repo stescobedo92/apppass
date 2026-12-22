@@ -23,7 +23,7 @@ tui = ["ratatui", "crossterm"]
 test-store = []
 
 [dependencies]
-rand = "0.8.5"
+rand = "0.10.5"
 clap = { version = "4.5.26", optional = true }
 # The manual page, written from the definition of the command line.
 clap_mangen = { version = "0.3", optional = true }
