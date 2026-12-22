@@ -221,12 +221,15 @@ pub fn set(name: &str, text: &str) -> AppResult<()> {
     let link = Totp::parse(text)?.link();
     index::transaction(|vault| {
         let record = listed(vault.index(), name)?;
+        let now = Some(crate::app::keyring::now());
         if let Some(id) = &record.totp {
-            return fields::write_value(id, &link);
+            fields::write_value(id, &link)?;
+            return vault.save(|index| index.upsert(index::Record { updated_at: now, ..record.clone() }));
         }
         // Listed first, as every value whose key is random.
         let id = crate::app::password::random_alphanumeric(24);
-        vault.save(|index| index.upsert(index::Record { totp: Some(id.clone()), ..record.clone() }))?;
+        vault
+            .save(|index| index.upsert(index::Record { totp: Some(id.clone()), updated_at: now, ..record.clone() }))?;
         fields::write_value(&id, &link).inspect_err(|_| {
             let _ = vault.save(|index| index.upsert(record));
         })
@@ -239,7 +242,8 @@ pub fn remove(name: &str) -> AppResult<()> {
         let record = listed(vault.index(), name)?;
         let id = record.totp.as_ref().ok_or_else(|| has_none(name))?;
         fields::delete_value(id)?;
-        vault.save(|index| index.upsert(index::Record { totp: None, ..record.clone() }))
+        let now = Some(crate::app::keyring::now());
+        vault.save(|index| index.upsert(index::Record { totp: None, updated_at: now, ..record.clone() }))
     })
 }
 
@@ -248,6 +252,15 @@ fn has_none(name: &str) -> AppError {
         "'{}' has no one-time codes: `apppass edit NAME --totp` keeps the seed that the site gives",
         printable(name)
     ))
+}
+
+/// The seed in `text` as it is stored, whatever way it was written.
+///
+/// # Errors
+///
+/// Those of [`Totp::parse`].
+pub fn as_stored(text: &str) -> AppResult<Zeroizing<String>> {
+    Ok(Totp::parse(text)?.link())
 }
 
 /// The code of `name` now.

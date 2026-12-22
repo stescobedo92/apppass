@@ -1,4 +1,4 @@
-//! The encrypted form of an exported file.
+//! The encrypted form of an exported file, and of the file that computers share to synchronise.
 //!
 //! The file is text, so that it survives being mailed or pasted:
 //!
@@ -18,29 +18,52 @@
 //! changed without the file failing to decrypt, and nothing here is specific to apppass:
 //! any implementation of those two algorithms can open the file with its passphrase.
 //!
-//! The content is the same CSV that an export without encryption writes.
+//! The content is the same CSV that an export without encryption writes. The file of `apppass
+//! sync` has the same form, starts with `apppass shared vault 1` and holds JSON. As the first
+//! line is part of what is authenticated, neither of the two can be passed off as the other.
 
 use crate::app::base64;
 use crate::app::error::{AppError, AppResult};
 use crate::app::seal::{self, Cost, SALT_BYTES};
 use zeroize::Zeroizing;
 
-/// What every version of this format starts with.
-const FAMILY: &str = "apppass encrypted export ";
-/// The first line of the format written by this build.
-const FIRST_LINE: &str = "apppass encrypted export 1";
+/// What an encrypted file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contents {
+    /// An export.
+    Export,
+    /// What several computers share (see `app::sync`).
+    Shared,
+}
+
+impl Contents {
+    /// What every version of its format starts with.
+    fn family(self) -> &'static str {
+        match self {
+            Contents::Export => "apppass encrypted export ",
+            Contents::Shared => "apppass shared vault ",
+        }
+    }
+
+    /// The first line of the format written by this build.
+    fn first_line(self) -> String {
+        format!("{}1", self.family())
+    }
+}
+
 /// Characters per line of the body.
 const LINE_WIDTH: usize = 76;
 
-/// Whether `content` is an encrypted export, of this or of a later format.
-pub fn is_envelope(content: &[u8]) -> bool {
-    content.starts_with(FAMILY.as_bytes())
+/// Whether `content` is an encrypted file of that kind, of this or of a later format.
+pub fn is_a(kind: Contents, content: &[u8]) -> bool {
+    content.starts_with(kind.family().as_bytes())
 }
 
 /// The header for a key of this cost and salt: the first three lines of the file.
-fn header(cost: Cost, salt: &[u8]) -> String {
+fn header(kind: Contents, cost: Cost, salt: &[u8]) -> String {
     format!(
-        "{FIRST_LINE}\nkdf: argon2id m={} t={} p={}\nsalt: {}\n",
+        "{}\nkdf: argon2id m={} t={} p={}\nsalt: {}\n",
+        kind.first_line(),
         cost.memory_kib,
         cost.passes,
         cost.lanes,
@@ -53,10 +76,10 @@ fn header(cost: Cost, salt: &[u8]) -> String {
 /// # Errors
 ///
 /// [`AppError::InvalidInput`] if the passphrase is too short to protect anything.
-pub fn seal(content: &[u8], passphrase: &str) -> AppResult<String> {
+pub fn seal(kind: Contents, content: &[u8], passphrase: &str) -> AppResult<String> {
     seal::check_new_password("passphrase", passphrase)?;
     let (cost, salt) = (Cost::for_new_keys(), seal::random_bytes::<SALT_BYTES>());
-    let header = header(cost, &salt);
+    let header = header(kind, cost, &salt);
     let key = seal::derive_key(passphrase, &salt, cost)?;
     let body = base64::encode(&seal::seal(&key, header.as_bytes(), content)?);
 
@@ -76,22 +99,22 @@ pub fn seal(content: &[u8], passphrase: &str) -> AppResult<String> {
 ///
 /// [`AppError::InvalidInput`] if `file` is not an encrypted export this build understands,
 /// if the passphrase is not the one it was encrypted with, or if it was changed since.
-pub fn open(file: &[u8], passphrase: &str) -> AppResult<Zeroizing<Vec<u8>>> {
+pub fn open(kind: Contents, file: &[u8], passphrase: &str) -> AppResult<Zeroizing<Vec<u8>>> {
     let damaged = |what: &str| AppError::InvalidInput(format!("the encrypted file is damaged: {what}"));
     let text = std::str::from_utf8(file).map_err(|_| damaged("it is not text"))?.replace("\r\n", "\n");
     let (head, body) = text.split_once("\n\n").ok_or_else(|| damaged("it has no body"))?;
     let mut lines = head.lines();
 
     match lines.next() {
-        Some(FIRST_LINE) => {}
-        Some(other) if other.starts_with(FAMILY) => {
+        Some(line) if line == kind.first_line() => {}
+        Some(other) if other.starts_with(kind.family()) => {
             return Err(AppError::InvalidInput(format!(
                 "the file was written by a newer apppass (format {}, this build understands 1): update apppass \
-                 to import it",
-                crate::app::display::printable(other.trim_start_matches(FAMILY))
+                 to use it",
+                crate::app::display::printable(other.trim_start_matches(kind.family()))
             )))
         }
-        _ => return Err(damaged("it does not start as an encrypted export")),
+        _ => return Err(damaged("it does not start as one")),
     }
     let cost = lines.next().and_then(cost_of).ok_or_else(|| damaged("the key derivation line is not valid"))?;
     let salt = lines
@@ -108,7 +131,7 @@ pub fn open(file: &[u8], passphrase: &str) -> AppResult<Zeroizing<Vec<u8>>> {
     // The header is rebuilt from what was read, so line endings changed on the way do not
     // matter, and anything else that changed makes the decryption fail.
     let key = seal::derive_key(passphrase, &salt, cost)?;
-    seal::open(&key, header(cost, &salt).as_bytes(), &sealed).ok_or_else(|| {
+    seal::open(&key, header(kind, cost, &salt).as_bytes(), &sealed).ok_or_else(|| {
         AppError::InvalidInput(
             "the passphrase is not the one the file was encrypted with, or the file was changed".to_string(),
         )
@@ -131,11 +154,11 @@ mod tests {
     const CONTENT: &[u8] = "application,password\r\ngmail,s3cret-ñ-🔐\r\n".as_bytes();
 
     fn sealed() -> String {
-        seal(CONTENT, PASSPHRASE).unwrap()
+        seal(Contents::Export, CONTENT, PASSPHRASE).unwrap()
     }
 
     fn refused(file: &str, passphrase: &str) -> String {
-        match open(file.as_bytes(), passphrase) {
+        match open(Contents::Export, file.as_bytes(), passphrase) {
             Err(AppError::InvalidInput(reason)) => reason,
             other => panic!("expected a refusal, got {:?}", other.map(|content| content.len())),
         }
@@ -145,8 +168,8 @@ mod tests {
     fn what_is_sealed_opens_with_its_passphrase() {
         let file = sealed();
 
-        assert!(is_envelope(file.as_bytes()));
-        assert_eq!(open(file.as_bytes(), PASSPHRASE).unwrap().as_slice(), CONTENT);
+        assert!(is_a(Contents::Export, file.as_bytes()));
+        assert_eq!(open(Contents::Export, file.as_bytes(), PASSPHRASE).unwrap().as_slice(), CONTENT);
     }
 
     #[test]
@@ -179,7 +202,7 @@ mod tests {
     fn a_file_whose_line_endings_changed_on_the_way_still_opens() {
         let with_crlf = sealed().replace('\n', "\r\n");
 
-        assert_eq!(open(with_crlf.as_bytes(), PASSPHRASE).unwrap().as_slice(), CONTENT);
+        assert_eq!(open(Contents::Export, with_crlf.as_bytes(), PASSPHRASE).unwrap().as_slice(), CONTENT);
     }
 
     #[test]
@@ -208,14 +231,14 @@ mod tests {
         refused("apppass encrypted export 1\n", PASSPHRASE);
         refused("apppass encrypted export 1\nkdf: scrypt n=1\nsalt: AAAA\n\nAAAA\n", PASSPHRASE);
         refused("apppass encrypted export 1\nkdf: argon2id m=8 t=1 p=1\nsalt: AAAA\nextra: 1\n\nAAAA\n", PASSPHRASE);
-        assert!(!is_envelope(b"application,password\r\n"));
+        assert!(!is_a(Contents::Export, b"application,password\r\n"));
     }
 
     #[test]
     fn a_file_of_a_later_format_says_so() {
         let later = sealed().replacen("export 1", "export 2", 1);
 
-        assert!(is_envelope(later.as_bytes()));
+        assert!(is_a(Contents::Export, later.as_bytes()));
         assert!(refused(&later, PASSPHRASE).contains("newer apppass"));
     }
 
@@ -228,6 +251,16 @@ mod tests {
 
     #[test]
     fn a_passphrase_too_short_to_protect_anything_seals_nothing() {
-        assert!(matches!(seal(CONTENT, "short"), Err(AppError::InvalidInput(_))));
+        assert!(matches!(seal(Contents::Export, CONTENT, "short"), Err(AppError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn a_file_of_one_kind_does_not_pass_for_one_of_the_other() {
+        let shared = seal(Contents::Shared, CONTENT, PASSPHRASE).unwrap();
+        assert!(is_a(Contents::Shared, shared.as_bytes()) && !is_a(Contents::Export, shared.as_bytes()));
+        assert!(open(Contents::Export, shared.as_bytes(), PASSPHRASE).is_err());
+
+        let dressed_up = shared.replacen("apppass shared vault 1", "apppass encrypted export 1", 1);
+        assert!(open(Contents::Export, dressed_up.as_bytes(), PASSPHRASE).is_err());
     }
 }

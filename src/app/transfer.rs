@@ -34,6 +34,7 @@
 
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::printable;
+use crate::app::envelope::Contents;
 use crate::app::error::{AppError, AppResult};
 use crate::app::foreign::{self, Columns};
 use crate::app::index::Kind;
@@ -234,7 +235,9 @@ pub fn export_passwords(path: &str, force: bool, passphrase: Option<&str>) -> Ap
     let content = Zeroizing::new(writer.into_inner().map_err(|error| file_error(error.into_error()))?);
 
     summary.private = match passphrase {
-        Some(passphrase) => write_private(path, envelope::seal(&content, passphrase)?.as_bytes(), force),
+        Some(passphrase) => {
+            write_private(path, envelope::seal(Contents::Export, &content, passphrase)?.as_bytes(), force)
+        }
         None => write_private(path, &content, force),
     }
     .map_err(file_error)?;
@@ -271,14 +274,18 @@ fn parse_secrets(cell: &str) -> AppResult<Vec<(String, Zeroizing<String>)>> {
     if values.len() > fields::MAX_FIELDS {
         return Err(AppError::InvalidInput(format!("it has more than {} secrets", fields::MAX_FIELDS)));
     }
-    values
-        .into_iter()
-        .map(|(name, value)| {
-            let name = fields::valid_name(&name)?;
-            fields::valid_value(&name, &value)?;
-            Ok((name, Zeroizing::new(value)))
-        })
-        .collect()
+    let mut secrets: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for (name, value) in values {
+        let value = Zeroizing::new(value);
+        // The space around a name does not count, so two that were not the same can be now.
+        let name = fields::valid_name(&name)?;
+        fields::valid_value(&name, &value)?;
+        if secrets.iter().any(|(known, _)| *known == name) {
+            return Err(AppError::InvalidInput(format!("it has two secrets called '{}'", printable(&name))));
+        }
+        secrets.push((name, value));
+    }
+    Ok(secrets)
 }
 
 /// Writes `content` to `path` as a file created by this call, and returns whether the file
@@ -288,7 +295,7 @@ fn parse_secrets(cell: &str) -> AppResult<Vec<(String, Zeroizing<String>)>> {
 /// existing path is an error. With `replace`, the content goes to a new file next to the
 /// target, which is then renamed over it: a link at the path is replaced instead of followed,
 /// and nobody can be holding the new file open from before.
-fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<bool> {
+pub fn write_private(path: &str, content: &[u8], replace: bool) -> std::io::Result<bool> {
     use std::path::Path;
 
     if !replace {
@@ -482,7 +489,7 @@ pub fn is_encrypted(path: &str) -> AppResult<bool> {
     let file = std::fs::File::open(path).map_err(|error| AppError::file(path, error))?;
     let mut start = Vec::new();
     file.take(64).read_to_end(&mut start).map_err(|error| AppError::file(path, error))?;
-    Ok(envelope::is_envelope(&start))
+    Ok(envelope::is_a(Contents::Export, &start))
 }
 
 /// What the first row of a file says about the rest.
@@ -508,9 +515,15 @@ enum Layout {
 /// name.
 pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan> {
     let stored = std::fs::read(path).map_err(|error| AppError::file(path, error))?;
-    let encrypted = envelope::is_envelope(&stored);
+    if envelope::is_a(Contents::Shared, &stored) {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' is a file of `apppass sync`, and not an export: use it with that",
+            printable(path)
+        )));
+    }
+    let encrypted = envelope::is_a(Contents::Export, &stored);
     let content = match (encrypted, passphrase) {
-        (true, Some(passphrase)) => envelope::open(&stored, passphrase)?,
+        (true, Some(passphrase)) => envelope::open(Contents::Export, &stored, passphrase)?,
         (true, None) => {
             return Err(AppError::InvalidInput(format!(
                 "'{}' is encrypted: its passphrase is needed to read it",
@@ -650,6 +663,8 @@ pub fn plan_import(path: &str, passphrase: Option<&str>) -> AppResult<ImportPlan
             problems.push(format!("line {line}: {error}"));
         } else if password.is_empty() {
             problems.push(format!("line {line}: the password of '{name}' is empty"));
+        } else if crate::app::lock::is_sealed(&password) {
+            problems.push(format!("line {line}: the password of '{name}' looks like one that apppass encrypted"));
         } else if !seen.insert(name.clone()) {
             problems.push(format!("line {line}: '{name}' appears more than once"));
         } else {
@@ -707,41 +722,69 @@ pub fn import_passwords(path: &str, on_conflict: OnConflict, passphrase: Option<
         encrypted: plan.encrypted,
         ..ImportSummary::default()
     };
-    for (done, row) in plan.rows.iter().enumerate() {
-        let written = match (row.exists, on_conflict) {
-            (true, OnConflict::Skip) => {
-                summary.skipped += 1;
-                continue;
+    let stopped = |name: &str, done: usize, error: AppError| {
+        AppError::Inconsistent(format!(
+            "the import stopped at '{}' after {done} of {total} applications: {error}",
+            printable(name)
+        ))
+    };
+
+    // The new ones first and all at once: with hundreds of them, one by one takes much longer.
+    let new: Vec<&Row> = plan.rows.iter().filter(|row| !row.exists).collect();
+    if !new.is_empty() {
+        let entries = new.iter().map(|row| row.as_new()).collect::<AppResult<Vec<_>>>()?;
+        match keyring::create_many(entries) {
+            Ok(left_out) => {
+                summary.created = new.len() - left_out.len();
+                // The file was compared with the vault a moment ago: another process was faster.
+                if let Some((name, error)) = left_out.into_iter().next() {
+                    return Err(stopped(&name, summary.created, error));
+                }
             }
-            (true, _) => keyring::save_password(&row.name, &row.password, Kind::Custom)
-                .and_then(|()| match row.details.is_empty() {
-                    true => Ok(()),
-                    false => keyring::change_details(&row.name, row.details.clone()).map(|_| ()),
-                })
-                .map(|()| true),
-            (false, _) => {
-                let details = row.details.clone().into_details();
-                keyring::create_password_with_details(&row.name, &row.password, Kind::Custom, details).map(|()| false)
-            }
-        };
-        let written = written.and_then(|replaced| {
-            // The ones that the entry had and the file does not say anything about stay.
-            row.secrets.iter().try_for_each(|(field, value)| fields::set(&row.name, field, value))?;
-            row.totp.iter().try_for_each(|seed| totp::set(&row.name, seed))?;
-            Ok(replaced)
-        });
-        match written {
-            Ok(true) => summary.replaced += 1,
-            Ok(false) => summary.created += 1,
             Err(error) => {
-                return Err(AppError::Inconsistent(format!(
-                    "the import stopped at '{}' after {done} of {total} applications: {error}",
-                    printable(&row.name)
-                )))
+                let is_there = |row: &&&Row| keyring::has_password(&row.name).unwrap_or(false);
+                let done = new.iter().filter(is_there).count();
+                let next = new.iter().find(|row| !is_there(row)).map_or("", |row| row.name.as_str());
+                return Err(stopped(next, done, error));
             }
         }
     }
+
+    for row in plan.rows.iter().filter(|row| row.exists) {
+        if on_conflict == OnConflict::Skip {
+            summary.skipped += 1;
+            continue;
+        }
+        row.replace().map_err(|error| stopped(&row.name, summary.created + summary.replaced, error))?;
+        summary.replaced += 1;
+    }
     Ok(summary)
+}
+
+impl Row {
+    /// This row as an application to be created.
+    fn as_new(&self) -> AppResult<keyring::NewEntry> {
+        let now = Some(keyring::now());
+        let record = Record {
+            details: self.details.clone().into_details(),
+            created_at: now,
+            changed_at: now,
+            ..Record::new(&self.name, Kind::Custom)
+        };
+        let secrets = self.secrets.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+        keyring::NewEntry::new(record, &self.password, secrets, self.totp.as_ref().map(|seed| seed.as_str()))
+    }
+
+    /// Puts what this row says in the place of what the vault has. What the entry had and the
+    /// file does not say anything about stays.
+    fn replace(&self) -> AppResult<()> {
+        keyring::save_password(&self.name, &self.password, Kind::Custom)?;
+        if !self.details.is_empty() {
+            keyring::change_details(&self.name, self.details.clone())?;
+        }
+        self.secrets.iter().try_for_each(|(field, value)| fields::set(&self.name, field, value))?;
+        self.totp.iter().try_for_each(|seed| totp::set(&self.name, seed))
+    }
 }
 
 #[cfg(test)]
@@ -929,6 +972,7 @@ mod tests {
             ("secrets", "bank,x,,,,,\"{\"\"pin\"\":1}\""),
             ("secrets", "bank,x,,,,,\"{\"\"username\"\":\"\"a\"\"}\""),
             ("secrets", "bank,x,,,,,\"{\"\"pin\"\":\"\"\"\"}\""),
+            ("secrets", "bank,x,,,,,\"{\"\"pin\"\":\"\"1\"\",\"\" pin \"\":\"\"2\"\"}\""),
             ("totp", "bank,x,,,,,not-a-seed!"),
             ("rotate_every", "bank,x,,,,,sometimes"),
             ("something new", "bank,x,,,,,value"),
@@ -1116,6 +1160,17 @@ mod tests {
             assert!(matches!(result, Err(AppError::InvalidInput(_))), "{content:?}: {result:?}");
             assert!(names().is_empty(), "{content:?}");
         }
+    }
+
+    #[test]
+    fn a_password_that_looks_encrypted_stops_the_import_before_anything_is_written() {
+        memory::fresh();
+        let file = file_with("gmail,ok\nbank,apppass-sealed:1:AAAA\n");
+
+        let refused = import_passwords(file.as_str(), OnConflict::Fail, None);
+
+        assert!(matches!(refused, Err(AppError::InvalidInput(ref why)) if why.contains("line 2")), "{refused:?}");
+        assert!(names().is_empty());
     }
 
     #[test]

@@ -173,12 +173,13 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
             names.applications()
         }
         "restore" => names.trashed(),
+        "passphrase-from" => names.applications(),
         "vault" => names.vaults(),
         "name" if within == "delete" => names.vaults().into_iter().filter(|name| name != vaults::DEFAULT).collect(),
         "config" => names.settings(),
         "on-conflict" => ["fail", "skip", "overwrite"].map(String::from).to_vec(),
         "master-password" => super::MASTER_PASSWORD_ACTIONS.map(String::from).to_vec(),
-        "export" | "import" | "dir" | "env-file" | "program" => vec![FILES.to_string()],
+        "export" | "import" | "dir" | "env-file" | "program" | "file" => vec![FILES.to_string()],
         _ => Vec::new(),
     }
 }

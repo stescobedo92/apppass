@@ -792,7 +792,13 @@ fn values_of(index: &index::Index) -> Vec<Stored> {
             context: field_context(id),
             what: format!("the seed of the one-time codes of '{}'", printable(&record.name)),
         });
-        previous.chain(fields).chain(seed)
+        let pending = record.pending.iter().map(|id| Stored {
+            service: FIELDS_SERVICE,
+            user: id.clone(),
+            context: field_context(id),
+            what: format!("a secret of '{}' that was being replaced", printable(&record.name)),
+        });
+        previous.chain(fields).chain(seed).chain(pending)
     }
     let mut values = Vec::new();
     for record in index.records() {

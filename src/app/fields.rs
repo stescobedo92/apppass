@@ -12,7 +12,7 @@
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{self, Field, Record};
-use crate::app::keyring::{listed, record_for};
+use crate::app::keyring::{listed, now, record_for};
 use crate::app::{lock, store, FIELDS_SERVICE};
 use keyring::Error as KeyringError;
 
@@ -93,7 +93,8 @@ pub fn set(name: &str, field: &str, value: &str) -> AppResult<()> {
     index::transaction(|vault| {
         let record = listed(vault.index(), name)?;
         if let Some(known) = record.fields.iter().find(|known| known.name == field) {
-            return write_value(&known.id, value);
+            write_value(&known.id, value)?;
+            return vault.save(|index| index.upsert(Record { updated_at: Some(now()), ..record.clone() }));
         }
         if record.fields.len() >= MAX_FIELDS {
             return Err(AppError::InvalidInput(format!("an entry can have at most {MAX_FIELDS} secrets")));
@@ -101,7 +102,7 @@ pub fn set(name: &str, field: &str, value: &str) -> AppResult<()> {
         let new = Field { name: field.clone(), id: crate::app::password::random_alphanumeric(24) };
         let id = new.id.clone();
         vault.save(|index| {
-            let mut record = record.clone();
+            let mut record = Record { updated_at: Some(now()), ..record.clone() };
             record.fields.push(new);
             index.upsert(record);
         })?;
@@ -126,6 +127,7 @@ pub fn remove(name: &str, field: &str) -> AppResult<()> {
         let id = find(&record, field)?.id.clone();
         delete_value(&id)?;
         record.fields.retain(|known| known.id != id);
+        record.updated_at = Some(now());
         vault.save(|index| index.upsert(record))
     })
 }
@@ -335,6 +337,29 @@ mod tests {
         assert_eq!(get("bank", "pin").unwrap(), "4321");
         assert_eq!(previous_password("bank", 1).unwrap(), "bank-password");
         assert!(trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn of_many_that_are_created_at_once_each_is_checked_whatever_its_name_had() {
+        use crate::app::keyring::{create_many, create_temporary, now, NewEntry};
+        memory::fresh();
+        create_temporary("vpn", "first", now()).unwrap(); // its time is up already
+        let entry = |name: &str, password: &str| {
+            NewEntry::new(Record::new(name, Kind::Custom), password, std::iter::empty(), None).unwrap()
+        };
+        let looks_encrypted = "apppass-sealed:1:AAAA";
+
+        let left_out = create_many(vec![
+            entry("vpn", looks_encrypted),
+            entry("mail", looks_encrypted),
+            entry("empty", ""),
+            entry("good", "x"),
+        ])
+        .unwrap();
+
+        let names: Vec<&str> = left_out.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["vpn", "mail", "empty"]);
+        assert_eq!(crate::app::keyring::get_from_keyring("good").unwrap(), "x");
     }
 
     #[test]

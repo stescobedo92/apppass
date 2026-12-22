@@ -441,6 +441,56 @@ an entry and press `e` to edit them.
 
 ---
 
+<a id="sync"></a>
+### 🔁 **The Same Passwords on Several Computers**
+
+There is no account and no server. The computers share an encrypted file, through whatever you
+already have for that: a folder of Dropbox, OneDrive, iCloud or Syncthing, a network drive, a USB
+stick. Run the same command on each of them, whenever you want them to be the same:
+
+```bash
+$ ./apppass sync ~/Dropbox/vault.apppass
+Passphrase to encrypt the file with:
+Type it again:
+  sent       bank
+  sent       gmail
+The vault and '~/Dropbox/vault.apppass' are the same now.
+```
+
+On another computer, with the passphrase of the file:
+
+```bash
+$ ./apppass sync ~/Dropbox/vault.apppass --dry-run     # what it would do
+$ ./apppass sync ~/Dropbox/vault.apppass
+  received   bank
+  conflict   gmail  (changed in both places: the one in the file is more recent, and the one here is in its history)
+  to trash   old forum  (deleted on another computer)
+```
+
+What it does with each entry:
+
+- **Changed in one place**: the others get it, with its details, its other secrets and its one-time
+  codes.
+- **Deleted in one place**: it goes to the trash of the others, unless it was changed there
+  meanwhile. Then it stays.
+- **Changed in two places**: the most recent one stays. The password of the other goes to the
+  history of the entry, and its other secrets, one-time codes and notes, if they are not the same,
+  are kept as secrets of the entry, with the date in their name.
+- **A file that does not come from the last one**, as when a cloud service brings an old copy back or
+  two computers write it at the same time, deletes nothing.
+
+Temporary passwords, previous passwords, the trash, the settings and the master password are of each
+computer and do not go in the file. Two vaults that already have things can share a file: the first
+time nothing is deleted.
+
+Whoever has the file can try passphrases against it for as long as they like, as with an
+[encrypted export](#encrypted-export-format), and the service that keeps it is one of them: **use a
+long one**. To not type it every time, keep it in the vault: `--passphrase-from ENTRY` takes it from
+there. If two computers write the file at the same time, a service may keep one of them as a
+"conflicted copy": synchronise again on both, and then you can delete that copy.
+
+---
+
 <a id="run"></a>
 ### 🚀 **Give Secrets to a Program**
 
@@ -1165,6 +1215,9 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 <a id="encrypted-export-format"></a>
 ### Encrypted export format
 
+The file of [`apppass sync`](#sync) has this same form, with `apppass shared vault 1` as its first
+line and JSON as its content.
+
 An encrypted export does not depend on `apppass` to be read. It is a text file:
 
 ```text
@@ -1253,8 +1306,8 @@ Frontier Foundation, licensed under
 
 ## 🚀 **Next Steps**
 
-- Cloud synchronization support.
-- Security report generation.
-- Integration with other password managers.
+- Unlocking with Windows Hello or Touch ID.
+- Archives for Linux ARM64 and for Macs with Intel processors.
+- Binaries signed for Windows and macOS (see [`packaging/README.md`](packaging/README.md#code-signing)).
 
 ---

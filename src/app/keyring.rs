@@ -100,6 +100,174 @@ fn create(name: &str, password: &str, kind: Kind, expires_at: Option<u64>, detai
     )
 }
 
+/// An application to be created with everything it has. The record lists the keys of `values`.
+pub struct NewEntry {
+    record: Record,
+    password: Zeroizing<String>,
+    /// Its other secrets, each under its key among them.
+    values: Vec<(String, Zeroizing<String>)>,
+}
+
+impl NewEntry {
+    /// `record`, which has no secrets yet, with these: each with its name, and the seed of its
+    /// one-time codes.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::InvalidInput`] if the name of a secret or the seed is not valid.
+    pub fn new<'a>(
+        mut record: Record,
+        password: &str,
+        secrets: impl Iterator<Item = (&'a str, &'a str)>,
+        seed: Option<&str>,
+    ) -> AppResult<Self> {
+        let mut values = Vec::new();
+        let mut keep = |value: Zeroizing<String>| {
+            let id = crate::app::password::random_alphanumeric(24);
+            values.push((id.clone(), value));
+            id
+        };
+        for (name, value) in secrets {
+            let name = crate::app::fields::valid_name(name)?;
+            crate::app::fields::valid_value(&name, value)?;
+            if record.fields.iter().any(|field| field.name == name) {
+                return Err(AppError::InvalidInput(format!(
+                    "'{}' has two secrets called '{}'",
+                    crate::app::display::printable(&record.name),
+                    crate::app::display::printable(&name)
+                )));
+            }
+            record.fields.push(index::Field { name, id: keep(Zeroizing::new(value.to_string())) });
+        }
+        if let Some(seed) = seed {
+            record.totp = Some(keep(crate::app::totp::as_stored(seed)?));
+        }
+        Ok(Self { record, password: Zeroizing::new(password.to_string()), values })
+    }
+}
+
+/// Creates many applications at once. The list is written once and not once for each, which
+/// is what takes the time when there are hundreds. Returns the ones that could not be
+/// created because their name is taken, and why; the others are created.
+///
+/// They are all listed before any password is written, as always. If the store fails half
+/// way, the ones that are not complete stop being listed.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the store fails. The ones created until then stay.
+pub fn create_many(entries: Vec<NewEntry>) -> AppResult<Vec<(String, AppError)>> {
+    index::transaction(|vault| {
+        let mut left_out = Vec::new();
+        let mut accepted = Vec::new();
+        for entry in entries {
+            let name = entry.record.name.as_str();
+            let refused = match (check(name, &entry.password), vault.index().get(name)) {
+                (Err(error), _) => Some(error),
+                (Ok(()), Some(existing)) if existing.is_expired(now()) => make_way(vault.index(), name).err(),
+                (Ok(()), Some(_)) => Some(AppError::AlreadyExists(name.to_string())),
+                (Ok(()), None) if read_secret(name)?.is_some() => Some(AppError::Unlisted(name.to_string())),
+                (Ok(()), None) => None,
+            };
+            match refused {
+                Some(AppError::Store(error)) => return Err(AppError::Store(error)),
+                Some(error) => left_out.push((name.to_string(), error)),
+                None => accepted.push(entry),
+            }
+        }
+        vault.save(|index| accepted.iter().for_each(|entry| index.upsert(entry.record.clone())))?;
+
+        let write = |entry: &NewEntry| {
+            entry.values.iter().try_for_each(|(id, value)| crate::app::fields::write_value(id, value))?;
+            write_secret(&entry.record.name, &entry.password)
+        };
+        for (done, entry) in accepted.iter().enumerate() {
+            if let Err(error) = write(entry) {
+                // This one may have some of its values written: they go first. If they cannot,
+                // it stays listed without a password, which `--doctor` reports.
+                let incomplete = if delete_what_goes_with(&entry.record).is_ok() { done } else { done + 1 };
+                let _ = vault.save(|index| {
+                    for entry in &accepted[incomplete..] {
+                        index.remove(&entry.record.name);
+                    }
+                });
+                return Err(error);
+            }
+        }
+        Ok(left_out)
+    })
+}
+
+/// Puts `entry` in the place of the application of that name, with everything it has: password,
+/// details, secrets and dates. The password it had goes to its history.
+///
+/// It becomes the new one in one step, when the index is saved with it. If something stops it
+/// before that, or before the old secrets are gone, the record says so ([`Record::pending`]),
+/// and doing it again finishes it.
+///
+/// # Errors
+///
+/// Those of [`record_for`]; [`AppError::Store`] if the store fails.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn replace_whole(entry: NewEntry) -> AppResult<()> {
+    let NewEntry { record: new, password, values } = entry;
+    let name = new.name.clone();
+    check(&name, &password)?;
+    index::transaction(|vault| {
+        let before = listed(vault.index(), &name)?;
+        let current = read_secret(&name)?.map(Zeroizing::new);
+
+        // Listed before anything is written: the keys of the new secrets, and the version that
+        // the password it has becomes.
+        let mut meanwhile = before.clone();
+        meanwhile.pending.extend(values.iter().map(|(id, _)| id.clone()));
+        let retired = current.filter(|current| *current != password && crate::app::settings::history_limit() > 0).map(
+            |current| {
+                let id = crate::app::password::random_alphanumeric(24);
+                (Version { id, kind: before.kind, replaced_at: now() }, current)
+            },
+        );
+        meanwhile.history.extend(retired.iter().map(|(version, _)| version.clone()));
+        let history = meanwhile.history.clone();
+        vault.save(|index| index.upsert(meanwhile))?;
+
+        values.iter().try_for_each(|(id, value)| crate::app::fields::write_value(id, value))?;
+        if let Some((version, current)) = &retired {
+            write_previous(&version.id, current)?;
+        }
+        write_secret(&name, &password)?;
+
+        // From here on it is the new one. What it had is only waiting to be removed.
+        let old: Vec<String> =
+            before.fields.into_iter().map(|field| field.id).chain(before.totp).chain(before.pending).collect();
+        let after = Record { history, pending: old, ..new };
+        vault.save(|index| index.upsert(after.clone()))?;
+        remove_pending(vault, after)
+    })?;
+    trim_history(&name);
+    Ok(())
+}
+
+/// Removes from the store the secrets that `record` does not need, and then from the record.
+fn remove_pending(vault: &mut index::Transaction, mut record: Record) -> AppResult<()> {
+    if record.pending.is_empty() {
+        return Ok(());
+    }
+    record.pending.iter().try_for_each(|id| crate::app::fields::delete_value(id))?;
+    record.pending.clear();
+    vault.save(|index| index.upsert(record))
+}
+
+/// Takes `name` for what it has now, if a replacement of it was interrupted and there is
+/// nothing to finish it with.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn give_up_replacing(name: &str) -> AppResult<()> {
+    index::transaction(|vault| {
+        let record = listed(vault.index(), name)?;
+        remove_pending(vault, record)
+    })
+}
+
 /// Writes the password itself. Called once its record is in the index (see
 /// [`index::update_then`]).
 fn write_secret(name: &str, password: &str) -> AppResult<()> {
@@ -309,6 +477,31 @@ pub fn previous_password(name: &str, number: usize) -> AppResult<String> {
     })
 }
 
+/// Adds `password` to the previous passwords of `name` without it having been the current one
+/// here: it was somewhere else, and lost to the one that is. `replaced_at` is when it was set.
+///
+/// # Errors
+///
+/// Those of [`record_for`]; [`AppError::Store`] if it could not be stored.
+pub fn keep_as_previous(name: &str, password: &str, kind: Kind, replaced_at: u64) -> AppResult<()> {
+    if crate::app::settings::history_limit() == 0 {
+        return Ok(());
+    }
+    index::transaction(|vault| {
+        let record = listed(vault.index(), name)?;
+        let version = Version { id: crate::app::password::random_alphanumeric(24), kind, replaced_at };
+        let id = version.id.clone();
+        let mut with_it = record.clone();
+        with_it.history.push(version);
+        vault.save(|index| index.upsert(with_it))?;
+        write_previous(&id, password).inspect_err(|_| {
+            let _ = vault.save(|index| index.upsert(record));
+        })
+    })?;
+    trim_history(name);
+    Ok(())
+}
+
 /// Makes previous password `number` of `name` its current password again, as the kind of
 /// password it was. The password it replaces becomes the most recent previous version, so a
 /// roll-back can itself be rolled back.
@@ -482,6 +675,7 @@ pub fn change_details(name: &str, change: DetailsChange) -> AppResult<Record> {
     index::update(|index| {
         let mut record = listed(index, name)?;
         change.apply_to(&mut record.details);
+        record.updated_at = Some(now());
         index.upsert(record.clone());
         Ok(record)
     })
@@ -541,14 +735,14 @@ pub fn delete_from_keyring(name: &str) -> AppResult<()> {
 fn ids_that_go_with(record: &Record) -> impl Iterator<Item = &str> {
     let previous = record.history.iter().map(|version| version.id.as_str());
     let fields = record.fields.iter().map(|field| field.id.as_str());
-    previous.chain(fields).chain(record.totp.iter().map(String::as_str))
+    previous.chain(fields).chain(record.totp.iter().chain(&record.pending).map(String::as_str))
 }
 
 /// Removes from the credential store everything that `record` lists besides its password.
 fn delete_what_goes_with(record: &Record) -> AppResult<()> {
     record.history.iter().try_for_each(|version| delete_previous(&version.id))?;
     record.fields.iter().try_for_each(|field| crate::app::fields::delete_value(&field.id))?;
-    record.totp.iter().try_for_each(|id| crate::app::fields::delete_value(id))
+    record.totp.iter().chain(&record.pending).try_for_each(|id| crate::app::fields::delete_value(id))
 }
 
 /// Removes what goes with the entry that `name` has, if it has one, because another is about to
@@ -832,8 +1026,9 @@ pub fn diagnose() -> AppResult<Vec<(String, Health)>> {
                 ),
                 Ok(Some(_)) => check_secrets(&record),
                 Ok(None) if !record.history.is_empty() => Health::Recoverable(record.history.len()),
-                Ok(None) if !record.fields.is_empty() || record.totp.is_some() => {
-                    Health::KeepsSecrets(record.fields.len() + usize::from(record.totp.is_some()))
+                // Also the ones of a replacement that was interrupted: nothing else lists them.
+                Ok(None) if ids_that_go_with(&record).next().is_some() => {
+                    Health::KeepsSecrets(ids_that_go_with(&record).count())
                 }
                 Ok(None) => Health::Missing,
                 Err(error) => Health::Unreadable(error),

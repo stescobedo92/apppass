@@ -305,6 +305,28 @@ pub fn command() -> Command {
         command = command.subcommand(alias.command(&options));
     }
     command = command.subcommand(
+        Command::new("sync")
+            .about("Bring the vault and an encrypted file to the same state, to have the same passwords on several computers")
+            .arg(
+                Arg::new("file")
+                    .value_name("FILE")
+                    .required(true)
+                    .help("The file, in a folder that the computers share. It is created if it is not there"),
+            )
+            .arg(
+                Arg::new("dry-run")
+                    .long("dry-run")
+                    .action(ArgAction::SetTrue)
+                    .help("Say what would be done, without changing anything"),
+            )
+            .arg(
+                Arg::new("passphrase-from")
+                    .long("passphrase-from")
+                    .value_name("ENTRY")
+                    .help("Take the passphrase of the file from the password of that entry, instead of asking for it"),
+            ),
+    );
+    command = command.subcommand(
         Command::new("git-credential")
             .about("Answer to Git as a credential helper, with the entries that have the tag 'git'")
             .long_about(

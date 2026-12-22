@@ -78,6 +78,42 @@ pub struct Record {
     /// The key under which the seed of its one-time codes is kept, among the secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<String>,
+    /// When anything of the entry was last changed. The password has its own date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    /// Keys among the secrets that are of no use to the entry: the new ones while the entry is
+    /// being replaced whole, and then the old ones until they are gone. If there are any, a
+    /// replacement was interrupted, and what the entry has may be part old and part new.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
+}
+
+/// What a vault remembers of a file that it shares with other computers (see `app::sync`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    /// The name that the file has inside.
+    pub id: String,
+    /// The version of the file that was last seen.
+    pub revision: String,
+    /// Random bytes that the marks are made with, in base64.
+    pub salt: String,
+    /// How each entry was the last time that the vault and the file were the same.
+    pub marks: std::collections::BTreeMap<String, Mark>,
+    /// How the entries that were deleted last were, so that an old copy of the file does not
+    /// bring them back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gone: std::collections::BTreeMap<String, Mark>,
+    /// The entries of the file that were left in it because they could not be here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub left_in_file: std::collections::BTreeSet<String>,
+}
+
+/// How an entry was: enough to know whether it has changed, and not what it was.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub print: String,
+    /// When it had last been changed.
+    pub at: u64,
 }
 
 /// A secret of an entry besides its password.
@@ -114,12 +150,22 @@ impl Record {
             history: Vec::new(),
             fields: Vec::new(),
             totp: None,
+            updated_at: None,
+            pending: Vec::new(),
         }
+    }
+
+    /// When anything of it was last changed, as far as is known.
+    pub fn last_change(&self) -> u64 {
+        self.changed_at.max(self.updated_at).or(self.created_at).unwrap_or(0)
     }
 
     /// Whether it has something that apppass 2.0 does not know, and would lose.
     fn is_beyond_2_0(&self) -> bool {
-        !self.fields.is_empty() || self.totp.is_some() || self.details.rotate_every.is_some()
+        !self.fields.is_empty()
+            || self.totp.is_some()
+            || self.details.rotate_every.is_some()
+            || !self.pending.is_empty()
     }
 
     /// Whether this is a temporary password whose time is up at `now`.
@@ -146,6 +192,8 @@ pub struct Index {
     entries: Vec<Record>,
     /// Deleted entries, in the order they were deleted.
     trash: Vec<Trashed>,
+    /// The files that the vault shares with other computers, the last one used at the end.
+    shared: Vec<Shared>,
 }
 
 /// The index as it is written: one JSON document.
@@ -154,6 +202,8 @@ struct Document {
     entries: Vec<Record>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trash: Vec<Trashed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared: Vec<Shared>,
 }
 
 /// Where the pieces of the index are. This is the only part written in a single step, so
@@ -234,10 +284,24 @@ impl Index {
         self.trash.iter().position(|deleted| deleted.id == id).map(|at| self.trash.remove(at))
     }
 
+    /// What is remembered of the files that the vault shares.
+    pub fn shared(&self) -> &[Shared] {
+        &self.shared
+    }
+
+    /// Remembers `shared`, in place of what was known about that file. Of more than `most`
+    /// files, the ones that have not been used for longest are forgotten.
+    pub fn set_shared(&mut self, shared: Shared, most: usize) {
+        self.shared.retain(|known| known.id != shared.id);
+        self.shared.push(shared);
+        let excess = self.shared.len().saturating_sub(most);
+        self.shared.drain(..excess);
+    }
+
     /// The format that says what is needed to understand this index.
     fn format(&self) -> u32 {
         let mut records = self.entries.iter().chain(self.trash.iter().map(|deleted| &deleted.record));
-        if records.any(Record::is_beyond_2_0) {
+        if !self.shared.is_empty() || records.any(Record::is_beyond_2_0) {
             FORMAT_VERSION
         } else {
             FORMAT_OF_2_0
@@ -334,10 +398,10 @@ fn read_consistent(read: &mut dyn FnMut(&str) -> AppResult<Option<String>>) -> A
         if read_head(read)? != Some(head) {
             continue; // another process saved while this one was reading
         }
-        let Document { mut entries, trash } = pieces?;
+        let Document { mut entries, trash, shared } = pieces?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|a, b| a.name == b.name);
-        return Ok(Some((head, Index { entries, trash })));
+        return Ok(Some((head, Index { entries, trash, shared })));
     }
     Err(AppError::Busy)
 }
@@ -373,7 +437,7 @@ fn read_pieces(head: &Head, read: &mut dyn FnMut(&str) -> AppResult<Option<Strin
 
 /// What is stored in `pieces`, which `head` describes.
 fn document_in(head: &Head, pieces: &[String]) -> AppResult<Document> {
-    let only_entries = |entries| Document { entries, trash: Vec::new() };
+    let only_entries = |entries| Document { entries, trash: Vec::new(), shared: Vec::new() };
     if head.version <= FORMAT_OF_WHOLE_RECORDS {
         // This format was never encrypted. The head that announces it is not encrypted
         // either, so in a vault with a master password it is not believed.
@@ -427,7 +491,8 @@ fn load_locked() -> AppResult<(Option<Head>, Index)> {
 /// encrypted, which is what tells a vault that was emptied by its owner from one whose list
 /// was replaced by someone else.
 fn pieces_of(index: &Index, generation: u64) -> AppResult<Vec<String>> {
-    let document = Document { entries: index.entries.clone(), trash: index.trash.clone() };
+    let document =
+        Document { entries: index.entries.clone(), trash: index.trash.clone(), shared: index.shared.clone() };
     let text = serde_json::to_string(&document)
         .map_err(|error| AppError::Inconsistent(format!("the list of applications cannot be written: {error}")))?;
     // Encrypted, when the vault has a master password: the names and the details are as much

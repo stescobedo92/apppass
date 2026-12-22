@@ -20,6 +20,9 @@
 - One-time codes (TOTP, 2FA): `apppass edit github --totp` keeps the seed that a site gives, and
   `apppass code github` gives the current code. The seeds in the files of other password managers
   are imported.
+- `apppass sync FILE` keeps the same passwords on several computers through an encrypted file, in a
+  folder that they share, without any server. What changed in two places is not lost, and what was
+  deleted in one goes to the trash of the others.
 - `apppass run --env DB_PASS=postgres -- npm start` runs a program with secrets of the vault in its
   environment, instead of a `.env` file in plain text.
 - `apppass git-credential` is a credential helper for Git, which then takes its tokens from the
@@ -34,6 +37,8 @@ instead of losing what it does not know. One that has none still can.
 
 ### Fixed
 
+- Importing hundreds of entries took much longer than it had to: the list of the vault was written
+  again for each of them.
 - Emptying the trash could destroy the previous passwords of an entry that had been restored, if
   the credential store had failed to remove its copy from the trash when it was restored.
 

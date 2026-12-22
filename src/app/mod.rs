@@ -28,6 +28,8 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod store;
+#[cfg(feature = "console")]
+pub mod sync;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
 pub mod totp;

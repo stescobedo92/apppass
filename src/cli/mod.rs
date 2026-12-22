@@ -31,6 +31,7 @@ use crate::app::rotation::{due, parse_interval, Due};
 use crate::app::run;
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
+use crate::app::sync::{self, Outcome};
 use crate::app::totp;
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
 use crate::app::vaults;
@@ -112,6 +113,9 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
         "run" => run_program(given),
+        "sync" => {
+            synchronise_with(text("file").unwrap_or_default(), text("passphrase-from"), given.get_flag("dry-run"))
+        }
         "git-credential" => answer_to_git(text("operation").unwrap_or_default()),
         "audit" => {
             // `never` leaves only what a reminder says.
@@ -124,6 +128,65 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
+}
+
+/// `apppass sync`: brings the vault and a file to the same state.
+fn synchronise_with(path: &str, passphrase_from: Option<&str>, dry_run: bool) -> AppResult<()> {
+    let is_there = sync::is_there(path)?;
+    unlock_vault()?;
+    prepare_vault();
+    let passphrase = zeroize::Zeroizing::new(match passphrase_from {
+        Some(entry) => get_password_for_specify_app(entry)?,
+        // One that is chosen now is typed twice: a mistake would lock the others out.
+        None if !is_there => read_new_password("Passphrase to encrypt the file with")?,
+        None => read_passphrase("Passphrase of the file")?,
+    });
+    let report = sync::synchronise(path, &passphrase, dry_run)?;
+
+    if report.diverged {
+        eprintln!(
+            "Note: the file does not come from the last one that was used here, as when an old copy is brought back \
+             or two computers write it at the same time. Nothing was deleted because of it."
+        );
+    }
+    for (name, outcome) in &report.outcomes {
+        let what = match outcome {
+            Outcome::Received => "received   ",
+            Outcome::Sent => "sent       ",
+            Outcome::Trashed => "to trash   ",
+            Outcome::Removed => "removed    ",
+            Outcome::ConflictReceived | Outcome::ConflictSent => "conflict   ",
+        };
+        let detail = match outcome {
+            Outcome::Trashed => "  (deleted on another computer)",
+            Outcome::Removed => "  (deleted here, and now also in the file)",
+            Outcome::ConflictReceived => {
+                "  (changed in both places: the one in the file is more recent, and the one here is in its history)"
+            }
+            Outcome::ConflictSent => {
+                "  (changed in both places: the one here is more recent, and the one in the file is in its history)"
+            }
+            Outcome::Received | Outcome::Sent => "",
+        };
+        println!("  {what}{}{detail}", printable(name));
+    }
+    for (name, why) in &report.left_out {
+        println!("  left out   {}  ({why})", printable(name));
+    }
+    let done = match (dry_run, report.outcomes.is_empty()) {
+        (true, true) => "There is nothing to do.".to_string(),
+        (true, false) => "Nothing was changed.".to_string(),
+        (false, true) if !report.created => format!("The vault and '{}' are the same.", printable(path)),
+        (false, _) => format!("The vault and '{}' are the same now.", printable(path)),
+    };
+    println!("{done}");
+    if report.left_out.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Inconsistent(format!(
+        "{} of the entries of the file could not be stored here, and stay in the file",
+        report.left_out.len()
+    )))
 }
 
 /// `apppass git-credential`: does what Git asks a credential helper to do.

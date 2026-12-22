@@ -3646,3 +3646,60 @@ fn git_is_told_why_a_locked_vault_gives_nothing() {
     assert!(!stdout_of(&filled).contains(&password));
     assert!(stderr_of(&filled).contains("apppass unlock"), "stderr={}", stderr_of(&filled));
 }
+
+// ---------------------------------------------------------------------------------------
+// Synchronising through a file.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn two_computers_have_the_same_passwords_through_a_file() {
+    let (home, office) = (Sandbox::new(), Sandbox::new());
+    let file = home.file("shared.apppass");
+    let sync = |computer: &Sandbox| {
+        let output = computer.run_with_input(&["sync", &file], "a passphrase to share\n");
+        assert!(output.status.success(), "stderr={}", stderr_of(&output));
+        stdout_of(&output)
+    };
+    assert!(home.run(&["add", "gmail"]).status.success());
+    assert!(office.run(&["add", "vpn"]).status.success());
+
+    assert!(sync(&home).contains("sent       gmail"));
+    let first = sync(&office);
+    assert!(first.contains("received   gmail") && first.contains("sent       vpn"), "{first}");
+    assert!(sync(&home).contains("received   vpn"));
+    for name in ["gmail", "vpn"] {
+        assert_eq!(home.password_of(name), office.password_of(name), "{name}");
+    }
+
+    assert!(office.run(&["rm", "vpn", "--yes"]).status.success());
+    assert!(home.run(&["update", "gmail"]).status.success());
+    sync(&office);
+    let then = sync(&home);
+    assert!(then.contains("to trash   vpn") && then.contains("sent       gmail"), "{then}");
+    sync(&office);
+    assert_eq!(home.password_of("gmail"), office.password_of("gmail"));
+    assert_eq!(home.stdout(&["list"]), "gmail\n");
+    assert!(sync(&home).contains("are the same."));
+
+    let content = String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
+    assert!(!content.contains("gmail") && !content.contains(&home.password_of("gmail").unwrap()));
+    let imported = office.run(&["import", &file]);
+    assert!(stderr_of(&imported).contains("apppass sync"), "it says what the file is: {}", stderr_of(&imported));
+}
+
+#[test]
+fn the_passphrase_of_the_file_can_be_in_the_vault_and_a_wrong_one_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.file("shared.apppass");
+    assert!(sandbox.run_with_input(&["add", "sync", "--custom"], "a passphrase to share\n").status.success());
+
+    assert!(sandbox.run(&["sync", &file, "--passphrase-from", "sync"]).status.success());
+    let content = std::fs::read(&file).unwrap();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+    let dry = sandbox.stdout(&["sync", &file, "--passphrase-from", "sync", "--dry-run"]);
+    assert!(dry.contains("sent       gmail") && dry.contains("Nothing was changed"), "{dry}");
+    let wrong = sandbox.run_with_input(&["sync", &file], "another passphrase\n");
+
+    assert_eq!(wrong.status.code(), Some(5));
+    assert_eq!(std::fs::read(&file).unwrap(), content);
+}
