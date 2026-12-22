@@ -5,9 +5,6 @@
 
 `apppass` is a powerful command-line application that allows you to generate, manage, and secure passwords efficiently. With advanced features like temporary passwords (OTP), memorable passwords, import/export, and auto-lock, `apppass` takes password management to the next level. ✨
 
-> This is about version 2.1.0, which is not released yet. The one of the last release is
-> [2.0.0](https://github.com/stescobedo92/apppass/tree/v2.0.0#readme).
-
 ---
 
 <a id="installation"></a>
@@ -65,7 +62,7 @@ $ cargo install apppass --no-default-features --features tui
 tag instead, with the dependency versions it was tested with:
 
 ```bash
-$ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --locked
+$ cargo install --git https://github.com/stescobedo92/apppass --tag v2.1.0 --locked
 ```
 
 ### **Available Features**
