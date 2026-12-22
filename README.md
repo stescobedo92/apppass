@@ -7,6 +7,7 @@
 
 ---
 
+<a id="installation"></a>
 ## 🔧 **Installation**
 
 ### **Release archives**
@@ -88,6 +89,158 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 
 ---
 
+<a id="quick-tour"></a>
+## 🧭 **Quick Tour**
+
+Examples to try one after the other. The commands are the same in every shell, and each feature is
+explained in [Core Commands](#core-commands).
+
+### **Set up a playground**
+
+To try them without touching your own passwords, build `apppass` with the `test-store` feature. That
+build keeps everything in a folder instead of the credential store of your system, and refuses to
+start without one. From a copy of this repository, on Linux or macOS:
+
+```bash
+cargo build --features test-store
+mkdir ~/apppass-playground
+cp target/debug/apppass ~/apppass-playground
+cd ~/apppass-playground
+export APPPASS_TEST_STORE="$PWD/store"
+export APPPASS_TEST_CLIPBOARD="$PWD/clipboard.txt"
+```
+
+On Windows, in PowerShell:
+
+```powershell
+cargo build --features test-store
+mkdir ~/apppass-playground
+cp target/debug/apppass.exe ~/apppass-playground
+cd ~/apppass-playground
+$env:APPPASS_TEST_STORE = "$PWD/store"
+$env:APPPASS_TEST_CLIPBOARD = "$PWD/clipboard.txt"
+```
+
+The folder is not protected, so **use made-up data only**. `clipboard.txt` stands in for the
+clipboard; add `--show` to see a password on the screen instead.
+
+### **Generate a password without saving it**
+
+The second one has symbols and no look-alike characters; the third uses only the symbols given:
+
+```bash
+./apppass --generate --show
+./apppass --generate --length 24 --symbols --no-ambiguous --show
+./apppass --generate --length 16 --symbols '%+?' --show
+```
+
+### **Save passwords and find them again**
+
+`--edit` changes the details and never the password. `--list` with a text looks for it in names,
+user names, addresses, tags and notes:
+
+```bash
+./apppass --app gmail --username me@example.com --url https://mail.google.com --tags 'personal, mail'
+./apppass --app github --username octocat --tags work
+./apppass --edit github --url https://github.com
+./apppass --info gmail
+./apppass --list mail
+./apppass --list --json
+./apppass --get gmail --show
+```
+
+### **Undo a password change**
+
+Replace a password, read the one it had before, and make that one current again:
+
+```bash
+./apppass --update gmail
+./apppass --history gmail
+./apppass --get gmail --previous 1 --show
+./apppass --rollback gmail
+```
+
+### **Delete, and change your mind**
+
+`--delete` asks first. A script, with nobody to answer, adds `--yes`:
+
+```bash
+./apppass --delete github
+./apppass --trash
+./apppass --restore github
+```
+
+### **Choose your defaults**
+
+See every setting, change two of them, and put one back to its default:
+
+```bash
+./apppass --config
+./apppass --config length=24
+./apppass --config symbols=on
+./apppass --config length=
+```
+
+### **Back up, and check the backup**
+
+Both ask for the passphrase of the file. The second one reads it and changes nothing:
+
+```bash
+./apppass --export backup.apppass --encrypt
+./apppass --import backup.apppass --encrypted --dry-run
+```
+
+### **Move from another password manager**
+
+Save this as `bitwarden.csv`. It is what Bitwarden exports, with made-up passwords:
+
+```csv
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+,,login,Netflix,,,0,https://netflix.com,me@example.com,Made-Up-Password-1,
+,,login,gmail,,,0,https://mail.google.com,me@example.com,Made-Up-Password-2,
+```
+
+See what it would do, and then import it. This keeps the `gmail` you have and adds `Netflix`:
+
+```bash
+./apppass --import bitwarden.csv --dry-run
+./apppass --import bitwarden.csv --on-conflict skip
+```
+
+### **Protect your vault with a master password**
+
+It needs at least eight characters. Once it is set, `--list` and every other command that uses the
+vault ask for it:
+
+```bash
+./apppass --master-password set
+./apppass --list
+./apppass --master-password status
+./apppass --master-password remove
+```
+
+A script gives it in the `APPPASS_MASTER_PASSWORD` environment variable. Unset the variable when you
+are done: while it is set, `apppass` refuses to work with a vault that has no master password.
+
+### **Use the interactive interface**
+
+```bash
+./apppass --config auto-lock=60
+./apppass --ui
+```
+
+Press `/` to search a list, `Enter` to open an entry, and there `s` to show its password, `e` to edit
+its details and `h` to see its previous passwords. Leave it alone for a minute and it closes, or
+locks if the vault has a master password.
+
+### **Clean up**
+
+Delete the `apppass-playground` folder and close the terminal, which forgets the two variables. To
+use `apppass` for real, run the same commands with an [installed release](#installation).
+
+---
+
+<a id="core-commands"></a>
 ## 🚀 **Core Commands**
 
 ### 🙈 **Where Your Passwords Appear**
@@ -742,7 +895,6 @@ line feed. Any implementation of those two algorithms, libsodium for one, opens 
 
 ---
 
-<a id="verifying-a-release"></a>
 <a id="verifying-a-release"></a>
 ## 🔏 **Verifying a Release**
 
