@@ -3817,3 +3817,44 @@ fn moving_needs_both_vaults_open_and_says_when_the_other_does_not_encrypt() {
     assert_eq!(sandbox.password_of("vpn").unwrap(), password);
     assert!(sandbox.run(&["--vault", "work", "lock"]).status.success());
 }
+
+#[test]
+fn a_mistyped_name_is_answered_with_the_ones_that_look_like_it() {
+    let sandbox = Sandbox::new();
+    for name in ["gmail", "github", "bank"] {
+        assert!(sandbox.run(&["add", name]).status.success());
+    }
+    assert!(sandbox.run(&["delete", "bank", "--yes"]).status.success());
+
+    let output = sandbox.run(&["get", "gmial"]);
+    assert_eq!(output.status.code(), Some(3), "it is only a suggestion");
+    assert!(stderr_of(&output).contains("Did you mean 'gmail'?"), "stderr={}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), "", "a script gets nothing");
+
+    assert!(stderr_of(&sandbox.run(&["--delete", "gihtub", "--yes"])).contains("Did you mean 'github'?"));
+    assert!(stderr_of(&sandbox.run(&["restore", "bnak"])).contains("Did you mean 'bank'?"));
+    assert!(!stderr_of(&sandbox.run(&["get", "amazon"])).contains("Did you mean"));
+}
+
+#[test]
+fn a_locked_vault_does_not_say_which_names_it_has() {
+    let (sandbox, _) = protected_vault();
+
+    let output = sandbox.run(&["get", "gmial"]);
+
+    assert_eq!(output.status.code(), Some(7));
+    assert!(!stderr_of(&output).contains("gmail"), "stderr={}", stderr_of(&output));
+}
+
+#[test]
+fn a_command_without_the_name_of_the_application_is_an_error_when_nobody_can_choose_it() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+
+    for command in ["get", "code", "info", "edit", "update", "delete", "history", "rollback"] {
+        let output = sandbox.run(&[command]);
+        assert_eq!(output.status.code(), Some(2), "{command}: {}", stderr_of(&output));
+        assert_eq!(stdout_of(&output), "");
+    }
+    assert_eq!(sandbox.stdout(&["list"]).trim_end(), "gmail");
+}

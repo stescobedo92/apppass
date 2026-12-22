@@ -21,6 +21,8 @@ enum Subject {
     Required(&'static str, &'static str),
     /// It can be left out.
     Optional(&'static str, &'static str),
+    /// One of the applications in the vault. If it is left out, it is chosen from a list.
+    Application,
 }
 
 const AN_APPLICATION: Subject = Subject::Required("NAME", "The name of the application");
@@ -106,7 +108,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Get a password: copied to the clipboard at a terminal, printed when the output is captured",
         option: "get",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["field", "previous", "show", "clipboard-timeout"],
         variants: &[],
     },
@@ -115,7 +117,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Get the current one-time code (TOTP, 2FA) of an application",
         option: "code",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["show", "clipboard-timeout"],
         variants: &[],
     },
@@ -133,7 +135,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Show what is recorded about an application: never its password",
         option: "info",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["json"],
         variants: &[],
     },
@@ -142,7 +144,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Change what is recorded about an application, without touching its password",
         option: "edit",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["username", "url", "notes", "tags", "rotate-every", "secret", "remove-secret", "totp", "remove-totp"],
         variants: &[],
     },
@@ -151,7 +153,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Replace a password with a new generated one, or with one you type (--custom)",
         option: "update",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &[
             "length",
             "symbols",
@@ -178,7 +180,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &["rm"],
         about: "Move an application to the trash. Asks first; a script must add --yes",
         option: "delete",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["permanent", "yes"],
         variants: &[],
     },
@@ -210,7 +212,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "List the passwords an application had before: never the passwords themselves",
         option: "history",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["json"],
         variants: &[],
     },
@@ -219,7 +221,7 @@ const ALIASES: [Alias; 19] = [
         aliases: &[],
         about: "Make a previous password the current one again",
         option: "rollback",
-        subject: AN_APPLICATION,
+        subject: Subject::Application,
         takes: &["previous"],
         variants: &[],
     },
@@ -491,6 +493,7 @@ impl Alias {
             Subject::None => command,
             Subject::Required(name, help) => command.arg(subject(name, help).required(true)),
             Subject::Optional(name, help) => command.arg(subject(name, help)),
+            Subject::Application => command.arg(application(self.option)),
         };
         for id in self.takes {
             let mut arg = option(options, id);
@@ -519,8 +522,9 @@ impl Alias {
         command
     }
 
-    /// The options that `given` stands for, as they would be typed.
-    fn as_options(&self, options: &Command, given: &ArgMatches) -> Vec<String> {
+    /// The options that `given` stands for, as they would be typed. `chosen` is the application
+    /// that was chosen from a list, if `given` does not name any.
+    fn as_options(&self, options: &Command, given: &ArgMatches, chosen: Option<&String>) -> Vec<String> {
         let said = |id: &str| given.value_source(id) == Some(ValueSource::CommandLine);
         let main =
             self.variants.iter().find(|variant| said(variant.flag)).map_or(self.option, |variant| variant.option);
@@ -536,7 +540,7 @@ impl Alias {
 
         let subject = match self.subject {
             Subject::None => None,
-            _ => given.get_one::<String>(self.option),
+            _ => given.get_one::<String>(self.option).or(chosen),
         };
         let mut typed = vec!["apppass".to_string(), written(main, subject)];
         for id in self.takes.iter().filter(|id| said(id)) {
@@ -569,12 +573,46 @@ fn mixed(command: &Command, given: &ArgMatches) -> Option<String> {
     ))
 }
 
+/// The argument that names an application of the vault, which is called `id`. Without the
+/// interface there is no list to choose it from, and it has to be given.
+fn application(id: &'static str) -> Arg {
+    let argument = Arg::new(id).value_name("NAME");
+    if cfg!(feature = "tui") {
+        argument.help("The name of the application. Leave it out to choose it from a list")
+    } else {
+        argument.required(true).help("The name of the application")
+    }
+}
+
+/// Whether the subcommand `name` works on an application and `given` does not say which.
+pub fn lacks_its_application(name: &str, given: &ArgMatches) -> bool {
+    let alias = ALIASES.iter().find(|alias| alias.name == name);
+    alias.is_some_and(|alias| {
+        matches!(alias.subject, Subject::Application) && given.get_one::<String>(alias.option).is_none()
+    })
+}
+
+/// Ends the program as if the subcommand `name` had been written without its application, which
+/// is what happens when nobody is there to choose one.
+pub fn refuse_without_application(name: &str) -> ! {
+    let mut command = command();
+    command.build();
+    let command = command.find_subcommand_mut(name).expect("it was just parsed");
+    command
+        .error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "the name of the application is missing, and nobody is at a terminal to choose it",
+        )
+        .exit()
+}
+
 /// The options that the subcommand `name` stands for, parsed. `None` if it is not one of
-/// those: it does something that no option does.
-pub fn as_options(name: &str, given: &ArgMatches) -> Option<ArgMatches> {
+/// those: it does something that no option does. `chosen` is the application to use if
+/// `given` does not name any.
+pub fn as_options(name: &str, given: &ArgMatches, chosen: Option<&String>) -> Option<ArgMatches> {
     let alias = ALIASES.iter().find(|alias| alias.name == name)?;
     let options = args::command();
-    let typed = alias.as_options(&options, given);
+    let typed = alias.as_options(&options, given, chosen);
     Some(options.try_get_matches_from(typed).unwrap_or_else(|error| error.exit()))
 }
 
@@ -592,7 +630,7 @@ mod tests {
         let matches = command().try_get_matches_from([&["apppass"], typed].concat()).unwrap();
         let (name, given) = matches.subcommand().unwrap();
         let alias = ALIASES.iter().find(|alias| alias.name == name).unwrap();
-        alias.as_options(&args::command(), given).split_off(1)
+        alias.as_options(&args::command(), given, None).split_off(1)
     }
 
     #[test]
@@ -618,6 +656,22 @@ mod tests {
             (vec!["master-password", "status"], vec!["--master-password=status"]),
         ] {
             assert_eq!(options_for(&typed), options, "{typed:?}");
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn an_application_that_was_chosen_is_used_only_if_none_was_named() {
+        let chosen = "my bank".to_string();
+        for (typed, lacks, options) in [
+            (vec!["apppass", "get", "--show"], true, vec!["--get=my bank", "--show"]),
+            (vec!["apppass", "get", "gmail"], false, vec!["--get=gmail"]),
+        ] {
+            let matches = command().try_get_matches_from(typed).unwrap();
+            let (name, given) = matches.subcommand().unwrap();
+            let alias = ALIASES.iter().find(|alias| alias.name == name).unwrap();
+            assert_eq!(lacks_its_application(name, given), lacks);
+            assert_eq!(alias.as_options(&args::command(), given, Some(&chosen)).split_off(1), options);
         }
     }
 

@@ -29,6 +29,7 @@ use crate::app::password::{
 };
 use crate::app::rotation::{due, parse_interval, Due};
 use crate::app::run;
+use crate::app::search::closest;
 use crate::app::session;
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
 use crate::app::sync::{self, Outcome};
@@ -58,7 +59,12 @@ pub fn run() -> i32 {
         }
     }
     if let Some((name, given)) = apppass.remove_subcommand() {
-        match commands::as_options(&name, &given) {
+        let chosen = match commands::lacks_its_application(&name, &given).then(|| choose_application(&name)) {
+            Some(Ok(chosen)) => Some(chosen),
+            Some(Err(error)) => return finish(Err(error)),
+            None => None,
+        };
+        match commands::as_options(&name, &given, chosen.as_ref()) {
             // Most commands are another way to write an option, and run as that option.
             Some(options) => apppass = options,
             None => return finish(run_command(&name, &given)),
@@ -83,9 +89,67 @@ fn finish(outcome: AppResult<()>) -> i32 {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("Error: {error}");
+            if let Some(names) = meant(&error) {
+                eprintln!("Did you mean {names}?");
+            }
             error.exit_code()
         }
     }
+}
+
+/// The names in the vault that look like the one that `error` says is not there. A vault that
+/// is locked says nothing.
+fn meant(error: &AppError) -> Option<String> {
+    let index = match error {
+        AppError::NotFound(_) | AppError::NotInTrash(_) => crate::app::index::peek()?,
+        _ => return None,
+    };
+    let close = match error {
+        AppError::NotFound(name) => {
+            let alive = index.records().iter().filter(|record| !record.is_expired(now()));
+            closest(alive.map(|record| record.name.as_str()), name)
+        }
+        AppError::NotInTrash(name) => closest(index.trash().iter().map(|deleted| deleted.record.name.as_str()), name),
+        _ => return None,
+    };
+    let quoted: Vec<String> = close.iter().map(|name| format!("'{}'", printable(name))).collect();
+    match quoted.split_last()? {
+        (only, []) => Some(only.clone()),
+        (last, others) => Some(format!("{} or {last}", others.join(", "))),
+    }
+}
+
+/// Lets the user choose which application the command `name` is about.
+#[cfg(feature = "tui")]
+fn choose_application(name: &str) -> AppResult<String> {
+    use std::io::IsTerminal;
+    // Standard output can be captured: `mysql -p"$(apppass get)"`.
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        commands::refuse_without_application(name);
+    }
+    unlock_vault()?;
+    prepare_vault();
+    let records = crate::app::keyring::records()?;
+    if records.is_empty() {
+        return Err(AppError::InvalidInput("there is nothing in the vault to choose from".to_string()));
+    }
+    let limit = crate::app::limits::configured_auto_lock();
+    match crate::ui::pick(records, limit).map_err(|error| AppError::file("the terminal", error))? {
+        crate::ui::Ending::Chosen(name) => Ok(name),
+        crate::ui::Ending::GaveUp => Err(AppError::InvalidInput("no application was chosen".to_string())),
+        crate::ui::Ending::LeftAlone => {
+            lock::forget();
+            Err(AppError::InvalidInput(
+                "the list was closed because no key was pressed for a while (auto-lock)".to_string(),
+            ))
+        }
+    }
+}
+
+/// Without the interface there is no list to choose from, and the name has to be given.
+#[cfg(not(feature = "tui"))]
+fn choose_application(name: &str) -> AppResult<String> {
+    commands::refuse_without_application(name)
 }
 
 /// Runs the interactive interface until it is closed.

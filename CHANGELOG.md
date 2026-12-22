@@ -29,6 +29,9 @@
   vault. It uses only the entries with the tag `git`.
 - `apppass audit` finds the passwords that are used twice, that can be guessed or that are old,
   without any connection. Exit code 8 means that it found something.
+- `apppass get` without a name lets you choose it from a list that narrows as you type; so do `code`,
+  `info`, `edit`, `update`, `delete`, `history` and `rollback`. A name that is not in the vault is
+  answered with the ones that look like it.
 - `apppass rename NAME NEW-NAME`, and `apppass move NAME --to VAULT` to take entries to another vault
   with everything they have.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and

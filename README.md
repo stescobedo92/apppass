@@ -373,6 +373,30 @@ In a script the password is the whole output, so it can be used directly:
 $ export GMAIL_PASSWORD="$(./apppass --get gmail)"
 ```
 
+If you do not remember the name, leave it out and choose it from a list. Type some letters of the
+name, the user name, the address or a tag to narrow it, move with the arrows and press Enter:
+
+```text
+$ ./apppass get
+Which one? mail
+  gmail  me@example.com
+  old mail  [personal]
+Type to search, Enter to choose, Esc to give up
+```
+
+It works with `get`, `code`, `info`, `edit`, `update`, `delete`, `history` and `rollback`. The list is
+not part of the output, so `"$(./apppass get)"` captures only the password. When nobody is at a
+terminal a missing name is an error, as it was. The [auto-lock](#auto-lock) time closes the list too.
+
+A name that is not in the vault is answered with the ones that look like it. Nothing is done with
+them: it is still an error, with the same exit code.
+
+```bash
+$ ./apppass get gmial
+Error: no password is stored for 'gmial'
+Did you mean 'gmail'?
+```
+
 ---
 
 ### 🔄 **List All Applications**
@@ -924,6 +948,7 @@ from 5 to 12 words.
 
 ---
 
+<a id="auto-lock"></a>
 ### 🕗 **Auto-Lock**
 
 Auto-lock belongs to the interactive interface (`--ui`), the only part of `apppass` that stays

@@ -19,6 +19,38 @@ pub fn matches(record: &Record, text: &str) -> bool {
     text.split_whitespace().map(str::to_lowercase).all(|word| haystack.iter().any(|field| field.contains(&word)))
 }
 
+/// Most names that [`closest`] gives.
+#[cfg(feature = "console")]
+const MOST_CLOSE: usize = 3;
+
+/// The ones among `names` that `typed` may have been meant to be, the most alike first: what is
+/// written the same but for the case of the letters, what has it inside, and what is only a few
+/// letters away.
+#[cfg(feature = "console")]
+pub fn closest<'a>(names: impl Iterator<Item = &'a str>, typed: &str) -> Vec<&'a str> {
+    let wanted = typed.trim().to_lowercase();
+    let length = wanted.chars().count();
+    let mut close: Vec<(usize, &str)> = names
+        .filter(|name| *name != typed)
+        .filter_map(|name| {
+            let candidate = name.to_lowercase();
+            let apart = strsim::osa_distance(&candidate, &wanted);
+            let one_has_the_other = |a: &str, b: &str| b.chars().count() >= 3 && a.contains(b);
+            if apart == 0 {
+                Some((0, name))
+            } else if length >= 3 && apart <= (length / 3).min(3) {
+                Some((apart, name))
+            } else if one_has_the_other(&candidate, &wanted) || one_has_the_other(&wanted, &candidate) {
+                Some((4, name))
+            } else {
+                None
+            }
+        })
+        .collect();
+    close.sort();
+    close.into_iter().map(|(_, name)| name).take(MOST_CLOSE).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +71,23 @@ mod tests {
             assert!(matches(&github(), text), "'{text}' should find it");
         }
         assert!(!matches(&github(), "gitlab"));
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn a_mistyped_name_is_close_to_the_one_that_was_meant() {
+        let names = ["bank", "github", "Gmail", "gmail work", "vpn"];
+        let close_to = |typed: &str| closest(names.into_iter(), typed);
+
+        assert_eq!(close_to("gmial"), ["Gmail"]);
+        assert_eq!(close_to("gmail"), ["Gmail", "gmail work"], "the same letters come first");
+        assert_eq!(close_to("gihtub"), ["github"]);
+        assert_eq!(close_to("github.com"), ["github"]);
+        assert_eq!(close_to("bnak"), ["bank"]);
+        assert!(close_to("amazon").is_empty());
+        assert!(close_to("x").is_empty(), "two letters are close to everything");
+        assert!(close_to("vpn").is_empty(), "it is not close to itself");
+        assert!(close_to("").is_empty());
     }
 
     #[test]

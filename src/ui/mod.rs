@@ -2,10 +2,14 @@
 
 mod app;
 mod event;
+#[cfg(feature = "console")]
+mod pick;
 mod ui_render;
 
 pub use app::App;
 pub use event::{Event, EventHandler};
+#[cfg(feature = "console")]
+pub use pick::{pick, Ending};
 
 use crossterm::{
     execute,

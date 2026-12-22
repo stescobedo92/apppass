@@ -16,7 +16,7 @@ categories = ["command-line-utilities"]
 
 [features]
 default = ["console", "tui"]
-console = ["clap", "clap_mangen", "rpassword", "zxcvbn"]
+console = ["clap", "clap_mangen", "rpassword", "strsim", "zxcvbn"]
 tui = ["ratatui", "crossterm"]
 # Test-suite only: replaces the system credential store with plain files in the directory
 # named by APPPASS_TEST_STORE. Never enable it in a release build.
@@ -53,6 +53,10 @@ sha2 = "0.10"
 # How easy a password is to guess, for `apppass audit`: words, names, dates, keyboard rows. A
 # measure of our own would call strong what is not, which is worse than not measuring.
 zxcvbn = { version = "3", default-features = false, optional = true }
+
+# How alike two names are, to say which one was meant by a mistyped one. `clap` already uses it
+# for the same with its commands.
+strsim = { version = "0.11", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Two calls that the standard library does not expose: SetHandleInformation (app::clipboard)
