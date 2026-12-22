@@ -82,7 +82,7 @@ pub fn command() -> Command {
                 .long("master-password")
                 .action(ArgAction::Set)
                 .value_name("ACTION")
-                .help("Protect the vault with a master password that encrypts everything in it (set), replace it (change), go back to no master password (remove), say whether it has one (status), finish encrypting after an interrupted set (repair), print a code to write on paper that opens the vault if it is forgotten (recovery-code), use that code to set another one (recover), or make the vault stop opening with it (remove-recovery-code)"),
+                .help("Protect the vault with a master password that encrypts everything in it (set), replace it (change), go back to no master password (remove), say whether it has one (status), finish encrypting after an interrupted set (repair), print a code to write on paper that opens the vault if it is forgotten (recovery-code), use that code to set another one (recover), make the vault stop opening with it (remove-recovery-code), open it also with Windows Hello (biometric), or no longer (remove-biometric)"),
         )
         .arg(
             Arg::new("generate")

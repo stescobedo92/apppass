@@ -450,6 +450,12 @@ pub fn command() -> Command {
                         .value_name("TIME")
                         .default_value("15m")
                         .help("How long: a number followed by s, m or h, up to 12h"),
+                )
+                .arg(
+                    Arg::new("biometric")
+                        .long("biometric")
+                        .action(ArgAction::SetTrue)
+                        .help("Unlock it with Windows Hello and nothing else, after `master-password biometric`"),
                 ),
         )
         .subcommand(Command::new("lock").about("Lock the vault again before the time given to unlock is up"));

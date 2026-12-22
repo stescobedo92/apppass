@@ -75,6 +75,8 @@ signature = { version = "3", default-features = false, optional = true }
 # and SetConsoleCtrlHandler (app::run). The crate is already in the tree through arboard and
 # rpassword.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+# Windows Hello, for `app::biometric`.
+windows = { version = "0.101", default-features = false, features = ["std", "Foundation", "Security_Credentials", "Security_Cryptography", "Storage_Streams"] }
 # The pipe that `ssh` asks for signatures through: the standard library has only the Unix ones.
 interprocess = { version = "2.4", optional = true }
 

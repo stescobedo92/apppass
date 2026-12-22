@@ -64,11 +64,11 @@
 //! it. If either is interrupted the vault is left part encrypted and part not, and it says
 //! so: [`finish_protecting`] encrypts the rest, which the user must ask for.
 
-use crate::app::base64;
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
 use crate::app::index::{self, Record};
 use crate::app::seal::{self, Cost, Key, KEY_BYTES, SALT_BYTES};
+use crate::app::{base64, biometric};
 use crate::app::{store, FIELDS_SERVICE, HISTORY_SERVICE, META_SERVICE, SECRET_SERVICE, TRASH_SERVICE};
 use keyring::Error as KeyringError;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,8 @@ use zeroize::Zeroizing;
 pub const DESCRIPTOR_KEY: &str = "lock";
 /// Key under which the store keeps what the recovery code opens the vault with, if it has one.
 pub const RECOVERY_KEY: &str = "recovery";
+/// The key under which the store keeps what the computer opens when it recognises its user.
+pub const BIOMETRICS_KEY: &str = "biometrics";
 
 /// The environment variable in which a script gives the master password.
 pub const MASTER_PASSWORD_VARIABLE: &str = "APPPASS_MASTER_PASSWORD";
@@ -100,6 +102,8 @@ enum Opener {
     /// What was written on paper for the day that the master password is forgotten (see
     /// `app::recovery`).
     RecoveryCode,
+    /// What the computer gives when it recognises its user (see `app::biometric`).
+    Biometrics,
 }
 
 impl Opener {
@@ -108,6 +112,7 @@ impl Opener {
         match self {
             Opener::MasterPassword => DESCRIPTOR_KEY,
             Opener::RecoveryCode => RECOVERY_KEY,
+            Opener::Biometrics => BIOMETRICS_KEY,
         }
     }
 
@@ -117,6 +122,7 @@ impl Opener {
         match self {
             Opener::MasterPassword => "apppass data key",
             Opener::RecoveryCode => "apppass data key for recovery",
+            Opener::Biometrics => "apppass data key for biometrics",
         }
     }
 
@@ -124,13 +130,29 @@ impl Opener {
         match self {
             Opener::MasterPassword => "master password",
             Opener::RecoveryCode => "recovery code",
+            Opener::Biometrics => "biometric unlocking",
         }
+    }
+
+    /// What is said when the vault does not open with it.
+    fn missing(self) -> AppError {
+        AppError::InvalidInput(match self {
+            Opener::MasterPassword => "the vault has no master password".to_string(),
+            Opener::RecoveryCode => "the vault has no recovery code".to_string(),
+            Opener::Biometrics => format!(
+                "the vault does not open with {}: `apppass master-password biometric` sets it up",
+                biometric::CALLED
+            ),
+        })
     }
 
     fn wrong(self) -> AppError {
         match self {
             Opener::MasterPassword => AppError::WrongMasterPassword,
             Opener::RecoveryCode => AppError::WrongRecoveryCode,
+            Opener::Biometrics => AppError::NotRecognised(
+                "its key is not the one that it was set up with, as when the PIN is reset. Set it up again".to_string(),
+            ),
         }
     }
 }
@@ -237,9 +259,11 @@ impl Descriptor {
         store::entry(META_SERVICE, opener.key()).map_err(AppError::Store)?.set_password(&text).map_err(AppError::Store)
     }
 
-    fn remove(opener: Opener) -> AppResult<()> {
+    /// Removes what is kept for `opener` and returns whether there was something.
+    fn remove(opener: Opener) -> AppResult<bool> {
         match store::entry(META_SERVICE, opener.key()).map_err(AppError::Store)?.delete_credential() {
-            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(KeyringError::NoEntry) => Ok(false),
             Err(error) => Err(AppError::Store(error)),
         }
     }
@@ -496,8 +520,9 @@ pub fn protect(master_password: &str) -> AppResult<()> {
                     .to_string(),
             ));
         }
-        // A recovery code that was left there is of another key.
+        // What was left there for these is of another key.
         Descriptor::remove(Opener::RecoveryCode)?;
+        Descriptor::remove(Opener::Biometrics)?;
         // The means to decrypt is stored before anything is encrypted.
         descriptor.write(Opener::MasterPassword)?;
         with_state(|state| {
@@ -593,10 +618,10 @@ pub fn set_recovery_code(code: &str) -> AppResult<()> {
 /// what it keeps cannot be understood.
 #[cfg_attr(not(feature = "console"), allow(dead_code))]
 pub fn has_recovery_code() -> AppResult<bool> {
-    let Some(recovery) = Descriptor::read(Opener::RecoveryCode)? else {
-        return Ok(false);
-    };
-    Ok(Descriptor::read(Opener::MasterPassword)?.is_none_or(|descriptor| descriptor.id == recovery.id))
+    Ok(match Descriptor::read(Opener::RecoveryCode)? {
+        Some(kept) => Descriptor::read(Opener::MasterPassword)?.is_none_or(|descriptor| descriptor.id == kept.id),
+        None => false,
+    })
 }
 
 /// The recovery code no longer opens the vault.
@@ -606,7 +631,7 @@ pub fn has_recovery_code() -> AppResult<bool> {
 /// [`AppError::Store`] if the credential store fails.
 #[cfg_attr(not(feature = "console"), allow(dead_code))]
 pub fn remove_recovery_code() -> AppResult<()> {
-    index::transaction(|_vault| Descriptor::remove(Opener::RecoveryCode))
+    index::transaction(|_vault| Descriptor::remove(Opener::RecoveryCode).map(drop))
 }
 
 /// Unlocks the vault with its recovery code, to give it another master password with
@@ -622,23 +647,27 @@ pub fn remove_recovery_code() -> AppResult<()> {
 /// vault. The vault stays locked in all of them.
 #[cfg_attr(not(feature = "console"), allow(dead_code))]
 pub fn unlock_with_recovery_code(code: &str) -> AppResult<()> {
-    let recovery = Descriptor::read(Opener::RecoveryCode)?
-        .ok_or_else(|| AppError::InvalidInput("the vault has no recovery code".to_string()))?;
-    let key = recovery.unwrap(Opener::RecoveryCode, code)?;
+    let kept = Descriptor::read(Opener::RecoveryCode)?.ok_or_else(|| Opener::RecoveryCode.missing())?;
+    unlock_with(Opener::RecoveryCode, kept, code)
+}
+
+/// Unlocks the vault with what is `kept` for `opener`, if `secret` is what it was made with.
+fn unlock_with(opener: Opener, kept: Descriptor, secret: &str) -> AppResult<()> {
+    let key = kept.unwrap(opener, secret)?;
     let not_its_key = || {
-        AppError::Inconsistent(
-            "the recovery code is right, but what it opens is not the key of this vault: something else changed the \
-             credential store. Nothing was changed"
-                .to_string(),
-        )
+        AppError::Inconsistent(format!(
+            "what the {} opens is not the key of this vault: something else changed the credential store. Nothing \
+             was changed",
+            opener.called()
+        ))
     };
-    // Both are kept in the same place, and either can have been put there by someone else. What
+    // All of it is kept in the same place, and can have been put there by someone else. What
     // decides is that the list of the vault, which it always has, decrypts with the key.
     let descriptor = Descriptor::read(Opener::MasterPassword)?;
-    if descriptor.is_some_and(|descriptor| descriptor.id != recovery.id) {
+    if descriptor.is_some_and(|descriptor| descriptor.id != kept.id) {
         return Err(not_its_key());
     }
-    with_state(|state| *state = State::Unlocked { key, id: recovery.id, converting: None });
+    with_state(|state| *state = State::Unlocked { key, id: kept.id, converting: None });
     index::load().map(drop).map_err(|error| {
         with_state(|state| *state = State::Locked);
         match error {
@@ -662,6 +691,68 @@ pub fn change_master_password_after_recovery(new_master_password: &str) -> AppRe
         Descriptor::wrapping(Opener::MasterPassword, &key, &id, new_master_password)?.write(Opener::MasterPassword)?;
     }
     change_master_password(new_master_password)
+}
+
+/// Makes the computer open the vault when it recognises its user, besides the master password.
+/// It asks for the user twice: to make a key and to use it.
+///
+/// # Errors
+///
+/// [`AppError::Locked`] if the vault is not unlocked; [`AppError::InvalidInput`] if it has no
+/// master password, or if the computer cannot do it; [`AppError::NotRecognised`] if the user is
+/// not recognised.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn set_biometrics() -> AppResult<()> {
+    let (key, id) = unlocked_key()?;
+    biometric::make_key()?;
+    // What there was is of a key that is not there any more.
+    Descriptor::remove(Opener::Biometrics)?;
+    let secret = biometric::secret_from(&Descriptor::context(Opener::Biometrics, &id))?;
+    let descriptor = Descriptor::wrapping(Opener::Biometrics, &key, &id, &secret)?;
+    index::transaction(|_vault| match state()? {
+        State::Unlocked { id: current, .. } if current == id => descriptor.write(Opener::Biometrics),
+        _ => Err(AppError::Locked),
+    })
+}
+
+/// Whether the computer opens the vault when it recognises its user.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the credential store cannot be read; [`AppError::Inconsistent`] if
+/// what it keeps cannot be understood.
+pub fn has_biometrics() -> AppResult<bool> {
+    let kept = Descriptor::read(Opener::Biometrics)?;
+    let descriptor = Descriptor::read(Opener::MasterPassword)?;
+    Ok(kept.zip(descriptor).is_some_and(|(kept, descriptor)| kept.id == descriptor.id))
+}
+
+/// The computer no longer opens the vault.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the credential store fails.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn remove_biometrics() -> AppResult<()> {
+    index::transaction(|_vault| Descriptor::remove(Opener::Biometrics))?;
+    biometric::forget_key();
+    Ok(())
+}
+
+/// Unlocks the vault if the computer recognises its user, which it asks for.
+///
+/// # Errors
+///
+/// [`AppError::InvalidInput`] if it was not set up; [`AppError::NotRecognised`] if the user is
+/// not recognised; [`AppError::Inconsistent`] if what it opens is not the key of the vault. The
+/// vault stays locked in all of them.
+pub fn unlock_with_biometrics() -> AppResult<()> {
+    let kept = Descriptor::read(Opener::Biometrics)?.ok_or_else(|| Opener::Biometrics.missing())?;
+    if Descriptor::read(Opener::MasterPassword)?.is_none() {
+        return Err(the_master_password_is_gone());
+    }
+    let secret = biometric::secret_from(&Descriptor::context(Opener::Biometrics, &kept.id))?;
+    unlock_with(Opener::Biometrics, kept, &secret)
 }
 
 /// Removes the master password of an unlocked vault: everything is decrypted and stored as
@@ -993,8 +1084,11 @@ pub fn destroy_values(index: &index::Index) -> AppResult<()> {
 
 /// Throws away the means to decrypt the vault, once nothing of it is left.
 pub fn destroy_descriptor() -> AppResult<()> {
+    if Descriptor::remove(Opener::Biometrics)? {
+        biometric::forget_key();
+    }
     Descriptor::remove(Opener::RecoveryCode)?;
-    Descriptor::remove(Opener::MasterPassword)
+    Descriptor::remove(Opener::MasterPassword).map(drop)
 }
 
 /// Which way the whole vault is being converted.
@@ -1446,6 +1540,106 @@ mod tests {
         let descriptor = store::entry(META_SERVICE, DESCRIPTOR_KEY).unwrap().get_password().unwrap();
         store::entry(META_SERVICE, RECOVERY_KEY).unwrap().set_password(&descriptor).unwrap();
         assert!(matches!(unlock_with_recovery_code(FORGOTTEN), Err(AppError::WrongRecoveryCode)));
+    }
+
+    /// Says what a computer that can recognise its user answers from now on.
+    fn the_user_is_recognised(answer: &str) {
+        use crate::app::biometric::system::{ANSWER, KEYS};
+        store::shared_entry(KEYS, ANSWER).unwrap().set_password(answer).unwrap();
+    }
+
+    /// A protected vault that the computer opens when it recognises its user, locked.
+    fn a_vault_that_opens_with_a_finger() {
+        a_vault_in_use();
+        the_user_is_recognised("yes");
+        protect(FORGOTTEN).unwrap();
+        set_biometrics().unwrap();
+        forget();
+    }
+
+    #[test]
+    fn the_vault_opens_when_the_computer_recognises_its_user() {
+        a_vault_that_opens_with_a_finger();
+        assert!(has_biometrics().unwrap());
+        assert!(matches!(get_from_keyring("gmail"), Err(AppError::Locked)));
+
+        unlock_with_biometrics().unwrap();
+        assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
+
+        forget();
+        the_user_is_recognised("no");
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::NotRecognised(_))));
+        assert!(is_locked().unwrap());
+        unlock(FORGOTTEN).unwrap();
+    }
+
+    #[test]
+    fn it_is_not_set_up_where_it_cannot_be_used_nor_in_a_vault_that_is_not_open() {
+        a_vault_in_use();
+        assert!(matches!(set_biometrics(), Err(AppError::InvalidInput(_))), "there is no master password to spare");
+        protect(FORGOTTEN).unwrap();
+        assert!(matches!(set_biometrics(), Err(AppError::InvalidInput(_))), "the computer has no such thing");
+        the_user_is_recognised("no");
+        assert!(matches!(set_biometrics(), Err(AppError::NotRecognised(_))));
+        assert!(!has_biometrics().unwrap());
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::InvalidInput(_))));
+        forget();
+        the_user_is_recognised("yes");
+        assert!(matches!(set_biometrics(), Err(AppError::Locked)));
+    }
+
+    #[test]
+    fn the_computer_opens_nothing_with_another_key_than_the_one_it_was_set_up_with() {
+        a_vault_that_opens_with_a_finger();
+        // What happens when the PIN is reset, or the security chip is cleared.
+        crate::app::biometric::make_key().unwrap();
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::NotRecognised(_))));
+        assert!(is_locked().unwrap());
+
+        crate::app::biometric::forget_key();
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::NotRecognised(_))));
+        // It is set up again, and it is good again.
+        unlock(FORGOTTEN).unwrap();
+        set_biometrics().unwrap();
+        forget();
+        unlock_with_biometrics().unwrap();
+    }
+
+    #[test]
+    fn something_put_in_the_store_that_the_computer_opens_is_not_taken_for_the_key_of_the_vault() {
+        a_vault_that_opens_with_a_finger();
+        let mut descriptor = Descriptor::read(Opener::Biometrics).unwrap().unwrap();
+        // The one who wrote it can ask the computer too, and does not know the key of the vault.
+        let secret = crate::app::biometric::secret_from(&Descriptor::context(Opener::Biometrics, &descriptor.id));
+        let theirs: Key = Zeroizing::new([7; KEY_BYTES]);
+        descriptor = Descriptor::wrapping(Opener::Biometrics, &theirs, &descriptor.id, &secret.unwrap()).unwrap();
+        descriptor.write(Opener::Biometrics).unwrap();
+
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::Inconsistent(_))));
+        assert!(is_locked().unwrap());
+    }
+
+    #[test]
+    fn it_goes_on_when_the_master_password_changes_and_goes_when_it_is_removed() {
+        use crate::app::biometric::system::KEYS;
+        a_vault_that_opens_with_a_finger();
+        unlock(FORGOTTEN).unwrap();
+        change_master_password(NEW).unwrap();
+        forget();
+        unlock_with_biometrics().unwrap();
+
+        remove_biometrics().unwrap();
+        assert!(!has_biometrics().unwrap());
+        assert!(store::shared_entry(KEYS, "apppass").unwrap().get_password().is_err(), "nor is its key left");
+        forget();
+        assert!(matches!(unlock_with_biometrics(), Err(AppError::InvalidInput(_))));
+
+        unlock(NEW).unwrap();
+        set_biometrics().unwrap();
+        unprotect().unwrap();
+        assert!(!has_biometrics().unwrap());
+        assert!(store::entry(META_SERVICE, BIOMETRICS_KEY).unwrap().get_password().is_err());
+        assert!(store::shared_entry(KEYS, "apppass").unwrap().get_password().is_err());
     }
 
     #[test]

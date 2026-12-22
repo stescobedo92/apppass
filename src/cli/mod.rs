@@ -10,6 +10,7 @@ mod output;
 mod ssh;
 
 use crate::app::audit::audit;
+use crate::app::biometric;
 use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
@@ -43,7 +44,7 @@ use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
     describe_kind, describe_problem, describe_record, describe_time, describe_trash, export_warning,
     print_recovery_code, read_master_password, read_new_password, read_passphrase, read_recovery_code, read_secret,
-    strength, Delivery,
+    someone_can_answer, strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -257,7 +258,7 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
             prepare_vault();
             run_audit(old, given.get_flag("leaked"), given.get_flag("json"))
         }
-        "unlock" => open_session(parse_session(text("for").unwrap_or_default())?),
+        "unlock" => open_session(parse_session(text("for").unwrap_or_default())?, given.get_flag("biometric")),
         "lock" => close_session(),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
@@ -675,7 +676,28 @@ fn unlock_vault() -> AppResult<()> {
             return Ok(());
         }
     }
+    unlock_as_the_user_prefers()
+}
+
+/// Unlocks the vault with the computer, if it was set up to and its user is there to be
+/// recognised, or else with the master password.
+fn unlock_as_the_user_prefers() -> AppResult<()> {
+    let given = std::env::var_os(lock::MASTER_PASSWORD_VARIABLE).is_some();
+    // From another computer the question would be on a screen that nobody is looking at.
+    let is_there = someone_can_answer() && std::env::var_os("SSH_CONNECTION").is_none();
+    // What cannot be read about it is not a reason to stop: the master password is.
+    if !given && is_there && lock::is_locked()? && lock::has_biometrics().unwrap_or(false) {
+        match unlock_with_the_computer() {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("{error}."),
+        }
+    }
     unlock_with_the_master_password()
+}
+
+fn unlock_with_the_computer() -> AppResult<()> {
+    eprintln!("Waiting for {}. Its window may be behind this one.", biometric::CALLED);
+    lock::unlock_with_biometrics()
 }
 
 /// Unlocks the vault with its master password, even if there is a session: for what whoever
@@ -688,13 +710,19 @@ fn unlock_with_the_master_password() -> AppResult<()> {
 }
 
 /// `apppass unlock`: keeps the vault unlocked for `seconds`.
-fn open_session(seconds: u64) -> AppResult<()> {
+/// With `biometric`, only if the computer recognises its user, and without asking for the master
+/// password.
+fn open_session(seconds: u64, biometric: bool) -> AppResult<()> {
     if !lock::is_protected()? {
         return Err(AppError::InvalidInput(
             "the vault has no master password, so there is nothing to unlock".to_string(),
         ));
     }
-    unlock_with_the_master_password()?;
+    if biometric {
+        unlock_with_the_computer()?;
+    } else {
+        unlock_as_the_user_prefers()?;
+    }
     session::start(seconds)?;
     println!("The vault is unlocked for {}. `apppass lock` locks it before.", describe_time(seconds));
     Ok(())
@@ -711,8 +739,18 @@ fn close_session() -> AppResult<()> {
 }
 
 /// What can be done with the master password.
-const MASTER_PASSWORD_ACTIONS: [&str; 8] =
-    ["set", "change", "remove", "status", "repair", "recovery-code", "recover", "remove-recovery-code"];
+const MASTER_PASSWORD_ACTIONS: [&str; 10] = [
+    "set",
+    "change",
+    "remove",
+    "status",
+    "repair",
+    "recovery-code",
+    "recover",
+    "remove-recovery-code",
+    "biometric",
+    "remove-biometric",
+];
 
 /// An older code opens what someone copied when it was good, and says so nowhere else.
 fn say_what_the_old_code_still_opens() {
@@ -740,6 +778,9 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
                 println!("The vault has a master password: everything in it is stored encrypted.");
                 if let Some(seconds) = session::seconds_left()? {
                     println!("It is unlocked for {} more; `apppass lock` ends it.", describe_time(seconds));
+                }
+                if lock::has_biometrics()? {
+                    println!("{} opens it too.", biometric::CALLED);
                 }
                 if lock::has_recovery_code()? {
                     println!("It has a recovery code, for the day that the master password is forgotten.");
@@ -811,6 +852,30 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
                 say_what_the_old_code_still_opens();
             } else {
                 println!("The vault had no recovery code.");
+            }
+        }
+        "biometric" => {
+            unlock_with_the_master_password()?;
+            eprintln!(
+                "{} asks twice: to make a key for the vault and to use it. Its window may be behind this one.",
+                biometric::CALLED
+            );
+            lock::set_biometrics()?;
+            println!("{} opens the vault now. The master password still does.", biometric::CALLED);
+            eprintln!(
+                "Any program that runs as you can ask {} the same, and you would open the vault to it: refuse when \
+                 you have not just run apppass.",
+                biometric::CALLED
+            );
+        }
+        "remove-biometric" => {
+            unlock_with_the_master_password()?;
+            let had_it = lock::has_biometrics()?;
+            lock::remove_biometrics()?;
+            if had_it {
+                println!("{} does not open the vault any more.", biometric::CALLED);
+            } else {
+                println!("{} did not open the vault.", biometric::CALLED);
             }
         }
         "recover" => {

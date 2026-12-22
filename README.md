@@ -88,6 +88,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
 - 📱 **QR Codes**: Set up one-time codes from [a screenshot](#one-time-codes), and [show a password](#qr) for a phone to read.
+- 👆 **Windows Hello**: [Open the vault](#windows-hello) with your finger, your face or your PIN instead of typing the master password.
 - 🧾 **Recovery Code**: [A code to write on paper](#recovery-code) that opens the vault the day that the master password is forgotten.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
@@ -1247,6 +1248,40 @@ $ ./apppass master-password remove-recovery-code
 - **It asks for the master password even if the vault is unlocked**, so that nobody makes one for
   themselves from a session that was left open.
 
+<a id="windows-hello"></a>
+#### With your finger or your face
+
+On Windows, the vault can also open with Windows Hello: the finger, the face or the PIN with which you
+sign in to the computer.
+
+```bash
+$ ./apppass master-password biometric
+Master password:
+Windows Hello asks twice: to make a key for the vault and to use it. Its window may be behind this one.
+Windows Hello opens the vault now. The master password still does.
+
+$ ./apppass get gmail
+Waiting for Windows Hello. Its window may be behind this one.
+Password for 'gmail' copied to the clipboard. It will be cleared in 45 seconds.
+
+$ ./apppass unlock --biometric --for 1h     # and nothing else is asked for an hour
+$ ./apppass master-password remove-biometric
+```
+
+- **If it does not recognise you, or you cancel it, the master password is asked for.** Scripts and
+  sessions of `ssh` are not asked with a window that nobody would see: they need the master password.
+- **It is not a yes or a no.** Windows makes a key for the vault, in the security chip of the computer if
+  it has one, and uses it only when it recognises you. What opens the vault is worked out with that key,
+  and is not stored.
+- **The PIN opens it too**, so the vault is as hard to open as your PIN is to guess, in your computer. If you
+  reset the PIN, that key may be gone: use the master password and set it up again.
+- **Refuse if you have not just run `apppass`.** Another program that runs as you can ask Windows Hello for the
+  same, and by accepting you would open the vault to it.
+- **To change or remove the master password, to make a recovery code and to set this up, the master password is
+  needed.** Do not forget it: Windows Hello works only in this computer.
+- **There is no Touch ID.** macOS keeps a key under it only for programs signed with a certificate of Apple,
+  which `apppass` does not have. Asking for the finger without a key behind it would protect nothing.
+
 <a id="unlock-session"></a>
 #### Not typing it every time
 
@@ -1582,7 +1617,7 @@ Frontier Foundation, licensed under
 
 ## 🚀 **Next Steps**
 
-- Unlocking with Windows Hello or Touch ID.
+- Unlocking with Touch ID, which needs the binaries to be signed for macOS.
 - Archives for Linux ARM64 and for Macs with Intel processors.
 - Binaries signed for Windows and macOS (see [`packaging/README.md`](packaging/README.md#code-signing)).
 

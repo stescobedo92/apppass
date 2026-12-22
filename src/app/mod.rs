@@ -3,6 +3,7 @@ pub mod audit;
 #[cfg(feature = "console")]
 pub mod backup;
 pub mod base64;
+pub mod biometric;
 pub mod browser;
 pub mod clipboard;
 pub mod details;

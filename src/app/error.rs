@@ -45,6 +45,8 @@ pub enum AppError {
     WrongMasterPassword,
     /// What was given is not the recovery code of the vault.
     WrongRecoveryCode,
+    /// The computer did not recognise its user, for this reason.
+    NotRecognised(String),
 }
 
 /// Result of an apppass operation.
@@ -63,7 +65,10 @@ impl AppError {
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
-            AppError::Locked | AppError::WrongMasterPassword | AppError::WrongRecoveryCode => 7,
+            AppError::Locked
+            | AppError::WrongMasterPassword
+            | AppError::WrongRecoveryCode
+            | AppError::NotRecognised(_) => 7,
             AppError::NeedsAttention(_) => 8,
         }
     }
@@ -124,6 +129,9 @@ impl fmt::Display for AppError {
             ),
             AppError::WrongMasterPassword => write!(f, "that is not the master password of the vault"),
             AppError::WrongRecoveryCode => write!(f, "that is not the recovery code of the vault"),
+            AppError::NotRecognised(reason) => {
+                write!(f, "{} did not open the vault: {}", crate::app::biometric::CALLED, printable(reason))
+            }
             AppError::Store(source) => write!(f, "the credential store failed: {source}"),
             AppError::File { path, source } => write!(f, "cannot access '{}': {source}", printable(path)),
         }

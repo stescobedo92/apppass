@@ -38,6 +38,8 @@
 - `apppass edit github --totp --image FILE` sets up the one-time codes from a screenshot of the QR code
   of the site, and `apppass get NAME --qr` shows a password as a QR code for a phone. With the tag
   `wifi`, that code joins the wireless network.
+- On Windows, `apppass master-password biometric` makes the vault open also with Windows Hello, and
+  `apppass unlock --biometric` opens it for a while. The master password still works.
 - `apppass master-password recovery-code` prints a code to write on paper. If the master password is
   forgotten, `apppass master-password recover` asks for that code and sets another one.
 - `apppass backup` saves an encrypted copy of the vault in a folder and deletes the oldest ones. With

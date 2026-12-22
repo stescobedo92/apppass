@@ -4393,6 +4393,100 @@ fn an_audit_that_could_not_ask_about_the_leaks_does_not_say_that_all_is_well() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Opening the vault when the computer recognises its user
+// ---------------------------------------------------------------------------------------
+
+impl Sandbox {
+    /// Says what a computer that can recognise its user answers from now on. Nothing is asked
+    /// to the one where the tests run: see `app::biometric::system`.
+    fn the_user_is_recognised(&self, answer: &str) {
+        self.store_directly("apppass-test-hello", "answer", answer);
+    }
+}
+
+/// [`protected_vault`], which also opens when the computer recognises its user.
+fn vault_that_opens_with_a_finger() -> (Sandbox, String) {
+    let (sandbox, password) = protected_vault();
+    sandbox.the_user_is_recognised("yes");
+    let set = sandbox.unlocked(&["master-password", "biometric"]);
+    assert!(set.status.success(), "stderr={}", stderr_of(&set));
+    (sandbox, password)
+}
+
+#[test]
+fn at_a_terminal_the_computer_opens_the_vault_in_the_place_of_the_master_password() {
+    let (sandbox, password) = vault_that_opens_with_a_finger();
+
+    let opened = sandbox.at_a_terminal(&["get", "gmail", "--show"]);
+    assert!(opened.status.success(), "stderr={}", stderr_of(&opened));
+    assert!(stdout_of(&opened).contains(&password));
+
+    sandbox.the_user_is_recognised("no");
+    let refused = sandbox.at_a_terminal(&["get", "gmail", "--show"]);
+    assert_eq!(refused.status.code(), Some(7), "the master password is asked for, and there is nobody to give it");
+    assert!(stderr_of(&refused).contains("Windows Hello did not open the vault"), "{}", stderr_of(&refused));
+    assert!(sandbox.unlocked(&["get", "gmail"]).status.success());
+}
+
+#[test]
+fn the_computer_is_not_asked_where_its_user_would_not_see_it() {
+    let (sandbox, _) = vault_that_opens_with_a_finger();
+
+    let script = sandbox.run(&["get", "gmail"]);
+    assert_eq!(script.status.code(), Some(7), "stdout={}", stdout_of(&script));
+    assert!(!stderr_of(&script).contains("Hello"), "{}", stderr_of(&script));
+    let remote = [("APPPASS_TEST_TTY", "1"), ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")];
+    assert_eq!(sandbox.run_with_env(&remote, &["get", "gmail", "--show"]).status.code(), Some(7));
+}
+
+#[test]
+fn unlock_can_ask_the_computer_and_nothing_else() {
+    let (sandbox, password) = vault_that_opens_with_a_finger();
+
+    sandbox.the_user_is_recognised("no");
+    let refused = sandbox.run(&["unlock", "--biometric", "--for", "60s"]);
+    assert_eq!(refused.status.code(), Some(7), "stderr={}", stderr_of(&refused));
+    sandbox.the_user_is_recognised("yes");
+    let opened = sandbox.run(&["unlock", "--biometric", "--for", "60s"]);
+    assert!(opened.status.success(), "stderr={}", stderr_of(&opened));
+
+    assert_eq!(sandbox.password_of("gmail"), Some(password));
+    assert!(sandbox.run(&["lock"]).status.success());
+    assert_eq!(sandbox.password_of("gmail"), None);
+}
+
+#[test]
+fn what_the_master_password_protects_from_who_finds_the_computer_open_still_asks_for_it() {
+    let (sandbox, _) = vault_that_opens_with_a_finger();
+
+    for action in ["change", "remove", "recovery-code", "biometric", "remove-biometric"] {
+        let output = sandbox.at_a_terminal(&["master-password", action]);
+        assert_eq!(output.status.code(), Some(7), "{action}: stderr={}", stderr_of(&output));
+    }
+}
+
+#[test]
+fn opening_the_vault_with_the_computer_is_set_up_and_removed() {
+    let (sandbox, _) = protected_vault();
+    let nowhere = sandbox.unlocked(&["master-password", "biometric"]);
+    assert_eq!(nowhere.status.code(), Some(5), "stderr={}", stderr_of(&nowhere));
+    let not_yet = sandbox.run(&["unlock", "--biometric"]);
+    assert_eq!(not_yet.status.code(), Some(5), "stderr={}", stderr_of(&not_yet));
+    assert!(!sandbox.stdout(&["master-password", "status"]).contains("Windows Hello"));
+
+    sandbox.the_user_is_recognised("yes");
+    assert!(sandbox.unlocked(&["master-password", "biometric"]).status.success());
+    assert!(sandbox.stdout(&["master-password", "status"]).contains("Windows Hello"));
+    assert!(sandbox.unlocked(&["master-password", "remove-biometric"]).status.success());
+    assert!(!sandbox.stdout(&["master-password", "status"]).contains("Windows Hello"));
+    assert_eq!(sandbox.at_a_terminal(&["get", "gmail"]).status.code(), Some(7));
+
+    let unprotected = Sandbox::new();
+    unprotected.the_user_is_recognised("yes");
+    assert_eq!(unprotected.run(&["master-password", "biometric"]).status.code(), Some(5));
+}
+
+// ---------------------------------------------------------------------------------------
 // SSH keys and their agent
 // ---------------------------------------------------------------------------------------
 
