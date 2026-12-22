@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0 (unreleased)
+
+### Added
+
+- Commands: `apppass get gmail` for `apppass --get gmail`, `add`, `list`, `update`, `delete` and
+  the rest. They do what the options do, which keep working. `add NAME --custom` stores a password
+  that you type, which had no way of being done from the command line.
+- `apppass completions` prints a completion script for bash, zsh, fish or PowerShell, which also
+  completes the names in the vault. `apppass man` prints the manual page.
+
 ## 2.0.0 (2026-12-21)
 
 A security release. It resolves the 26 findings of the security review of December 2026, and

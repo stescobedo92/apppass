@@ -1672,7 +1672,7 @@ fn every_process_that_apppass_starts_is_started_without_the_master_password() {
     // inherits unless it is taken out. Each place that starts one must take it out.
     let mut started = 0;
     for (name, text) in project_files_under("src") {
-        if name.ends_with("cli/args.rs") {
+        if text.contains("use clap::") && !text.contains("std::process") {
             continue; // `Command` there is the description of the command line
         }
         let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -3087,4 +3087,150 @@ fn unsafe_code_is_denied_with_exactly_one_reviewed_exception() {
     let mutable_statics =
         project_files_under("src").into_iter().filter(|(_, text)| text.contains("static mut ")).count();
     assert_eq!(mutable_statics, 0, "mutable statics are shared state without synchronisation");
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands: `apppass get gmail` for `apppass --get gmail`.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_commands_do_what_the_options_do() {
+    let sandbox = Sandbox::new();
+
+    assert!(sandbox.run(&["add", "gmail", "--username", "me@example.com", "--length", "40"]).status.success());
+    let password = sandbox.stdout(&["get", "gmail"]);
+    assert_eq!(password.trim_end().chars().count(), 40);
+    assert_eq!(password, sandbox.stdout(&["--get", "gmail"]), "both ways give the same");
+    assert_eq!(sandbox.stdout(&["ls"]), "gmail\n");
+    assert!(sandbox.stdout(&["info", "gmail"]).contains("me@example.com"));
+
+    assert!(sandbox.run(&["update", "gmail"]).status.success());
+    assert_ne!(sandbox.stdout(&["get", "gmail"]), password);
+    assert_eq!(sandbox.stdout(&["get", "gmail", "--previous", "1"]), password);
+    assert!(sandbox.run(&["rollback", "gmail"]).status.success());
+    assert_eq!(sandbox.stdout(&["get", "gmail"]), password);
+
+    assert_eq!(sandbox.run(&["rm", "gmail"]).status.code(), Some(5), "a script must say --yes");
+    assert!(sandbox.run(&["rm", "gmail", "--yes"]).status.success());
+    assert_eq!(sandbox.run(&["get", "gmail"]).status.code(), Some(3));
+    assert!(sandbox.stdout(&["trash"]).contains("gmail"));
+    assert!(sandbox.run(&["restore", "gmail"]).status.success());
+    assert!(sandbox.run(&["doctor"]).status.success());
+}
+
+#[test]
+fn a_password_of_ones_own_is_added_from_standard_input() {
+    let sandbox = Sandbox::new();
+
+    let added = sandbox.run_with_input(&["add", "bank", "--custom", "--tags", "money"], "My-Own-Passw0rd\n");
+
+    assert!(added.status.success(), "stderr={}", stderr_of(&added));
+    assert!(!stdout_of(&added).contains("My-Own-Passw0rd") && !stderr_of(&added).contains("My-Own-Passw0rd"));
+    assert_eq!(sandbox.password_of("bank").as_deref(), Some("My-Own-Passw0rd"));
+    assert!(sandbox.stdout(&["info", "bank"]).contains("money"));
+
+    let again = sandbox.run_with_input(&["add", "bank", "--custom"], "Another-Passw0rd\n");
+    assert_eq!(again.status.code(), Some(4), "it never replaces one that is there");
+    assert_eq!(sandbox.password_of("bank").as_deref(), Some("My-Own-Passw0rd"));
+}
+
+#[test]
+fn a_command_and_an_option_are_not_mixed() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+
+    let mixed = sandbox.run(&["--delete", "gmail", "--yes", "list"]);
+
+    assert_eq!(mixed.status.code(), Some(2), "stdout={}", stdout_of(&mixed));
+    assert!(sandbox.password_of("gmail").is_some(), "and nothing of it was done");
+}
+
+#[test]
+fn completing_offers_the_names_in_the_vault_and_never_opens_a_locked_one() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+    assert!(sandbox.run(&["add", "github"]).status.success());
+
+    assert_eq!(sandbox.stdout(&["__complete", ":g", "get"]), "github\ngmail\n");
+    assert_eq!(sandbox.stdout(&["__complete", ":--pre", "get", "gmail"]), "--previous\n");
+
+    let (locked, _) = protected_vault();
+    let asked = locked.run(&["__complete", ":", "get"]);
+    assert!(asked.status.success());
+    assert_eq!((stdout_of(&asked), stderr_of(&asked)), (String::new(), String::new()));
+}
+
+#[test]
+fn completing_does_not_convert_a_vault_of_version_1() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.dir.join("store")).unwrap();
+    std::fs::write(sandbox.stored_file("apppass", "apppass_index"), "gmail").unwrap();
+    std::fs::write(sandbox.stored_file("apppass", "gmail"), "s3cret").unwrap();
+
+    sandbox.run(&["__complete", ":g", "get"]);
+
+    assert!(sandbox.stored_file("apppass", "apppass_index").exists(), "pressing Tab changed the vault");
+    assert!(!sandbox.stored_file("apppass-meta", "index").exists());
+}
+
+#[test]
+fn there_is_a_completion_script_for_each_shell_and_a_manual() {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let script = run_without_a_store(&["completions", shell]);
+        assert!(script.status.success(), "{shell}: {}", stderr_of(&script));
+        assert!(stdout_of(&script).contains("__complete"), "{shell}");
+        assert!(!stdout_of(&script).contains('\r'), "{shell}: a shell reads a return as part of the line");
+    }
+    let page = run_without_a_store(&["man"]);
+    assert!(page.status.success());
+    assert!(stdout_of(&page).contains(".TH apppass 1") || stdout_of(&page).contains(".TH APPPASS 1"));
+
+    let sandbox = Sandbox::new();
+    let written = sandbox.run(&["man", "--dir", &sandbox.file("")]);
+    assert!(written.status.success(), "stderr={}", stderr_of(&written));
+    assert!(sandbox.dir.join("apppass-get.1").exists() && sandbox.dir.join("apppass.1").exists());
+}
+
+/// Presses Tab in bash after `typed`, with the script that apppass prints, and returns what
+/// bash would run if the line were then accepted: the arguments that apppass would get.
+#[cfg(unix)]
+fn completed_in_bash(sandbox: &Sandbox, typed: &str) -> String {
+    let program = std::path::Path::new(env!("CARGO_BIN_EXE_apppass")).parent().unwrap();
+    // COMP_WORDS holds the words as they were typed, quotes included.
+    let script = r#"cd "$APPPASS_TEST_STORE" && eval "$(apppass completions bash)" || exit 1
+        COMP_WORDS=(apppass get "$TYPED"); COMP_CWORD=2; _apppass
+        for reply in "${COMPREPLY[@]}"; do
+            open=""; case $TYPED in \'*) open="'";; \"*) open='"';; esac
+            eval "printf '%s\n' $open$reply$open"
+        done"#;
+    let output = Command::new("bash")
+        .args(["--norc", "-c", script])
+        .env("PATH", format!("{}:{}", program.display(), std::env::var("PATH").unwrap()))
+        .env("APPPASS_TEST_STORE", sandbox.dir.join("store"))
+        .env("TYPED", typed)
+        .env("LC_ALL", "C") // where bash cannot print a letter it writes it as $'\303\251'
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    stdout_of(&output)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_completed_in_bash_is_text_whatever_it_holds() {
+    let sandbox = Sandbox::new();
+    for name in ["gmail", "my bank", "it's", "x$(touch pwned)", "x`touch pwned`", "x\u{e9}$(touch pwned)"] {
+        assert!(sandbox.run(&["add", name]).status.success(), "{name}");
+    }
+
+    assert_eq!(completed_in_bash(&sandbox, "gm"), "gmail\n");
+    assert_eq!(completed_in_bash(&sandbox, "my"), "my bank\n");
+    assert_eq!(completed_in_bash(&sandbox, "it"), "it's\n");
+    assert!(completed_in_bash(&sandbox, "x").contains("x$(touch pwned)\n"));
+    // After an open quote.
+    assert_eq!(completed_in_bash(&sandbox, "\"gm"), "gmail\n");
+    for typed in ["\"x", "'x", "\"my", "'it"] {
+        assert_eq!(completed_in_bash(&sandbox, typed), "", "{typed}");
+    }
+    assert!(!sandbox.dir.join("store").join("pwned").exists(), "completing or accepting a name ran a command");
 }

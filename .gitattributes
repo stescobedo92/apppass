@@ -2,3 +2,6 @@
 # `cargo fmt --check` and the scripts behave the same on Windows as in CI.
 *.rs text eol=lf
 *.sh text eol=lf
+
+# These are part of the program, and are read by shells that take a return for a character.
+src/cli/completions/* text eol=lf

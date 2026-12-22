@@ -243,6 +243,51 @@ use `apppass` for real, run the same commands with an [installed release](#insta
 <a id="core-commands"></a>
 ## 🚀 **Core Commands**
 
+### ⌨️ **Commands and Options**
+
+Every action can be written as a command or as the option that came before it. They do the same,
+and scripts written with options keep working. The examples below use the options:
+
+| Command | The same as an option |
+|---|---|
+| `apppass add gmail` | `apppass --app gmail` |
+| `apppass add blog --memorizable`, `add vpn --temporary` | `--memorizable blog`, `--temporary vpn` |
+| `apppass add bank --custom` (you type the password) | |
+| `apppass get gmail` | `--get gmail` |
+| `apppass list work` or `ls work` | `--list work` |
+| `apppass info gmail`, `edit gmail --url …` | `--info gmail`, `--edit gmail --url …` |
+| `apppass update gmail`, `update gmail --custom` | `--update gmail`, `--update-custom gmail` |
+| `apppass delete gmail` or `rm gmail` | `--delete gmail` |
+| `apppass trash`, `trash --empty`, `restore gmail` | `--trash`, `--empty-trash`, `--restore gmail` |
+| `apppass history gmail`, `rollback gmail` | `--history gmail`, `--rollback gmail` |
+| `apppass generate`, `config length=24` | `--generate`, `--config length=24` |
+| `apppass export FILE`, `import FILE` | `--export FILE`, `--import FILE` |
+| `apppass master-password set`, `doctor`, `adopt NAME` | `--master-password set`, `--doctor`, `--adopt NAME` |
+| `apppass ui` | `--ui` |
+
+A command does one thing and takes only the options that belong to it. `apppass help` lists them,
+and `apppass help get` says what one takes.
+
+#### Completion
+
+Press Tab to complete commands, options and the names in your vault:
+
+| Shell | Add this line to | |
+|---|---|---|
+| bash | `~/.bashrc` | `eval "$(apppass completions bash)"` |
+| zsh | `~/.zshrc`, after `compinit` | `source <(apppass completions zsh)` |
+| fish | `~/.config/fish/config.fish` | `apppass completions fish \| source` |
+| PowerShell | the file that `$PROFILE` names | `apppass completions powershell \| Out-String \| Invoke-Expression` |
+
+Completing never asks for anything: the names of a vault that is locked are not offered.
+
+#### Manual
+
+`apppass man | man -l -` shows the manual page, and `apppass man --dir DIRECTORY` writes one for
+every command.
+
+---
+
 ### 🙈 **Where Your Passwords Appear**
 
 `apppass` does not put a password on your screen unless you ask for it, because what a terminal

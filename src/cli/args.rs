@@ -28,6 +28,10 @@ pub fn command() -> Command {
                 .help("Generate a password for an application"),
         )
         .arg(
+            // What `apppass add NAME --custom` stands for.
+            Arg::new("app-custom").long("app-custom").action(ArgAction::Set).hide(true),
+        )
+        .arg(
             Arg::new("length")
                 .short('n')
                 .long("length")

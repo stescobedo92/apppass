@@ -1,6 +1,8 @@
 //! The command line: parsing, running the requested actions and reporting the result.
 
 mod args;
+mod commands;
+mod complete;
 mod json;
 mod output;
 
@@ -8,9 +10,11 @@ use crate::app::details::{parse_tags, DetailsChange};
 use crate::app::display::{printable, secret_for_output};
 use crate::app::error::{AppError, AppResult};
 use crate::app::generator::Recipe;
+use crate::app::index::Kind;
 use crate::app::keyring::{
-    adopt, change_details, delete_from_keyring, diagnose, empty_trash, history_of, list_applications, move_to_trash,
-    previous_password, record_for, repair, restore, roll_back, trash, Disposal, Health,
+    adopt, change_details, create_password_with_details, delete_from_keyring, diagnose, empty_trash, history_of,
+    list_applications, move_to_trash, previous_password, record_for, repair, restore, roll_back, trash, Disposal,
+    Health,
 };
 use crate::app::limits::{configured_length, parse_length, parse_ttl, DEFAULT_TTL_SECONDS};
 use crate::app::lock;
@@ -30,7 +34,20 @@ use output::{
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
 pub fn run() -> i32 {
-    let apppass = args::command().get_matches();
+    // The completion scripts ask with the words being typed, which are not a command line yet.
+    let mut words = std::env::args().skip(1);
+    if words.next().as_deref() == Some(complete::WORD) {
+        return complete::answer(&words.collect::<Vec<_>>());
+    }
+
+    let mut apppass = commands::command().get_matches();
+    if let Some((name, given)) = apppass.remove_subcommand() {
+        match commands::as_options(&name, &given) {
+            // Most commands are another way to write an option, and run as that option.
+            Some(options) => apppass = options,
+            None => return finish(run_command(&name, &given)),
+        }
+    }
 
     // The command line is fully parsed before anything reaches the credential store:
     // `--help`, `--version` and usage errors never read or modify it.
@@ -38,16 +55,15 @@ pub fn run() -> i32 {
     // If UI flag is set, launch the interactive TUI
     #[cfg(feature = "tui")]
     if *apppass.get_one::<bool>("ui").unwrap_or(&false) {
-        return match crate::ui::run_tui() {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("Error running UI: {}", e);
-                1
-            }
-        };
+        return run_interface();
     }
 
-    match execute(&apppass) {
+    finish(execute(&apppass))
+}
+
+/// The exit code for how a command ended, after saying what went wrong if something did.
+fn finish(outcome: AppResult<()>) -> i32 {
+    match outcome {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -56,9 +72,51 @@ pub fn run() -> i32 {
     }
 }
 
+/// Runs the interactive interface until it is closed.
+#[cfg(feature = "tui")]
+fn run_interface() -> i32 {
+    match crate::ui::run_tui() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error running UI: {}", e);
+            1
+        }
+    }
+}
+
+/// Runs a command that no option stands for.
+fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
+    let text = |id: &str| given.get_one::<String>(id).map(String::as_str);
+    match name {
+        #[cfg(feature = "tui")]
+        "ui" => std::process::exit(run_interface()),
+        "completions" => {
+            print!("{}", complete::script(text("shell").unwrap_or_default()));
+            Ok(())
+        }
+        "man" => write_the_manual(text("dir")),
+        other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
+    }
+}
+
+/// `apppass man`: prints the manual page, or writes a page for every command to `directory`.
+fn write_the_manual(directory: Option<&str>) -> AppResult<()> {
+    let mut command = commands::command();
+    let Some(directory) = directory else {
+        return clap_mangen::Man::new(command)
+            .render(&mut std::io::stdout())
+            .map_err(|error| AppError::file("the output", error));
+    };
+    command.build();
+    clap_mangen::generate_to(command, directory).map_err(|error| AppError::file(directory, error))?;
+    println!("The manual pages were written to '{}'. Read one with `man -l`.", printable(directory));
+    Ok(())
+}
+
 /// Arguments that read or modify the vault.
-const VAULT_ACTIONS: [&str; 19] = [
+const VAULT_ACTIONS: [&str; 20] = [
     "app",
+    "app-custom",
     "list",
     "get",
     "delete",
@@ -102,7 +160,7 @@ fn previous_requested(arguments: &clap::ArgMatches) -> AppResult<Option<usize>> 
 
 /// Actions that create or change one application, which is the one that `--username`, `--url`,
 /// `--notes` and `--tags` describe.
-const DETAIL_TARGETS: [&str; 6] = ["app", "update", "update-custom", "otp", "memorizable", "edit"];
+const DETAIL_TARGETS: [&str; 7] = ["app", "app-custom", "update", "update-custom", "otp", "memorizable", "edit"];
 
 /// The details given on the command line, checked. They are an error unless the command
 /// names exactly one application for them.
@@ -157,6 +215,9 @@ fn unlock_vault() -> AppResult<()> {
     }
     lock::check_what_the_environment_says()
 }
+
+/// What can be done with the master password.
+const MASTER_PASSWORD_ACTIONS: [&str; 5] = ["set", "change", "remove", "status", "repair"];
 
 /// `--master-password`: sets, changes or removes the master password, says whether the vault
 /// has one, or finishes encrypting a vault where setting it was interrupted.
@@ -631,6 +692,16 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
                 strength(bits)
             ),
         );
+    }
+
+    if let Some(name) = apppass.get_one::<String>("app-custom") {
+        // Said before anything is typed, and checked again when the password is stored.
+        if record_for(name).is_ok() {
+            return Err(AppError::AlreadyExists(name.clone()));
+        }
+        let password = zeroize::Zeroizing::new(read_new_password(&format!("Password for '{}'", printable(name)))?);
+        create_password_with_details(name, &password, Kind::Custom, details.clone().into_details())?;
+        println!("Password saved securely for '{}'.", printable(name));
     }
 
     if let Some(name) = apppass.get_one::<String>("edit") {

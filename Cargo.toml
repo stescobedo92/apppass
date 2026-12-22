@@ -1,7 +1,7 @@
 [package]
 name = "apppass"
 # The only place where the version is written. A release tag must match it (checked in CI).
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 # File locking in the standard library (std::fs::File::try_lock) is stable since 1.89.
 rust-version = "1.89"
@@ -16,7 +16,7 @@ categories = ["command-line-utilities"]
 
 [features]
 default = ["console", "tui"]
-console = ["clap", "rpassword"]
+console = ["clap", "clap_mangen", "rpassword"]
 tui = ["ratatui", "crossterm"]
 # Test-suite only: replaces the system credential store with plain files in the directory
 # named by APPPASS_TEST_STORE. Never enable it in a release build.
@@ -25,6 +25,8 @@ test-store = []
 [dependencies]
 rand = "0.8.5"
 clap = { version = "4.5.26", optional = true }
+# The manual page, written from the definition of the command line.
+clap_mangen = { version = "0.3", optional = true }
 # crypto-rust: without it the Secret Service session on Linux is opened in plain mode and
 # passwords cross the D-Bus session bus unencrypted.
 keyring = { version = "3.6.1", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

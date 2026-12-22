@@ -263,6 +263,13 @@ pub fn load() -> AppResult<Index> {
     }
 }
 
+/// The index, if it can be read as things are: `None` if the vault is locked, if it is still
+/// in the layout of 1.x or if the store does not answer. It never asks for anything and never
+/// writes, which is what completing a command line needs.
+pub fn peek() -> Option<Index> {
+    read_stored().ok().flatten().map(|(_, index)| index)
+}
+
 /// The index as stored, with its head. `None` if none has been written yet.
 fn read_stored() -> AppResult<Option<(Head, Index)>> {
     read_consistent(&mut |key| read(key))
