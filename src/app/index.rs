@@ -20,7 +20,7 @@ pub const FORMAT_VERSION: u32 = 3;
 const FORMAT_OF_WHOLE_RECORDS: u32 = 2;
 
 /// Key of the head of the index inside [`META_SERVICE`].
-const HEAD_KEY: &str = "index";
+pub const HEAD_KEY: &str = "index";
 
 /// Largest piece of the index, in UTF-16 code units.
 ///
@@ -254,10 +254,7 @@ pub fn load() -> AppResult<Index> {
         // There is no index yet. Finding out whether a 1.x vault must be migrated writes to
         // the store, so it happens with the lock held.
         None => {
-            let _lock = guard::acquire()?;
-            // What this process knows about the protection of the vault may be old, and a
-            // migration writes: the store is looked at again first, as before any write.
-            crate::app::lock::resync()?;
+            let _lock = take_the_lock()?;
             Ok(load_locked()?.1)
         }
     }
@@ -465,6 +462,16 @@ fn save_and_clean(index: &Index, current: Option<Head>) -> AppResult<(Head, bool
     Ok((head, clean))
 }
 
+/// Waits for the vault lock, which must be held before anything is written, and then looks
+/// again at what another process may have changed meanwhile: whether the vault is still
+/// there, and how it is protected.
+fn take_the_lock() -> AppResult<guard::VaultLock> {
+    let lock = guard::acquire()?;
+    crate::app::vaults::check_it_is_there()?;
+    crate::app::lock::resync()?;
+    Ok(lock)
+}
+
 /// Loads the index, applies `change` and saves the result if it is different. If `change`
 /// fails, nothing is saved.
 ///
@@ -473,10 +480,7 @@ fn save_and_clean(index: &Index, current: Option<Head>) -> AppResult<(Head, bool
 /// passwords (that is how a password and its record are kept consistent) but it must not
 /// call back into this module: the lock is not re-entrant.
 pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T> {
-    let _lock = guard::acquire()?;
-    // Another process may have changed how the vault is protected: found out now, with the
-    // lock held, and before anything is written.
-    crate::app::lock::resync()?;
+    let _lock = take_the_lock()?;
     let (head, before) = load_locked()?;
     let mut index = before.clone();
     let outcome = change(&mut index)?;
@@ -485,6 +489,9 @@ pub fn update<T>(change: impl FnOnce(&mut Index) -> AppResult<T>) -> AppResult<T
     }
     Ok(outcome)
 }
+
+/// How many pieces in a row can be missing before it is taken that there are no more.
+const MISSING_BEFORE_THE_END: usize = 8;
 
 /// The vault lock held, with the index as it is in the store. See [`transaction`].
 pub struct Transaction {
@@ -501,6 +508,27 @@ impl Transaction {
     /// Whether nothing is stored for the index: no head, or one without pieces.
     pub fn had_no_list(&self) -> bool {
         self.head.is_none_or(|head| head.pieces == 0)
+    }
+
+    /// Removes the index itself, and any piece of an older version that was left behind. What
+    /// it names must be gone already.
+    pub fn erase(&mut self) -> AppResult<()> {
+        // An empty one takes its place first. If the store stops answering half way, what is
+        // left is a vault with nothing in it, and this can be done again.
+        self.index = Index::default();
+        self.rewrite()?;
+        delete(HEAD_KEY)?;
+        self.head = None;
+        for slot in [Slot::A, Slot::B] {
+            // Pieces that could not be removed when they were replaced need not be the next
+            // ones, so a few that are missing do not end the search.
+            let (mut number, mut missing) = (0, 0);
+            while missing < MISSING_BEFORE_THE_END {
+                missing = if delete(&slot.piece_key(number))? { 0 } else { missing + 1 };
+                number += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Writes the index again as it is. What it holds does not change; how it is stored
@@ -536,8 +564,7 @@ impl Transaction {
 /// is left in the store that the index does not know about. As with [`update`], `steps` must
 /// not call back into this module.
 pub fn transaction<T>(steps: impl FnOnce(&mut Transaction) -> AppResult<T>) -> AppResult<T> {
-    let _lock = guard::acquire()?;
-    crate::app::lock::resync()?;
+    let _lock = take_the_lock()?;
     let (head, index) = load_locked()?;
     steps(&mut Transaction { head, index })
 }
@@ -553,8 +580,7 @@ pub fn update_then<T>(
     change: impl FnOnce(&mut Index) -> AppResult<()>,
     then: impl FnOnce() -> AppResult<T>,
 ) -> AppResult<T> {
-    let _lock = guard::acquire()?;
-    crate::app::lock::resync()?;
+    let _lock = take_the_lock()?;
     let (head, before) = load_locked()?;
     let mut index = before.clone();
     change(&mut index)?;

@@ -126,7 +126,12 @@ pub fn render(f: &mut Frame, app: &App) {
 
 /// Renders the header
 fn render_header(f: &mut Frame, area: Rect) {
-    let title = Paragraph::new("🔒 AppPass - Interactive Password Manager")
+    // Which vault it is, when it is not the one that is always there.
+    let title = match crate::app::vaults::current() {
+        Some(vault) => format!("🔒 AppPass - vault: {vault}"),
+        None => "🔒 AppPass - Interactive Password Manager".to_string(),
+    };
+    let title = Paragraph::new(title)
         .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL).style(Style::default().fg(Color::White)));

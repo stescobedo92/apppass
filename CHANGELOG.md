@@ -9,6 +9,8 @@
   that you type, which had no way of being done from the command line.
 - `apppass completions` prints a completion script for bash, zsh, fish or PowerShell, which also
   completes the names in the vault. `apppass man` prints the manual page.
+- Separate vaults: `apppass vault create work`, and then `--vault work` with any command, or
+  `APPPASS_VAULT=work`. Each has its own passwords, trash, settings and master password.
 
 ## 2.0.0 (2026-12-21)
 

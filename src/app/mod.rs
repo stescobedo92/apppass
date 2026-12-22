@@ -22,6 +22,7 @@ pub mod store;
 #[cfg(any(test, feature = "test-store"))]
 pub mod teststore;
 pub mod transfer;
+pub mod vaults;
 
 /// Namespace of the credential store that holds the passwords. The user name of each entry
 /// is the application name chosen by the user.

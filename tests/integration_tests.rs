@@ -3234,3 +3234,47 @@ fn a_name_completed_in_bash_is_text_whatever_it_holds() {
     }
     assert!(!sandbox.dir.join("store").join("pwned").exists(), "completing or accepting a name ran a command");
 }
+
+// ---------------------------------------------------------------------------------------
+// Separate vaults.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_vault_is_created_used_and_destroyed() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "gmail"]).status.success());
+
+    let unknown = sandbox.run(&["--vault", "work", "list"]);
+    assert_eq!(unknown.status.code(), Some(3), "a vault is not created by naming it");
+    assert!(stderr_of(&unknown).contains("vault create"), "stderr={}", stderr_of(&unknown));
+
+    assert!(sandbox.run(&["vault", "create", "work"]).status.success());
+    assert!(sandbox.run(&["--vault", "work", "add", "vpn"]).status.success());
+    assert_eq!(sandbox.stdout(&["--vault", "work", "list"]), "vpn\n");
+    assert_eq!(sandbox.stdout(&["--vault", "work", "--list"]), "vpn\n", "with the option too");
+    assert_eq!(sandbox.stdout(&["list", "--vault=work"]), "vpn\n");
+    assert_eq!(sandbox.stdout(&["list"]), "gmail\n");
+    assert_eq!(sandbox.stdout(&["vault"]), "default\nwork\n");
+
+    let in_the_environment = sandbox.run_with_env(&[("APPPASS_VAULT", "work")], &["list"]);
+    assert_eq!(stdout_of(&in_the_environment), "vpn\n");
+    let said = sandbox.run_with_env(&[("APPPASS_VAULT", "work")], &["--vault", "default", "list"]);
+    assert_eq!(stdout_of(&said), "gmail\n", "what the command line says wins");
+
+    assert_eq!(sandbox.run(&["vault", "delete", "work"]).status.code(), Some(5), "a script must say --yes");
+    assert!(sandbox.run(&["vault", "delete", "work", "--yes"]).status.success());
+    assert_eq!(sandbox.stdout(&["vault", "list"]), "default\n");
+    assert_eq!(sandbox.stdout(&["list"]), "gmail\n");
+    let gone = sandbox.run_with_env(&[("APPPASS_VAULT", "work")], &["vault", "list"]);
+    assert!(gone.status.success(), "a vault that is gone does not keep this from saying which there are");
+}
+
+#[test]
+fn completing_looks_in_the_vault_that_the_line_names() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["vault", "create", "work"]).status.success());
+    assert!(sandbox.run(&["--vault", "work", "add", "vpn"]).status.success());
+
+    assert_eq!(sandbox.stdout(&["__complete", ":", "get"]), "");
+    assert_eq!(sandbox.stdout(&["__complete", ":", "--vault", "work", "get"]), "vpn\n");
+}

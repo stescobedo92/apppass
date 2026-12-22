@@ -12,7 +12,7 @@
 //! anything a file someone else wrote gave it: `$(…)`, for instance. Each script quotes what
 //! it inserts the way its shell does, so that a name is only ever a name.
 
-use crate::app::names;
+use crate::app::{names, vaults};
 use clap::{Arg, Command};
 
 /// The word that asks for completions. The scripts are the only ones to use it.
@@ -42,6 +42,8 @@ pub trait Names {
     fn trashed(&self) -> Vec<String>;
     /// The settings.
     fn settings(&self) -> Vec<String>;
+    /// The vaults.
+    fn vaults(&self) -> Vec<String>;
 }
 
 /// The vault, read without unlocking it and without changing it.
@@ -61,6 +63,18 @@ impl Names for Vault {
     fn settings(&self) -> Vec<String> {
         crate::app::settings::Setting::ALL.iter().map(|setting| setting.name().to_string()).collect()
     }
+
+    fn vaults(&self) -> Vec<String> {
+        let mut names = vaults::names().unwrap_or_default();
+        names.push(vaults::DEFAULT.to_string());
+        names
+    }
+}
+
+/// The vault that a line being typed is about, if it says so.
+fn vault_in(before: &[String]) -> Option<&str> {
+    let after = before.iter().skip_while(|word| *word != "--vault").nth(1).map(String::as_str);
+    after.or_else(|| before.iter().find_map(|word| word.strip_prefix("--vault=")))
 }
 
 /// Answers a script: prints one candidate per line.
@@ -72,6 +86,9 @@ pub fn answer(words: &[String]) -> i32 {
         Some((current, before)) => (current.strip_prefix(':').unwrap_or(current), before),
         None => ("", words),
     };
+    if vaults::select_asked(vault_in(before)).is_err() {
+        return 0; // a vault that does not exist has nothing to offer
+    }
     for candidate in candidates(&super::commands::command(), before, current, &Vault) {
         println!("{candidate}");
     }
@@ -102,13 +119,14 @@ fn candidates(root: &Command, before: &[String], current: &str, names: &dyn Name
     // `--option=val`: only the value is completed, and it is offered with what precedes it.
     if let (None, false, Some((name, _))) = (expecting, only_arguments, current.split_once('=')) {
         if let Some(arg) = option_named(command, name).filter(|_| name.starts_with("--")) {
-            let offered = values_of(arg, names).into_iter().map(|value| format!("{name}={value}")).collect();
+            let offered =
+                values_of(command.get_name(), arg, names).into_iter().map(|value| format!("{name}={value}")).collect();
             return starting_with(offered, current);
         }
     }
     if let Some(arg) = expecting {
         // The value of `--list` or `--symbols` can be left out: something else may come.
-        return starting_with(values_of(arg, names), current);
+        return starting_with(values_of(command.get_name(), arg, names), current);
     }
     if current.starts_with('-') && !only_arguments {
         let options = command
@@ -122,7 +140,7 @@ fn candidates(root: &Command, before: &[String], current: &str, names: &dyn Name
     let subcommands = command.get_subcommands().filter(|sub| !sub.is_hide_set() && subjects == 0 && !only_arguments);
     let mut offered: Vec<String> = subcommands.map(|sub| sub.get_name().to_string()).collect();
     if let Some(arg) = command.get_positionals().nth(subjects) {
-        offered.extend(values_of(arg, names));
+        offered.extend(values_of(command.get_name(), arg, names));
     }
     starting_with(offered, current)
 }
@@ -141,7 +159,7 @@ fn takes_a_value(arg: &Arg) -> bool {
 }
 
 /// What `arg` can be given, as far as it is known: a list of its own, a name, a file.
-fn values_of(arg: &Arg, names: &dyn Names) -> Vec<String> {
+fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
     let listed: Vec<String> = arg.get_possible_values().iter().map(|value| value.get_name().to_string()).collect();
     if !listed.is_empty() {
         return listed;
@@ -151,6 +169,8 @@ fn values_of(arg: &Arg, names: &dyn Names) -> Vec<String> {
             names.applications()
         }
         "restore" => names.trashed(),
+        "vault" => names.vaults(),
+        "name" if within == "delete" => names.vaults().into_iter().filter(|name| name != vaults::DEFAULT).collect(),
         "config" => names.settings(),
         "on-conflict" => ["fail", "skip", "overwrite"].map(String::from).to_vec(),
         "master-password" => super::MASTER_PASSWORD_ACTIONS.map(String::from).to_vec(),
@@ -200,6 +220,9 @@ mod tests {
         fn trashed(&self) -> Vec<String> {
             vec!["old".to_string()]
         }
+        fn vaults(&self) -> Vec<String> {
+            ["work", "default"].map(String::from).to_vec()
+        }
         fn settings(&self) -> Vec<String> {
             ["length", "symbols"].map(String::from).to_vec()
         }
@@ -222,6 +245,10 @@ mod tests {
         assert_eq!(offered(&["restore", ""]), ["old"]);
         assert_eq!(offered(&["config", "l"]), ["length"]);
         assert_eq!(offered(&["get", "--", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["--vault", ""]), ["default", "work"]);
+        assert_eq!(offered(&["--vault", "work", "get", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["vault", "delete", ""]), ["work"]);
+        assert_eq!(offered(&["vault", "c"]), ["create"]);
     }
 
     #[test]

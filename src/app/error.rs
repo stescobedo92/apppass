@@ -35,6 +35,8 @@ pub enum AppError {
     Busy,
     /// The vault has a master password and it has not been given.
     Locked,
+    /// There is no vault with that name.
+    NoSuchVault(String),
     /// The password given is not the master password of the vault.
     WrongMasterPassword,
 }
@@ -48,7 +50,7 @@ impl AppError {
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::Store(_) | AppError::Inconsistent(_) | AppError::Busy | AppError::Clipboard(_) => 1,
-            AppError::NotFound(_) | AppError::NotInTrash(_) => 3,
+            AppError::NotFound(_) | AppError::NotInTrash(_) | AppError::NoSuchVault(_) => 3,
             AppError::AlreadyExists(_) | AppError::Unlisted(_) | AppError::ImportConflicts(_) => 4,
             AppError::InvalidInput(_) => 5,
             AppError::File { .. } => 6,
@@ -67,6 +69,12 @@ impl fmt::Display for AppError {
         match self {
             AppError::NotFound(name) => write!(f, "no password is stored for '{}'", printable(name)),
             AppError::NotInTrash(name) => write!(f, "nothing called '{}' is in the trash", printable(name)),
+            AppError::NoSuchVault(name) => write!(
+                f,
+                "there is no vault called '{}': `apppass vault list` says which there are, and \
+                 `apppass vault create NAME` creates one",
+                printable(name)
+            ),
             AppError::AlreadyExists(name) => write!(f, "a password already exists for '{}'", printable(name)),
             // The command is suggested with a placeholder: a name can hold anything a shell
             // would act on, and a suggestion is something people paste.

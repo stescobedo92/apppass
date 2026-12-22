@@ -113,8 +113,17 @@ struct Descriptor {
 impl Descriptor {
     /// What the wrapped data key is tied to: the format of the descriptor and the name of
     /// the key. A descriptor in which either was changed does not unwrap.
+    ///
+    /// In a vault that is not the default one, also to the vault: copied over another, it does
+    /// not open there what was protected here.
     fn context(id: &str) -> Vec<u8> {
-        format!("apppass data key\n1\n{id}").into_bytes()
+        match crate::app::vaults::current() {
+            // With a beginning of its own, and the name of the vault first, which has no line
+            // breaks: the name of a key, which the store gives, cannot make it look like
+            // that of another vault.
+            Some(vault) => format!("apppass data key of a vault\n1\n{vault}\n{id}").into_bytes(),
+            None => format!("apppass data key\n1\n{id}").into_bytes(),
+        }
     }
 
     /// A descriptor that wraps `data_key`, which is called `id`, with `master_password`.
@@ -285,8 +294,8 @@ pub fn resync() -> AppResult<()> {
     })
 }
 
-/// Forgets what this process knows, the data key included. The tests start from here.
-#[cfg(test)]
+/// Forgets what this process knows about the vault, the data key included: another vault is
+/// going to be used.
 pub fn forget() {
     with_state(|state| *state = State::Unknown);
 }
@@ -757,6 +766,27 @@ fn values_of(index: &index::Index) -> Vec<Stored> {
         });
     }
     values
+}
+
+/// Deletes every value of the vault besides its list, for the whole vault to go. The caller
+/// holds the vault lock.
+///
+/// # Errors
+///
+/// [`AppError::Store`] at the first one that the store does not delete.
+pub fn destroy_values(index: &index::Index) -> AppResult<()> {
+    for value in values_of(index) {
+        match store::entry(value.service, &value.user).map_err(AppError::Store)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => {}
+            Err(error) => return Err(AppError::Store(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Throws away the means to decrypt the vault, once nothing of it is left.
+pub fn destroy_descriptor() -> AppResult<()> {
+    Descriptor::remove()
 }
 
 /// Which way the whole vault is being converted.

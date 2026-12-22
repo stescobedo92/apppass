@@ -26,6 +26,7 @@ use crate::app::password::{
 };
 use crate::app::settings::{configured_no_ambiguous, configured_symbols, trash_days, Setting};
 use crate::app::transfer::{export_passwords, import_passwords, is_encrypted, plan_import, OnConflict};
+use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
     describe_kind, describe_record, describe_trash, export_warning, read_master_password, read_new_password,
@@ -40,7 +41,14 @@ pub fn run() -> i32 {
         return complete::answer(&words.collect::<Vec<_>>());
     }
 
-    let mut apppass = commands::command().get_matches();
+    let mut apppass = commands::parse();
+    if let Err(error) = vaults::select_asked(apppass.get_one::<String>("vault").map(String::as_str)) {
+        // The commands on vaults do not work in one: a vault in the environment that is
+        // gone must not keep them from saying which there are.
+        if apppass.subcommand_name() != Some("vault") {
+            return finish(Err(error));
+        }
+    }
     if let Some((name, given)) = apppass.remove_subcommand() {
         match commands::as_options(&name, &given) {
             // Most commands are another way to write an option, and run as that option.
@@ -95,8 +103,55 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
             Ok(())
         }
         "man" => write_the_manual(text("dir")),
+        "vault" => manage_vaults(given),
         other => Err(AppError::InvalidInput(format!("'{}' is not a command", printable(other)))),
     }
+}
+
+/// `apppass vault`: lists the vaults, creates one or destroys one.
+fn manage_vaults(given: &clap::ArgMatches) -> AppResult<()> {
+    let (action, given) = given.subcommand().unwrap_or(("list", given));
+    if action == "list" {
+        let current = vaults::current();
+        let default = (vaults::DEFAULT.to_string(), current.is_none());
+        let others = vaults::names()?.into_iter().map(|name| (name.clone(), current.as_ref() == Some(&name)));
+        for (name, in_use) in std::iter::once(default).chain(others) {
+            if at_a_terminal() {
+                println!("{} {name}", if in_use { "*" } else { " " });
+            } else {
+                println!("{name}");
+            }
+        }
+        return Ok(());
+    }
+
+    let name = given.get_one::<String>("name").expect("clap requires it");
+    if action == "create" {
+        if vaults::create(name)? {
+            println!("There was already something stored for a vault called '{name}', and it has it again.");
+        }
+        println!(
+            "The vault '{name}' was created. Use it with `apppass --vault {name}`, or for a whole session by \
+             putting its name in the {} environment variable.",
+            vaults::VAULT_VARIABLE
+        );
+        return Ok(());
+    }
+    vaults::select(name)?;
+    unlock_vault()?;
+    let applications = list_applications()?.len();
+    let question = format!(
+        "Destroy the vault '{}' and the {applications} {} in it, with its trash and its settings? This cannot be undone.",
+        printable(name),
+        if applications == 1 { "application" } else { "applications" }
+    );
+    if !confirmed(&question, given.get_flag("yes"))? {
+        println!("Nothing was deleted.");
+        return Ok(());
+    }
+    vaults::destroy()?;
+    println!("The vault '{}' was destroyed.", printable(name));
+    Ok(())
 }
 
 /// `apppass man`: prints the manual page, or writes a page for every command to `directory`.

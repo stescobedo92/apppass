@@ -106,6 +106,7 @@ pub mod memory {
         DENY_READS_OF.with(|d| *d.borrow_mut() = None);
         DENY_DELETES_OF.with(|d| *d.borrow_mut() = None);
         // A new store is a new vault: nothing is known about its master password.
+        crate::app::vaults::reset();
         crate::app::lock::forget();
     }
 

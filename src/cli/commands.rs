@@ -280,12 +280,32 @@ const ALIASES: [Alias; 18] = [
 /// Everything the program accepts: the subcommands, and the options that came before them.
 pub fn command() -> Command {
     let options = args::command();
-    let mut command = args::command().args_conflicts_with_subcommands(true).subcommand_help_heading("Commands");
+    let mut command = args::command().subcommand_help_heading("Commands");
     // The options are the same actions written the way they were before there were commands.
     command = command.mut_args(|arg| if arg.is_hide_set() { arg } else { arg.help_heading("The same, as options") });
+    command = command.arg(
+        Arg::new("vault")
+            .long("vault")
+            .value_name("VAULT")
+            .global(true)
+            .help("Work with that vault instead of the default one, or the one in APPPASS_VAULT"),
+    );
     for alias in &ALIASES {
         command = command.subcommand(alias.command(&options));
     }
+    let named = |help: &'static str| Arg::new("name").value_name("NAME").required(true).help(help);
+    command = command.subcommand(
+        Command::new("vault")
+            .about("List, create or delete separate vaults, each with its own passwords and settings")
+            .subcommand(Command::new("list").about("List the vaults; the one in use has a mark"))
+            .subcommand(Command::new("create").about("Create a vault").arg(named("What to call it")))
+            .subcommand(
+                Command::new("delete")
+                    .about("Destroy a vault and everything in it. Asks first; a script must add --yes")
+                    .arg(named("The vault to destroy"))
+                    .arg(option(&options, "yes").help("Do not ask before destroying it")),
+            ),
+    );
     #[cfg(feature = "tui")]
     let command = command.subcommand(Command::new("ui").about("Launch the interactive interface"));
     command
@@ -390,6 +410,29 @@ impl Alias {
     }
 }
 
+/// Parses the command line of this process. What is not valid ends it with an explanation.
+pub fn parse() -> ArgMatches {
+    let mut command = command();
+    let matches = command.get_matches_mut();
+    if let Some(problem) = mixed(&command, &matches) {
+        command.error(clap::error::ErrorKind::ArgumentConflict, problem).exit();
+    }
+    matches
+}
+
+/// What is wrong with a line that has both a command and an option that is an action. Only
+/// `--vault` goes with everything. (clap can refuse the mix by itself, but that one too.)
+fn mixed(command: &Command, given: &ArgMatches) -> Option<String> {
+    let (name, _) = given.subcommand()?;
+    let option = command.get_arguments().find(|arg| {
+        arg.get_id() != "vault" && given.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
+    })?;
+    Some(format!(
+        "'--{}' cannot be used before the command '{name}': write what belongs to the command after it",
+        option.get_long().unwrap_or_default()
+    ))
+}
+
 /// The options that the subcommand `name` stands for, parsed. `None` if it is not one of
 /// those: it does something that no option does.
 pub fn as_options(name: &str, given: &ArgMatches) -> Option<ArgMatches> {
@@ -454,11 +497,25 @@ mod tests {
             vec!["add", "gmail", "--words", "7"],
             vec!["add"],
             vec!["get", "gmail", "bank"],
-            vec!["--get", "gmail", "list"],
             vec!["master-password", "forget"],
         ] {
             let parsed = command().try_get_matches_from([&["apppass"], &typed[..]].concat());
             assert!(parsed.is_err(), "{typed:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_command_is_not_mixed_with_an_option_but_the_vault_goes_with_everything() {
+        let problem_with = |typed: &[&str]| {
+            let mut command = command();
+            let matches = command.try_get_matches_from_mut([&["apppass"], typed].concat()).unwrap();
+            mixed(&command, &matches)
+        };
+
+        assert!(problem_with(&["--get", "gmail", "list"]).unwrap().contains("--get"));
+        assert!(problem_with(&["--show", "list"]).is_some());
+        for typed in [["--vault", "work", "list"], ["list", "--vault", "work"], ["--vault", "work", "--list"]] {
+            assert_eq!(problem_with(&typed), None, "{typed:?}");
         }
     }
 

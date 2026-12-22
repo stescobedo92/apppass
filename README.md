@@ -767,6 +767,33 @@ reads it, and the vault is decrypted only when you remove the master password yo
 
 ---
 
+<a id="separate-vaults"></a>
+### 🗂️ **Separate Vaults**
+
+Keep passwords that have nothing to do with each other apart. A vault has its own list, trash,
+settings and, if you give it one, its own master password:
+
+```bash
+$ ./apppass vault create work
+$ ./apppass --vault work add vpn
+$ ./apppass --vault work list
+$ ./apppass --vault work master-password set
+$ ./apppass --vault work ui
+$ ./apppass vault                        # which there are; the one in use has a mark
+$ ./apppass vault delete work            # destroys it with everything in it; asks first
+```
+
+`--vault` goes with every command and option. To work in one for a while, put its name in the
+`APPPASS_VAULT` environment variable; `--vault default` is the vault that is always there, which is
+the one you have been using.
+
+A vault has to be created before it is used: a mistyped name is an error, and does not open an
+empty vault. To move entries from one to another, export from the first and import into the
+second. The names of the vaults are not encrypted, even if they have a master password: they are
+part of the labels of their entries in the credential store.
+
+---
+
 ### ⚙️ **Settings**
 
 What you would otherwise repeat in every command can be set once:
@@ -853,6 +880,7 @@ what it does not, is the difference between using it well and trusting it with t
 Each password is one entry under the service `apppass`, named after the application. Previous
 passwords and deleted entries are under `apppass-history` and `apppass-trash`, and
 `apppass-meta` holds the list of applications with what is recorded about each, and your settings.
+A [separate vault](#separate-vaults) called `work` uses the same names followed by `@work`.
 Nothing is written anywhere else: there is no database file, no configuration file and no log.
 `apppass` has no network code, no telemetry and no update check.
 

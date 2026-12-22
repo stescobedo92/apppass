@@ -6,10 +6,6 @@
 
 use keyring::{Entry, Error as KeyringError};
 
-/// Returns the credential entry for `user` under `service`.
-///
-/// In test builds (unit tests, or binaries built with the `test-store` feature) the entry is
-/// backed by a store private to the test-suite instead of the operating-system keyring.
 /// The most UTF-16 code units that the credential store takes for one value, where it is
 /// known to take few. `None` where no such limit is known.
 ///
@@ -22,7 +18,17 @@ pub fn most_units() -> Option<usize> {
     cfg!(windows).then_some(1280)
 }
 
+/// Returns the credential entry for `user` under `service`, in the vault in use.
+///
+/// In test builds (unit tests, or binaries built with the `test-store` feature) the entry is
+/// backed by a store private to the test-suite instead of the operating-system keyring.
 pub fn entry(service: &str, user: &str) -> Result<Entry, KeyringError> {
+    shared_entry(&crate::app::vaults::service(service), user)
+}
+
+/// Returns the credential entry for `user` under exactly `service`, whichever vault is in
+/// use: for what the vaults have in common.
+pub fn shared_entry(service: &str, user: &str) -> Result<Entry, KeyringError> {
     #[cfg(any(test, feature = "test-store"))]
     crate::app::teststore::ensure_installed();
 

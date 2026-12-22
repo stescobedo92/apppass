@@ -41,6 +41,10 @@ pub fn run() -> i32 {
 
     #[cfg(all(not(feature = "console"), feature = "tui"))]
     {
+        if let Err(error) = app::vaults::select_asked(None) {
+            eprintln!("Error: {error}");
+            return error.exit_code();
+        }
         match ui::run_tui() {
             Ok(()) => 0,
             Err(e) => {
