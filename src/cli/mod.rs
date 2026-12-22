@@ -4,6 +4,7 @@ mod args;
 mod commands;
 mod complete;
 mod json;
+mod login;
 mod output;
 
 use crate::app::audit::audit;
@@ -176,6 +177,17 @@ fn run_command(name: &str, given: &clap::ArgMatches) -> AppResult<()> {
         }
         "man" => write_the_manual(text("dir")),
         "vault" => manage_vaults(given),
+        "login" => {
+            let name = match text("name") {
+                Some(name) => name.to_string(),
+                None => choose_application("login")?,
+            };
+            login::check_that_someone_is_there()?;
+            let delivery = Delivery::from(given)?;
+            unlock_vault()?;
+            prepare_vault();
+            login::sign_in(&name, !given.get_flag("no-open"), &delivery)
+        }
         "rename" => {
             let (old, new) = (text("old").unwrap_or_default(), text("new").unwrap_or_default());
             unlock_vault()?;

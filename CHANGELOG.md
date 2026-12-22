@@ -32,6 +32,8 @@
 - `apppass get` without a name lets you choose it from a list that narrows as you type; so do `code`,
   `info`, `edit`, `update`, `delete`, `history` and `rollback`. A name that is not in the vault is
   answered with the ones that look like it.
+- `apppass login github` opens its page and copies the user name, the password and the one-time code,
+  one after another, each time you press Enter.
 - `apppass rename NAME NEW-NAME`, and `apppass move NAME --to VAULT` to take entries to another vault
   with everything they have.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and

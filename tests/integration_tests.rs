@@ -93,6 +93,7 @@ impl Sandbox {
             .env("APPPASS_TEST_STORE", self.dir.join("store"))
             .env("APPPASS_TEST_TTY", "1")
             .env("APPPASS_TEST_CLIPBOARD", self.file("clipboard"))
+            .env("APPPASS_TEST_BROWSER", self.file("browser"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -3857,4 +3858,68 @@ fn a_command_without_the_name_of_the_application_is_an_error_when_nobody_can_cho
         assert_eq!(stdout_of(&output), "");
     }
     assert_eq!(sandbox.stdout(&["list"]).trim_end(), "gmail");
+}
+
+/// A vault with what is needed to sign in to a site with a second factor.
+fn vault_to_sign_in() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    let address = "https://github.com/login";
+    assert!(sandbox.run(&["add", "github", "--username", "octocat", "--url", address]).status.success());
+    let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    assert!(sandbox.run_with_input(&["edit", "github", "--totp"], seed).status.success());
+    let password = sandbox.password_of("github").unwrap();
+    (sandbox, password)
+}
+
+#[test]
+fn signing_in_opens_the_page_and_copies_one_thing_after_another() {
+    let (sandbox, password) = vault_to_sign_in();
+    let clipboard_after = |answers: &str| {
+        let output = sandbox.at_a_terminal_answering(&["login", "github"], answers);
+        assert!(output.status.success(), "stderr={}", stderr_of(&output));
+        assert!(!stdout_of(&output).contains(&password), "a password is never put on the screen");
+        sandbox.clipboard().unwrap()
+    };
+
+    assert_eq!(clipboard_after(""), "octocat");
+    assert_eq!(std::fs::read_to_string(sandbox.file("browser")).unwrap(), "https://github.com/login");
+    assert_eq!(clipboard_after("\n"), password);
+    let code = clipboard_after("\n\n");
+    assert!(code.len() == 6 && code.chars().all(|digit| digit.is_ascii_digit()), "{code}");
+}
+
+#[test]
+fn signing_in_goes_straight_to_what_there_is_and_opens_nothing_if_it_is_told_so() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "vpn", "--url", "vpn.example.com"]).status.success());
+
+    let output = sandbox.at_a_terminal_answering(&["login", "vpn", "--no-open"], "");
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert_eq!(sandbox.clipboard(), sandbox.password_of("vpn"));
+    assert!(!std::path::Path::new(&sandbox.file("browser")).exists());
+}
+
+#[test]
+fn signing_in_opens_only_web_pages() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "odd", "--url", "file:///C:/Windows/System32/calc.exe"]).status.success());
+
+    let output = sandbox.at_a_terminal_answering(&["login", "odd"], "");
+
+    assert!(output.status.success(), "the password is still there to be used: {}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("not a web page"), "stderr={}", stderr_of(&output));
+    assert!(!std::path::Path::new(&sandbox.file("browser")).exists());
+}
+
+#[test]
+fn signing_in_step_by_step_needs_somebody_there() {
+    let (sandbox, password) = vault_to_sign_in();
+
+    let output = sandbox.run(&["login", "github"]);
+
+    assert_eq!(output.status.code(), Some(5), "stderr={}", stderr_of(&output));
+    assert!(!stdout_of(&output).contains(&password));
+    assert_eq!(sandbox.run(&["login"]).status.code(), Some(2));
+    assert_eq!(sandbox.at_a_terminal_answering(&["login", "gihtub"], "").status.code(), Some(3));
 }

@@ -38,7 +38,8 @@ pub(super) struct Delivery {
 impl Delivery {
     pub(super) fn from(arguments: &clap::ArgMatches) -> AppResult<Self> {
         Ok(Self {
-            show: *arguments.get_one::<bool>("show").unwrap_or(&false),
+            // A command that never shows anything does not have the option.
+            show: arguments.try_get_one::<bool>("show").ok().flatten().is_some_and(|show| *show),
             clear_after_requested: arguments
                 .get_one::<String>("clipboard-timeout")
                 .map(|seconds| parse_clear_after(seconds))
@@ -49,7 +50,7 @@ impl Delivery {
     /// How long a copied password stays on the clipboard: what the command said, or the
     /// setting. The setting is read only here, when something is about to be copied, so that
     /// a command that copies nothing does not reach the credential store for it.
-    fn clear_after(&self) -> u64 {
+    pub(super) fn clear_after(&self) -> u64 {
         self.clear_after_requested.unwrap_or_else(configured_clear_after)
     }
 
@@ -215,7 +216,7 @@ pub(super) fn describe_kind(record: &Record) -> String {
 }
 
 /// Whether a person is there to answer a question: standard input is a terminal.
-fn someone_can_answer() -> bool {
+pub(super) fn someone_can_answer() -> bool {
     use std::io::IsTerminal;
     // The test-suite feeds the answers through a pipe, and says so.
     #[cfg(feature = "test-store")]

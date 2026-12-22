@@ -176,6 +176,7 @@ fn values_of(within: &str, arg: &Arg, names: &dyn Names) -> Vec<String> {
         "restore" => names.trashed(),
         "passphrase-from" | "old" | "names" => names.applications(),
         "vault" | "to" => names.vaults(),
+        "name" if within == "login" => names.applications(),
         "name" if within == "delete" => names.vaults().into_iter().filter(|name| name != vaults::DEFAULT).collect(),
         "config" => names.settings(),
         "on-conflict" => ["fail", "skip", "overwrite"].map(String::from).to_vec(),
@@ -258,6 +259,7 @@ mod tests {
         assert_eq!(offered(&["move", "gmail", "gm"]), ["gmail"], "it takes several");
         assert_eq!(offered(&["move", "gmail", "--to", "w"]), ["work"]);
         assert_eq!(offered(&["rename", "gm"]), ["gmail"]);
+        assert_eq!(offered(&["login", "gm"]), ["gmail"]);
         assert!(offered(&["rename", "gmail", "g"]).is_empty(), "the new name is new");
     }
 

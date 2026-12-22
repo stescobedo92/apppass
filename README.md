@@ -91,6 +91,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
 - ⌨️ **Commands and Completion**: `apppass get gmail`, with the names in your vault completed by bash, zsh, fish and PowerShell.
 - 🚀 **Secrets for Programs**: [Run a program](#run) with its passwords in the environment instead of in a `.env` file, and [let Git use your tokens](#git).
+- 🚪 **Guided Sign-In**: `apppass login github` [opens the page](#login) and copies the user name, the password and the one-time code, one after another.
 - 🔢 **One-Time Codes**: The six digits of the [second factor](#one-time-codes) (TOTP), and [other secrets](#other-secrets) such as PINs and recovery codes.
 - 🩺 **Audit and Reminders**: Find the passwords that are reused, weak or old, and [be reminded](#rotation) to change them.
 - 🔁 **Several Computers, No Server**: [Synchronise](#sync) through an encrypted file, and keep [separate vaults](#separate-vaults) for work and for home.
@@ -273,7 +274,7 @@ and scripts written with options keep working. The examples below use the option
 | `apppass master-password set`, `doctor`, `adopt NAME` | `--master-password set`, `--doctor`, `--adopt NAME` |
 | `apppass ui` | `--ui` |
 
-What came later has only a command: [`rename`](#rename), [`move`](#separate-vaults),
+What came later has only a command: [`login`](#login), [`rename`](#rename), [`move`](#separate-vaults),
 [`sync`](#sync), [`run`](#run), [`audit`](#audit), [`unlock`](#unlock-session) and
 [`vault`](#separate-vaults).
 
@@ -396,6 +397,32 @@ $ ./apppass get gmial
 Error: no password is stored for 'gmial'
 Did you mean 'gmail'?
 ```
+
+---
+
+<a id="login"></a>
+### 🚪 **Sign In, Step by Step**
+
+`login` opens the page recorded for an application and puts on the clipboard what the page asks for,
+one thing each time you press Enter: the user name, the password and the
+[one-time code](#one-time-codes), or the ones of them that it has.
+
+```text
+$ ./apppass login github
+The user name, 'octocat', is on the clipboard.
+Opening https://github.com/login
+Press Enter for the password, or Ctrl-C to stop.
+
+The password is on the clipboard.
+Press Enter for the one-time code, or Ctrl-C to stop.
+
+The one-time code is on the clipboard. It is good for 21 more seconds.
+The clipboard will be cleared in 45 seconds.
+```
+
+Only a web page is opened (`http` or `https`; `https` if the address does not say): an address that is
+a file or a program is not. `--no-open` opens nothing. If nobody presses Enter for as long as the
+[auto-lock](#auto-lock) time it stops there. A script has no use for it, and uses `get` and `code`.
 
 ---
 

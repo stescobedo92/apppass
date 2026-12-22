@@ -307,6 +307,13 @@ pub fn command() -> Command {
         command = command.subcommand(alias.command(&options));
     }
     command = command.subcommand(
+        Command::new("login")
+            .about("Open the page of an application and copy its user name, password and one-time code, one at a time")
+            .arg(application("name"))
+            .arg(Arg::new("no-open").long("no-open").action(ArgAction::SetTrue).help("Do not open the page"))
+            .arg(option(&options, "clipboard-timeout")),
+    );
+    command = command.subcommand(
         Command::new("sync")
             .about("Bring the vault and an encrypted file to the same state, to have the same passwords on several computers")
             .arg(
