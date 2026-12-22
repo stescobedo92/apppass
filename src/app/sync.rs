@@ -498,7 +498,7 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
         salt: base64::encode(&seal::random_bytes::<16>()),
         marks: BTreeMap::new(),
         gone: BTreeMap::new(),
-        left_in_file: BTreeSet::new(),
+        left_in_file: BTreeMap::new(),
     });
     let salt = base64::decode(&shared.salt).unwrap_or_default();
     let diverged = !shared.revision.is_empty() && !document.revisions.contains(&shared.revision);
@@ -566,10 +566,17 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
             there.get(&entry.name).is_some_and(|theirs| mark_of(theirs, &salt).print == mark_of(entry, &salt).print)
         });
     if !same || diverged || bytes.is_none() {
-        if diverged && shared.left_in_file.iter().all(|name| there.contains_key(name)) {
-            // It has what the last one seen here had: it comes from that one too. It would not
-            // if that one had something that never was here and is not in this file: the
-            // others would take it for deleted.
+        // If it has what the last one seen here had, it comes from that one too. It does not if
+        // that one had something that cannot be put in it now, because it is not whole here or
+        // never was here, and this file does not have it or has an older one: the others would
+        // take it for deleted, or for changed.
+        let has_all_of_it =
+            shared.left_in_file.iter().all(|(name, mark)| {
+                there
+                    .get(name)
+                    .is_some_and(|theirs| theirs.updated_at > mark.at || mark_of(theirs, &salt).print == mark.print)
+            }) && broken.iter().all(|name| !shared.marks.contains_key(name) || there.contains_key(name));
+        if diverged && has_all_of_it {
             revisions.push(shared.revision.clone());
         }
         revisions.push(base64::encode(&seal::random_bytes::<9>()));
@@ -604,7 +611,9 @@ fn attempt(path: &str, passphrase: &str, dry_run: bool) -> AppResult<Option<Repo
         oldest.map(|name| gone.remove(&name));
     }
     let revision = revisions.last().cloned().unwrap_or_default();
-    let shared = Shared { id: shared.id, revision, salt: shared.salt, marks, gone, left_in_file: plan.keep_in_file };
+    let left_in_file =
+        plan.keep_in_file.iter().filter_map(|name| Some((name.clone(), mark_of(there.get(name)?, &salt)))).collect();
+    let shared = Shared { id: shared.id, revision, salt: shared.salt, marks, gone, left_in_file };
     index::update(|index| {
         index.set_shared(shared.clone(), MOST_FILES);
         Ok(())
@@ -1113,6 +1122,54 @@ mod tests {
         let report = on("one", || synchronise(file.as_str(), PASSPHRASE, false).unwrap());
 
         assert_eq!(report.outcomes, did("bank", Sent), "it is not in the file, and nobody had deleted it");
+        on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "x"));
+    }
+
+    /// What "one" does after "two", which has "bank" only in the file or broken, has put together
+    /// a file of its own with an older one that is `before`.
+    fn after_two_starts_again_from(before: &[u8], file: &TempPath) -> Vec<(String, Outcome)> {
+        std::fs::write(file.as_str(), before).unwrap();
+        on("two", || {
+            create_password("of two", "2", Kind::Custom).unwrap();
+            synchronise(file.as_str(), PASSPHRASE, false).unwrap();
+        });
+        sync("one", file).into_iter().filter(|(name, _)| name != "of two").collect()
+    }
+
+    #[test]
+    fn an_older_one_of_what_could_not_be_stored_here_does_not_pass_for_a_change() {
+        let file = both_with_gmail();
+        on("one", || {
+            create_password("bank", "older", Kind::Custom).unwrap();
+            changed_at("bank", now() - 500);
+        });
+        sync("one", &file);
+        let before = std::fs::read(file.as_str()).unwrap();
+        on("one", || replace_password("bank", "newer", Kind::Custom).unwrap());
+        sync("one", &file);
+        on("two", || {
+            crate::app::store::entry(crate::app::SECRET_SERVICE, "bank").unwrap().set_password("not listed").unwrap();
+            create_password("x", "x", Kind::Custom).unwrap();
+            synchronise(file.as_str(), PASSPHRASE, false).unwrap();
+        });
+        sync("one", &file);
+
+        assert_eq!(after_two_starts_again_from(&before, &file), did("bank", Sent));
+        on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "newer"));
+    }
+
+    #[test]
+    fn what_is_broken_here_and_missing_in_an_older_file_is_not_taken_for_deleted_by_the_others() {
+        let file = both_with_gmail();
+        let before = std::fs::read(file.as_str()).unwrap();
+        on("one", || create_password("bank", "x", Kind::Custom).unwrap());
+        sync("one", &file);
+        sync("two", &file);
+        on("two", || {
+            crate::app::store::entry(crate::app::SECRET_SERVICE, "bank").unwrap().delete_credential().unwrap();
+        });
+
+        assert_eq!(after_two_starts_again_from(&before, &file), did("bank", Sent));
         on("one", || assert_eq!(get_from_keyring("bank").unwrap(), "x"));
     }
 

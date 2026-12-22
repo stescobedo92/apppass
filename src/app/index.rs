@@ -103,9 +103,9 @@ pub struct Shared {
     /// bring them back.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub gone: std::collections::BTreeMap<String, Mark>,
-    /// The entries of the file that were left in it because they could not be here.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub left_in_file: std::collections::BTreeSet<String>,
+    /// How the entries of the file were that were left in it because they could not be here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left_in_file: std::collections::BTreeMap<String, Mark>,
 }
 
 /// How an entry was: enough to know whether it has changed, and not what it was.
