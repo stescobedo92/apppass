@@ -32,6 +32,9 @@
 - `apppass get` without a name lets you choose it from a list that narrows as you type; so do `code`,
   `info`, `edit`, `update`, `delete`, `history` and `rollback`. A name that is not in the vault is
   answered with the ones that look like it.
+- `apppass edit github --totp --image FILE` sets up the one-time codes from a screenshot of the QR code
+  of the site, and `apppass get NAME --qr` shows a password as a QR code for a phone. With the tag
+  `wifi`, that code joins the wireless network.
 - `apppass master-password recovery-code` prints a code to write on paper. If the master password is
   forgotten, `apppass master-password recover` asks for that code and sets another one.
 - `apppass backup` saves an encrypted copy of the vault in a folder and deletes the oldest ones. With

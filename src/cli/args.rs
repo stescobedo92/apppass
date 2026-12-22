@@ -182,6 +182,14 @@ pub fn command() -> Command {
                 .help("Print passwords instead of copying them to the clipboard; with --list, include the passwords"),
         )
         .arg(
+            Arg::new("qr")
+                .long("qr")
+                .action(ArgAction::SetTrue)
+                .requires("get")
+                .conflicts_with_all(["show", "clipboard-timeout"])
+                .help("With --get: show it as a QR code for the camera of a phone. With the tag 'wifi' on the application, the code joins that wireless network"),
+        )
+        .arg(
             Arg::new("clipboard-timeout")
                 .long("clipboard-timeout")
                 .action(ArgAction::Set)
@@ -361,6 +369,14 @@ pub fn command() -> Command {
                 .requires("edit")
                 .conflicts_with_all(["remove-totp", "secret"])
                 .help("With --edit: keep the seed of its one-time codes (2FA), the text or the otpauth:// link that the site gives, typed at a hidden prompt or read from standard input"),
+        )
+        .arg(
+            Arg::new("image")
+                .long("image")
+                .action(ArgAction::Set)
+                .value_name("FILE")
+                .requires("totp")
+                .help("With --totp: take the seed from the QR code of the site, in a screenshot of it saved as a PNG file"),
         )
         .arg(
             Arg::new("remove-totp")

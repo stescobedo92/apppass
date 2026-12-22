@@ -697,6 +697,15 @@ fn say_what_the_old_code_still_opens() {
     );
 }
 
+/// What the wireless network that `name` has the password of is called, if its tags say that it
+/// is of one: the user name if there is one, which such a password does not have.
+fn wireless_network(name: &str) -> AppResult<Option<String>> {
+    let details = record_for(name)?.details;
+    let is_wireless = details.tags.iter().any(|tag| tag.eq_ignore_ascii_case("wifi"));
+    let called = if details.username.is_empty() { name.trim().to_string() } else { details.username };
+    Ok(is_wireless.then_some(called))
+}
+
 /// `--master-password`: sets, changes or removes the master password, says whether the vault
 /// has one, or finishes encrypting a vault where setting it was interrupted.
 fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
@@ -1289,12 +1298,19 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
         if given("totp") {
             // Said before anything is typed.
             record_for(name)?;
-            let seed = read_secret(&format!("Seed of the one-time codes of '{}'", printable(name)))?;
+            let picture = apppass.get_one::<String>("image");
+            let seed = match picture {
+                Some(path) => crate::app::qr::link_in_picture(path)?,
+                None => read_secret(&format!("Seed of the one-time codes of '{}'", printable(name)))?,
+            };
             totp::set(name, &seed)?;
             println!(
                 "The one-time codes of '{}' were set up. To finish, the site asks for one: `apppass code NAME`.",
                 printable(name)
             );
+            if picture.is_some() {
+                eprintln!("Delete the picture now: whoever has it can make the same codes.");
+            }
         }
         if given("remove-totp") {
             totp::remove(name)?;
@@ -1337,7 +1353,13 @@ fn execute(apppass: &clap::ArgMatches) -> AppResult<()> {
                 Some(number) => previous_password(name, number)?,
                 None => get_password_for_specify_app(name)?,
             };
-            delivery.requested(name, &password)?;
+            match delivery.shows_a_qr().then(|| wireless_network(name)).transpose()?.flatten() {
+                Some(network) => {
+                    let what = format!("Password of the network '{}'", printable(&network));
+                    delivery.asked_for(&what, name, &crate::app::qr::wifi(&network, &password))?;
+                }
+                None => delivery.requested(name, &password)?,
+            }
             // Said where it can be acted on, and never to a program that reads the password.
             if previous.is_none() && at_a_terminal() {
                 if let Some(due) = due(&record_for(name)?, now()).filter(|due| due.is_now()) {

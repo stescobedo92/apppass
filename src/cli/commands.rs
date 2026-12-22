@@ -109,7 +109,7 @@ const ALIASES: [Alias; 19] = [
         about: "Get a password: copied to the clipboard at a terminal, printed when the output is captured",
         option: "get",
         subject: Subject::Application,
-        takes: &["field", "previous", "show", "clipboard-timeout"],
+        takes: &["field", "previous", "show", "qr", "clipboard-timeout"],
         variants: &[],
     },
     Alias {
@@ -145,7 +145,18 @@ const ALIASES: [Alias; 19] = [
         about: "Change what is recorded about an application, without touching its password",
         option: "edit",
         subject: Subject::Application,
-        takes: &["username", "url", "notes", "tags", "rotate-every", "secret", "remove-secret", "totp", "remove-totp"],
+        takes: &[
+            "username",
+            "url",
+            "notes",
+            "tags",
+            "rotate-every",
+            "secret",
+            "remove-secret",
+            "totp",
+            "image",
+            "remove-totp",
+        ],
         variants: &[],
     },
     Alias {

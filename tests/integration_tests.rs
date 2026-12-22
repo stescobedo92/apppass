@@ -4174,3 +4174,127 @@ fn who_does_not_remember_the_master_password_is_told_about_the_recovery_code() {
     let (without, _) = protected_vault();
     assert!(!stderr_of(&without.run_with_env(&wrong, &["list"])).contains("master-password recover"));
 }
+
+/// Saves a PNG with a QR code that says `text`, as a screenshot of a page would be.
+fn save_qr(path: &str, text: &str) {
+    const SCALE: usize = 5;
+    const MARGIN: usize = 6;
+    let code = qrcode::QrCode::new(text).unwrap();
+    let side = (code.width() + 2 * MARGIN) * SCALE;
+    let pixel = |at: usize| {
+        let inside = |at: usize| (at / SCALE).checked_sub(MARGIN).filter(|at| *at < code.width());
+        let dark = inside(at % side).zip(inside(at / side)).is_some_and(|at| code[at] == qrcode::Color::Dark);
+        if dark {
+            0
+        } else {
+            255
+        }
+    };
+    let pixels: Vec<u8> = (0..side * side).map(pixel).collect();
+    let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), side as u32, side as u32);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+}
+
+/// What a phone reads in a QR code printed without colours: the characters are what is light.
+fn read_qr(drawing: &str) -> String {
+    let lines: Vec<Vec<char>> = drawing.lines().map(|line| line.chars().collect()).collect();
+    let light = |x: usize, y: usize| match lines[y / 2][x] {
+        '█' => true,
+        '▀' => y.is_multiple_of(2),
+        '▄' => !y.is_multiple_of(2),
+        _ => false,
+    };
+    let (width, height) = (lines[0].len(), lines.len() * 2);
+    let mut image =
+        rqrr::PreparedImage::prepare_from_greyscale(
+            width * 4,
+            height * 4,
+            |x, y| {
+                if light(x / 4, y / 4) {
+                    255
+                } else {
+                    0
+                }
+            },
+        );
+    image.detect_grids().first().expect("there is a QR code").decode().unwrap().1
+}
+
+#[test]
+fn one_time_codes_are_set_up_with_a_picture_of_the_qr_code() {
+    let sandbox = Sandbox::new();
+    for name in ["github", "same"] {
+        assert!(sandbox.run(&["add", name]).status.success());
+    }
+    // One that changes every five minutes, so that both commands see the same.
+    let link = "otpauth://totp/GitHub:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=300";
+    let picture = sandbox.file("qr.png");
+    save_qr(&picture, link);
+
+    let set = sandbox.run(&["edit", "github", "--totp", "--image", &picture]);
+
+    assert!(set.status.success(), "stderr={}", stderr_of(&set));
+    assert!(!stdout_of(&set).contains("GEZD") && !stderr_of(&set).contains("GEZD"), "the seed is not said");
+    assert!(stderr_of(&set).contains("Delete"), "the picture is as good as the seed: {}", stderr_of(&set));
+    assert!(sandbox.run_with_input(&["edit", "same", "--totp"], &format!("{link}\n")).status.success());
+    let code = |name: &str| stdout_of(&sandbox.run(&["code", name]));
+    let (first, second) = (code("github"), code("same"));
+    assert!(first == second || code("github") == code("same"), "{first} {second}");
+}
+
+#[test]
+fn a_picture_without_the_code_of_an_account_changes_nothing() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run(&["add", "github"]).status.success());
+    let picture = sandbox.file("qr.png");
+    save_qr(&picture, "https://example.com");
+
+    for (args, code) in [
+        (vec!["edit", "github", "--totp", "--image", &picture], 5),
+        (vec!["edit", "github", "--totp", "--image", "/this/is/not/there.png"], 6),
+        (vec!["edit", "nope", "--totp", "--image", &picture], 3),
+        (vec!["edit", "github", "--image", &picture], 2),
+        (vec!["edit", "github", "--username", "me", "--image", &picture], 2),
+    ] {
+        let output = sandbox.run(&args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {}", stderr_of(&output));
+    }
+    assert_eq!(sandbox.run(&["code", "github"]).status.code(), Some(5), "there is no seed");
+}
+
+#[test]
+fn a_password_is_shown_as_a_qr_code_for_a_phone() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.run_with_input(&["add", "gmail", "--custom"], "s3cret; \"ñ\"\n").status.success());
+    assert!(sandbox.run_with_input(&["edit", "gmail", "--secret", "pin"], "4321\n").status.success());
+
+    let password = sandbox.run(&["get", "gmail", "--qr"]);
+    let pin = sandbox.run(&["get", "gmail", "--field", "pin", "--qr"]);
+
+    assert!(password.status.success(), "stderr={}", stderr_of(&password));
+    assert_eq!(read_qr(&stdout_of(&password)), "s3cret; \"ñ\"");
+    assert_eq!(read_qr(&stdout_of(&pin)), "4321");
+    let at_a_terminal = sandbox.at_a_terminal_answering(&["get", "gmail", "--qr"], "");
+    assert!(at_a_terminal.status.success());
+    assert!(!stdout_of(&at_a_terminal).contains("s3cret") && sandbox.clipboard().is_none());
+    assert_eq!(sandbox.run(&["get", "gmail", "--qr", "--show"]).status.code(), Some(2));
+    assert_eq!(sandbox.run(&["list", "--qr"]).status.code(), Some(2));
+}
+
+#[test]
+fn the_qr_code_of_a_wireless_network_joins_it() {
+    let sandbox = Sandbox::new();
+    for (name, network) in [("home", None), ("office", Some("Guests; 2nd floor"))] {
+        assert!(sandbox.run_with_input(&["add", name, "--custom"], "correct horse\n").status.success());
+        assert!(sandbox.run(&["edit", name, "--tags", "WiFi"]).status.success());
+        if let Some(network) = network {
+            assert!(sandbox.run(&["edit", name, "--username", network]).status.success());
+        }
+    }
+
+    let read = |name: &str| read_qr(&stdout_of(&sandbox.run(&["get", name, "--qr"])));
+
+    assert_eq!(read("home"), "WIFI:T:WPA;S:home;P:correct horse;;");
+    assert_eq!(read("office"), "WIFI:T:WPA;S:Guests\\; 2nd floor;P:correct horse;;");
+}

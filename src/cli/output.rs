@@ -31,6 +31,8 @@ pub(super) fn at_a_terminal() -> bool {
 /// requested secret is written to it exactly, and nothing else is.
 pub(super) struct Delivery {
     pub(super) show: bool,
+    /// Drawn for the camera of a phone.
+    qr: bool,
     /// What `--clipboard-timeout` said, if it was given.
     clear_after_requested: Option<u64>,
 }
@@ -40,11 +42,17 @@ impl Delivery {
         Ok(Self {
             // A command that never shows anything does not have the option.
             show: arguments.try_get_one::<bool>("show").ok().flatten().is_some_and(|show| *show),
+            qr: arguments.try_get_one::<bool>("qr").ok().flatten().is_some_and(|qr| *qr),
             clear_after_requested: arguments
                 .get_one::<String>("clipboard-timeout")
                 .map(|seconds| parse_clear_after(seconds))
                 .transpose()?,
         })
+    }
+
+    /// Whether what is asked for is shown as a QR code.
+    pub(super) fn shows_a_qr(&self) -> bool {
+        self.qr
     }
 
     /// How long a copied password stays on the clipboard: what the command said, or the
@@ -76,7 +84,9 @@ impl Delivery {
     /// Hands over something secret of `name` that the user asked for; `what` is what to call
     /// it, with a capital letter.
     pub(super) fn asked_for(&self, what: &str, name: &str, secret: &str) -> AppResult<()> {
-        if !at_a_terminal() {
+        if self.qr {
+            show_qr(what, name, secret)?;
+        } else if !at_a_terminal() {
             println!("{secret}");
         } else if self.show {
             println!("Application Name: {}", printable(name));
@@ -446,6 +456,31 @@ pub(super) fn read_passphrase(prompt: &str) -> AppResult<String> {
     std::io::stdin().lock().read_line(&mut line).map_err(|error| AppError::file("standard input", error))?;
     let passphrase = line.strip_suffix('\n').unwrap_or(&line);
     Ok(passphrase.strip_suffix('\r').unwrap_or(passphrase).to_string())
+}
+
+/// Shows a secret as a QR code. A program that captures the output gets only the drawing.
+fn show_qr(what: &str, name: &str, secret: &str) -> AppResult<()> {
+    let at_a_terminal = at_a_terminal();
+    let drawing = crate::app::qr::drawn(secret, at_a_terminal && understands_colours())?;
+    print!("{}", *drawing);
+    if at_a_terminal {
+        println!("{} for '{}': point the camera of the phone at it.", printable(what), printable(name));
+        eprintln!(
+            "Note: it stays on the screen, and any camera that sees it can read it. Clear the screen afterwards."
+        );
+    }
+    Ok(())
+}
+
+/// Whether the terminal takes the codes that change its colours. An old Windows console has to
+/// be told to.
+fn understands_colours() -> bool {
+    #[cfg(all(windows, feature = "tui"))]
+    return crossterm::ansi_support::supports_ansi();
+    #[cfg(all(windows, not(feature = "tui")))]
+    return std::env::var_os("WT_SESSION").is_some();
+    #[cfg(not(windows))]
+    return std::env::var_os("TERM").is_some_and(|terminal| terminal != "dumb");
 }
 
 /// Reads the recovery code, which was written on paper. It is long, and is copied with the eyes

@@ -23,6 +23,8 @@ pub mod names;
 pub mod otp;
 pub mod passphrase;
 pub mod password;
+#[cfg(feature = "console")]
+pub mod qr;
 #[cfg_attr(not(feature = "console"), allow(dead_code))]
 pub mod recovery;
 pub mod rotation;

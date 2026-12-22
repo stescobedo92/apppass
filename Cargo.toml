@@ -16,7 +16,7 @@ categories = ["command-line-utilities"]
 
 [features]
 default = ["console", "tui"]
-console = ["clap", "clap_mangen", "rpassword", "strsim", "zxcvbn"]
+console = ["clap", "clap_mangen", "png", "qrcode", "rpassword", "rqrr", "strsim", "zxcvbn"]
 tui = ["ratatui", "crossterm"]
 # Test-suite only: replaces the system credential store with plain files in the directory
 # named by APPPASS_TEST_STORE. Never enable it in a release build.
@@ -49,6 +49,12 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+
+# QR codes: the one that a page shows to set up its one-time codes, from a picture of it, and a
+# password for a phone to read. PNG is what every system saves a screenshot as.
+png = { version = "0.18", optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
+rqrr = { version = "0.11", default-features = false, optional = true }
 
 # How easy a password is to guess, for `apppass audit`: words, names, dates, keyboard rows. A
 # measure of our own would call strong what is not, which is worse than not measuring.

@@ -87,6 +87,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 📝 **More Than a Password**: Record the user name, the address, tags and notes of each entry.
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
+- 📱 **QR Codes**: Set up one-time codes from [a screenshot](#one-time-codes), and [show a password](#qr) for a phone to read.
 - 🧾 **Recovery Code**: [A code to write on paper](#recovery-code) that opens the vault the day that the master password is forgotten.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
@@ -704,6 +705,30 @@ have up to 20.
 
 ---
 
+<a id="qr"></a>
+### 📱 **A Password for the Phone**
+
+`--qr` draws the password on the terminal, for the camera of a phone to read. Nothing goes through
+the clipboard or through any network:
+
+```bash
+$ ./apppass get netflix --qr
+$ ./apppass get bank --field pin --qr
+```
+
+With the tag `wifi`, the code is the one that joins a wireless network. The network is called like the
+entry, or like its user name if it has one:
+
+```bash
+$ ./apppass add "Home 5G" --custom
+$ ./apppass edit "Home 5G" --tags wifi
+$ ./apppass get "Home 5G" --qr           # the visitors point their camera at it
+```
+
+It stays on the screen, as with `--show`: clear it when you are done.
+
+---
+
 <a id="one-time-codes"></a>
 ### 🔢 **One-Time Codes (2FA)**
 
@@ -720,6 +745,15 @@ The one-time codes of 'github' were set up. To finish, the site asks for one: `a
 $ ./apppass code github
 492039  (for 'github', good for 17 more seconds)
 It is on the clipboard, which will be cleared in 45 seconds.
+```
+
+Instead of the text you can give a screenshot of the QR code, saved as a PNG file, which is what the
+systems save screenshots as:
+
+```bash
+$ ./apppass edit github --totp --image ~/Pictures/screenshot.png
+The one-time codes of 'github' were set up. To finish, the site asks for one: `apppass code NAME`.
+Delete the picture now: whoever has it can make the same codes.
 ```
 
 In a script, `code` prints only the digits. In the interactive interface, press `t` on an open
