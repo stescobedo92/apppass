@@ -448,6 +448,34 @@ pub(super) fn read_passphrase(prompt: &str) -> AppResult<String> {
     Ok(passphrase.strip_suffix('\r').unwrap_or(passphrase).to_string())
 }
 
+/// Reads the recovery code, which was written on paper. It is long, and is copied with the eyes
+/// going back and forth: what is typed is shown.
+pub(super) fn read_recovery_code() -> AppResult<zeroize::Zeroizing<String>> {
+    use std::io::{BufRead, Write};
+    if someone_can_answer() {
+        eprint!("Recovery code: ");
+        std::io::stderr().flush().ok();
+    }
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().lock().read_line(&mut line).map_err(|error| AppError::file("standard input", error))?;
+    crate::app::recovery::typed(&line)
+}
+
+/// Prints a recovery code that was just made. A program that captures the output gets only the
+/// code.
+pub(super) fn print_recovery_code(code: &str) {
+    if at_a_terminal() {
+        println!("The recovery code of the vault:\n\n    {code}\n");
+    } else {
+        println!("{code}");
+    }
+    eprintln!(
+        "Write it on paper and keep it where you keep what matters: it is not shown again. If you forget the master \
+         password, `apppass master-password recover` asks for this code and lets you set another one. Whoever has \
+         the code and can use your account on this computer can do the same."
+    );
+}
+
 /// Says what an export did, including when it wrote no file.
 pub(super) fn describe_export(path: &str, summary: &ExportSummary) -> String {
     let left_out = match summary.temporary_left_out {

@@ -278,6 +278,7 @@ mod tests {
         assert!(offered(&[""]).contains(&"get".to_string()));
         assert_eq!(offered(&["get", "--sh"]), ["--show"]);
         assert_eq!(offered(&["master-password", "s"]), ["set", "status"]);
+        assert_eq!(offered(&["master-password", "rec"]), ["recover", "recovery-code"]);
         assert_eq!(offered(&["completions", "p"]), ["powershell"]);
         assert_eq!(offered(&["import", "file", "--on-conflict", "s"]), ["skip"]);
         assert!(offered(&["--inter"]).is_empty(), "a retired option is not offered");

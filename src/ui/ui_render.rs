@@ -667,7 +667,7 @@ fn render_master_password(f: &mut Frame, area: Rect, app: &App) {
          The vault has no master password: whatever runs as you can read it.\n\
          With one, every password, name and note is encrypted before it is stored, and\n\
          this interface asks for it when it starts and after it has been idle.\n\
-         At least 8 characters. There is NO way to recover it if you forget it."
+         At least 8 characters. If you forget it, only a recovery code opens the vault."
     };
     let info = Paragraph::new(info_text)
         .style(Style::default().fg(Color::Cyan))

@@ -76,6 +76,8 @@ use zeroize::Zeroizing;
 
 /// Key of the descriptor among what apppass records for itself.
 pub const DESCRIPTOR_KEY: &str = "lock";
+/// Key under which the store keeps what the recovery code opens the vault with, if it has one.
+pub const RECOVERY_KEY: &str = "recovery";
 
 /// The environment variable in which a script gives the master password.
 pub const MASTER_PASSWORD_VARIABLE: &str = "APPPASS_MASTER_PASSWORD";
@@ -90,9 +92,52 @@ pub fn keep_from(command: &mut std::process::Command) {
 /// password, and versioned.
 const SEALED: &str = "apppass-sealed:1:";
 
-/// What the store keeps about the master password: how to derive the key that unwraps the
-/// data key, and the wrapped data key. Nothing here is secret, and nothing here is an
-/// instruction: a field that this build does not know is ignored.
+/// What can open the vault. Each has its own copy of the data key in the store, wrapped with a
+/// key that is derived from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opener {
+    MasterPassword,
+    /// What was written on paper for the day that the master password is forgotten (see
+    /// `app::recovery`).
+    RecoveryCode,
+}
+
+impl Opener {
+    /// The key under which the store keeps what it opens with.
+    fn key(self) -> &'static str {
+        match self {
+            Opener::MasterPassword => DESCRIPTOR_KEY,
+            Opener::RecoveryCode => RECOVERY_KEY,
+        }
+    }
+
+    /// What the wrapped data key is tied to in the first place, so that what is kept for one
+    /// is worth nothing in the place of the other.
+    fn context(self) -> &'static str {
+        match self {
+            Opener::MasterPassword => "apppass data key",
+            Opener::RecoveryCode => "apppass data key for recovery",
+        }
+    }
+
+    fn called(self) -> &'static str {
+        match self {
+            Opener::MasterPassword => "master password",
+            Opener::RecoveryCode => "recovery code",
+        }
+    }
+
+    fn wrong(self) -> AppError {
+        match self {
+            Opener::MasterPassword => AppError::WrongMasterPassword,
+            Opener::RecoveryCode => AppError::WrongRecoveryCode,
+        }
+    }
+}
+
+/// What the store keeps about the master password, or about the recovery code: how to derive the
+/// key that unwraps the data key, and the wrapped data key. Nothing here is secret, and nothing
+/// here is an instruction: a field that this build does not know is ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Descriptor {
     version: u32,
@@ -116,21 +161,22 @@ impl Descriptor {
     ///
     /// In a vault that is not the default one, also to the vault: copied over another, it does
     /// not open there what was protected here.
-    fn context(id: &str) -> Vec<u8> {
+    fn context(opener: Opener, id: &str) -> Vec<u8> {
+        let opener = opener.context();
         match crate::app::vaults::current() {
             // With a beginning of its own, and the name of the vault first, which has no line
             // breaks: the name of a key, which the store gives, cannot make it look like
             // that of another vault.
-            Some(vault) => format!("apppass data key of a vault\n1\n{vault}\n{id}").into_bytes(),
-            None => format!("apppass data key\n1\n{id}").into_bytes(),
+            Some(vault) => format!("{opener} of a vault\n1\n{vault}\n{id}").into_bytes(),
+            None => format!("{opener}\n1\n{id}").into_bytes(),
         }
     }
 
-    /// A descriptor that wraps `data_key`, which is called `id`, with `master_password`.
-    fn wrapping(data_key: &Key, id: &str, master_password: &str) -> AppResult<Self> {
+    /// A descriptor that wraps `data_key`, which is called `id`, with `secret`.
+    fn wrapping(opener: Opener, data_key: &Key, id: &str, secret: &str) -> AppResult<Self> {
         let (cost, salt) = (Cost::for_new_keys(), seal::random_bytes::<SALT_BYTES>());
-        let wrapping_key = seal::derive_key(master_password, &salt, cost)?;
-        let wrapped = seal::seal(&wrapping_key, &Self::context(id), data_key.as_slice())?;
+        let wrapping_key = seal::derive_key(secret, &salt, cost)?;
+        let wrapped = seal::seal(&wrapping_key, &Self::context(opener, id), data_key.as_slice())?;
         Ok(Self {
             version: 1,
             id: id.to_string(),
@@ -142,25 +188,26 @@ impl Descriptor {
         })
     }
 
-    /// The data key, if `master_password` is the one that wrapped it.
-    fn unwrap(&self, master_password: &str) -> AppResult<Key> {
+    /// The data key, if `secret` is the one that wrapped it.
+    fn unwrap(&self, opener: Opener, secret: &str) -> AppResult<Key> {
         let damaged = || {
-            AppError::Inconsistent(
-                "what the vault records about its master password is damaged and was left untouched".to_string(),
-            )
+            AppError::Inconsistent(format!(
+                "what the vault records about its {} is damaged and was left untouched",
+                opener.called()
+            ))
         };
         let salt = base64::decode(&self.salt).map_err(|_| damaged())?;
         let wrapped = base64::decode(&self.key).map_err(|_| damaged())?;
         let cost = Cost { memory_kib: self.m, passes: self.t, lanes: self.p };
-        let wrapping_key = seal::derive_key(master_password, &salt, cost)?;
+        let wrapping_key = seal::derive_key(secret, &salt, cost)?;
         let data_key =
-            seal::open(&wrapping_key, &Self::context(&self.id), &wrapped).ok_or(AppError::WrongMasterPassword)?;
+            seal::open(&wrapping_key, &Self::context(opener, &self.id), &wrapped).ok_or_else(|| opener.wrong())?;
         let bytes: [u8; KEY_BYTES] = data_key.as_slice().try_into().map_err(|_| damaged())?;
         Ok(Zeroizing::new(bytes))
     }
 
-    fn read() -> AppResult<Option<Self>> {
-        let entry = store::entry(META_SERVICE, DESCRIPTOR_KEY).map_err(AppError::Store)?;
+    fn read(opener: Opener) -> AppResult<Option<Self>> {
+        let entry = store::entry(META_SERVICE, opener.key()).map_err(AppError::Store)?;
         let text = match entry.get_password() {
             Ok(text) => text,
             Err(KeyringError::NoEntry) => return Ok(None),
@@ -168,30 +215,30 @@ impl Descriptor {
         };
         let descriptor: Self = serde_json::from_str(&text).map_err(|error| {
             AppError::Inconsistent(format!(
-                "what the vault records about its master password cannot be read and was left untouched ({error})"
+                "what the vault records about its {} cannot be read and was left untouched ({error})",
+                opener.called()
             ))
         })?;
         if descriptor.version != 1 {
             return Err(AppError::Inconsistent(format!(
-                "this vault was protected by a newer apppass (format {} of the master password, this build \
-                 understands 1); update apppass to use it",
-                descriptor.version
+                "this vault was protected by a newer apppass (format {} of the {}, this build understands 1); \
+                 update apppass to use it",
+                descriptor.version,
+                opener.called()
             )));
         }
         Ok(Some(descriptor))
     }
 
-    fn write(&self) -> AppResult<()> {
-        let text = serde_json::to_string(self)
-            .map_err(|error| AppError::Inconsistent(format!("the master password could not be recorded: {error}")))?;
-        store::entry(META_SERVICE, DESCRIPTOR_KEY)
-            .map_err(AppError::Store)?
-            .set_password(&text)
-            .map_err(AppError::Store)
+    fn write(&self, opener: Opener) -> AppResult<()> {
+        let text = serde_json::to_string(self).map_err(|error| {
+            AppError::Inconsistent(format!("the {} could not be recorded: {error}", opener.called()))
+        })?;
+        store::entry(META_SERVICE, opener.key()).map_err(AppError::Store)?.set_password(&text).map_err(AppError::Store)
     }
 
-    fn remove() -> AppResult<()> {
-        match store::entry(META_SERVICE, DESCRIPTOR_KEY).map_err(AppError::Store)?.delete_credential() {
+    fn remove(opener: Opener) -> AppResult<()> {
+        match store::entry(META_SERVICE, opener.key()).map_err(AppError::Store)?.delete_credential() {
             Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
             Err(error) => Err(AppError::Store(error)),
         }
@@ -245,7 +292,7 @@ fn state() -> AppResult<State> {
     if let Some(known) = with_state(|state| (!matches!(state, State::Unknown)).then(|| state.clone())) {
         return Ok(known);
     }
-    let found = if Descriptor::read()?.is_some() { State::Locked } else { State::Unprotected };
+    let found = if Descriptor::read(Opener::MasterPassword)?.is_some() { State::Locked } else { State::Unprotected };
     with_state(|state| *state = found.clone());
     Ok(found)
 }
@@ -276,7 +323,7 @@ fn the_master_password_is_gone() -> AppError {
 /// someone who wanted the next password stored in plain text would make it look like.
 /// [`AppError::Store`] if the credential store cannot be read.
 pub fn resync() -> AppResult<()> {
-    let descriptor = Descriptor::read()?;
+    let descriptor = Descriptor::read(Opener::MasterPassword)?;
     with_state(|state| match (&*state, &descriptor) {
         (State::Unknown | State::Unprotected, None) => {
             *state = State::Unprotected;
@@ -326,12 +373,12 @@ pub fn is_locked() -> AppResult<bool> {
 /// password: a caller that has one to give believes the vault is protected, and is told that
 /// it is not rather than let through.
 pub fn unlock(master_password: &str) -> AppResult<()> {
-    let Some(descriptor) = Descriptor::read()? else {
+    let Some(descriptor) = Descriptor::read(Opener::MasterPassword)? else {
         // If this process knew the vault as protected, that is what is wrong, and it is said.
         resync()?;
         return Err(AppError::InvalidInput("the vault has no master password to unlock it with".to_string()));
     };
-    let key = descriptor.unwrap(master_password)?;
+    let key = descriptor.unwrap(Opener::MasterPassword, master_password)?;
     with_state(|state| *state = State::Unlocked { key, id: descriptor.id, converting: None });
     Ok(())
 }
@@ -344,7 +391,7 @@ pub fn unlock(master_password: &str) -> AppResult<()> {
 ///
 /// [`AppError::Store`] if the credential store cannot be read.
 pub fn unlock_with_key(key: Key, id: &str) -> AppResult<bool> {
-    if Descriptor::read()?.is_none_or(|descriptor| descriptor.id != id) {
+    if Descriptor::read(Opener::MasterPassword)?.is_none_or(|descriptor| descriptor.id != id) {
         return Ok(false);
     }
     with_state(|state| *state = State::Unlocked { key, id: id.to_string(), converting: None });
@@ -370,8 +417,8 @@ pub fn unlock_with_key(key: Key, id: &str) -> AppResult<bool> {
 /// has none.
 pub fn verify(master_password: &str) -> AppResult<()> {
     let (held, id) = unlocked_key()?;
-    let descriptor = Descriptor::read()?.ok_or_else(the_master_password_is_gone)?;
-    let unwrapped = descriptor.unwrap(master_password)?;
+    let descriptor = Descriptor::read(Opener::MasterPassword)?.ok_or_else(the_master_password_is_gone)?;
+    let unwrapped = descriptor.unwrap(Opener::MasterPassword, master_password)?;
     // What the store keeps may have been put there by someone else, under a password of
     // their own. It is the master password of this vault only if it gives the key that
     // this process reads the vault with.
@@ -428,12 +475,12 @@ pub fn protect(master_password: &str) -> AppResult<()> {
     // Made before the lock is taken: deriving a key from a password takes a while.
     let key: Key = Zeroizing::new(seal::random_bytes());
     let id = crate::app::password::random_alphanumeric(16);
-    let descriptor = Descriptor::wrapping(&key, &id, master_password)?;
+    let descriptor = Descriptor::wrapping(Opener::MasterPassword, &key, &id, master_password)?;
 
     let protected = index::transaction(|vault| {
         // The lock is held, and the store was looked at with it held. Over a vault that has
         // a master password, this one would throw away the key everything is encrypted with.
-        if !matches!(state()?, State::Unprotected) || Descriptor::read()?.is_some() {
+        if !matches!(state()?, State::Unprotected) || Descriptor::read(Opener::MasterPassword)?.is_some() {
             return Err(already());
         }
         // What could stop it half way is found out before the vault is changed: every value
@@ -449,8 +496,10 @@ pub fn protect(master_password: &str) -> AppResult<()> {
                     .to_string(),
             ));
         }
+        // A recovery code that was left there is of another key.
+        Descriptor::remove(Opener::RecoveryCode)?;
         // The means to decrypt is stored before anything is encrypted.
-        descriptor.write()?;
+        descriptor.write(Opener::MasterPassword)?;
         with_state(|state| {
             *state = State::Unlocked { key: key.clone(), id: id.clone(), converting: Some(Direction::Seal) };
         });
@@ -503,12 +552,12 @@ pub fn change_master_password(new_master_password: &str) -> AppResult<()> {
     seal::check_new_password("master password", new_master_password)?;
     let (key, id) = unlocked_key()?;
     // Made before the lock is taken: deriving a key from a password takes a while.
-    let descriptor = Descriptor::wrapping(&key, &id, new_master_password)?;
+    let descriptor = Descriptor::wrapping(Opener::MasterPassword, &key, &id, new_master_password)?;
     index::transaction(|_vault| {
         // The lock is held, and the store was looked at with it held: the key that was
         // wrapped again is still the key of the vault.
         match state()? {
-            State::Unlocked { id: current, .. } if current == id => descriptor.write(),
+            State::Unlocked { id: current, .. } if current == id => descriptor.write(Opener::MasterPassword),
             _ => Err(AppError::Locked),
         }
     })?;
@@ -517,6 +566,102 @@ pub fn change_master_password(new_master_password: &str) -> AppResult<()> {
         Ok(_) => Ok(()),
         Err(error) => Err(AppError::Inconsistent(format!("the master password was changed, but {error}"))),
     }
+}
+
+/// Makes `code` open the vault, besides its master password. If another one did, it no longer
+/// does.
+///
+/// # Errors
+///
+/// [`AppError::Locked`] if the vault is not unlocked; [`AppError::InvalidInput`] if it has no
+/// master password that could be forgotten.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn set_recovery_code(code: &str) -> AppResult<()> {
+    let (key, id) = unlocked_key()?;
+    let descriptor = Descriptor::wrapping(Opener::RecoveryCode, &key, &id, code)?;
+    index::transaction(|_vault| match state()? {
+        State::Unlocked { id: current, .. } if current == id => descriptor.write(Opener::RecoveryCode),
+        _ => Err(AppError::Locked),
+    })
+}
+
+/// Whether the vault has a recovery code, and one of the key that it is encrypted with.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the credential store cannot be read; [`AppError::Inconsistent`] if
+/// what it keeps cannot be understood.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn has_recovery_code() -> AppResult<bool> {
+    let Some(recovery) = Descriptor::read(Opener::RecoveryCode)? else {
+        return Ok(false);
+    };
+    Ok(Descriptor::read(Opener::MasterPassword)?.is_none_or(|descriptor| descriptor.id == recovery.id))
+}
+
+/// The recovery code no longer opens the vault.
+///
+/// # Errors
+///
+/// [`AppError::Store`] if the credential store fails.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn remove_recovery_code() -> AppResult<()> {
+    index::transaction(|_vault| Descriptor::remove(Opener::RecoveryCode))
+}
+
+/// Unlocks the vault with its recovery code, to give it another master password with
+/// [`change_master_password_after_recovery`].
+///
+/// It does so even if what the store kept about the master password is gone: the vault is then
+/// encrypted with a key that nothing else has.
+///
+/// # Errors
+///
+/// [`AppError::WrongRecoveryCode`] if it is not the recovery code; [`AppError::InvalidInput`]
+/// if the vault has none; [`AppError::Inconsistent`] if what it opens is not the key of the
+/// vault. The vault stays locked in all of them.
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn unlock_with_recovery_code(code: &str) -> AppResult<()> {
+    let recovery = Descriptor::read(Opener::RecoveryCode)?
+        .ok_or_else(|| AppError::InvalidInput("the vault has no recovery code".to_string()))?;
+    let key = recovery.unwrap(Opener::RecoveryCode, code)?;
+    let not_its_key = || {
+        AppError::Inconsistent(
+            "the recovery code is right, but what it opens is not the key of this vault: something else changed the \
+             credential store. Nothing was changed"
+                .to_string(),
+        )
+    };
+    // Both are kept in the same place, and either can have been put there by someone else. What
+    // decides is that the list of the vault, which it always has, decrypts with the key.
+    let descriptor = Descriptor::read(Opener::MasterPassword)?;
+    if descriptor.is_some_and(|descriptor| descriptor.id != recovery.id) {
+        return Err(not_its_key());
+    }
+    with_state(|state| *state = State::Unlocked { key, id: recovery.id, converting: None });
+    index::load().map(drop).map_err(|error| {
+        with_state(|state| *state = State::Locked);
+        match error {
+            AppError::Store(_) => error,
+            _ => not_its_key(),
+        }
+    })
+}
+
+/// Gives another master password to a vault that [`unlock_with_recovery_code`] opened.
+///
+/// # Errors
+///
+/// Those of [`change_master_password`].
+#[cfg_attr(not(feature = "console"), allow(dead_code))]
+pub fn change_master_password_after_recovery(new_master_password: &str) -> AppResult<()> {
+    seal::check_new_password("master password", new_master_password)?;
+    if Descriptor::read(Opener::MasterPassword)?.is_none() {
+        // What the store kept is gone. It is written again, for the same key.
+        let (key, id) = unlocked_key()?;
+        Descriptor::wrapping(Opener::MasterPassword, &key, &id, new_master_password)?.write(Opener::MasterPassword)?;
+    }
+    change_master_password(new_master_password)
 }
 
 /// Removes the master password of an unlocked vault: everything is decrypted and stored as
@@ -848,7 +993,8 @@ pub fn destroy_values(index: &index::Index) -> AppResult<()> {
 
 /// Throws away the means to decrypt the vault, once nothing of it is left.
 pub fn destroy_descriptor() -> AppResult<()> {
-    Descriptor::remove()
+    Descriptor::remove(Opener::RecoveryCode)?;
+    Descriptor::remove(Opener::MasterPassword)
 }
 
 /// Which way the whole vault is being converted.
@@ -975,7 +1121,7 @@ fn finish(direction: Direction, vault: &mut index::Transaction, key: &Key, id: &
             // Nothing is encrypted any more once the list is written: the means to decrypt
             // can go, with the lock still held. A copy of the encrypted list that stays
             // behind is of no use to anyone.
-            if let Err(error) = vault.rewrite().and_then(|_| Descriptor::remove()) {
+            if let Err(error) = vault.rewrite().and_then(|_| destroy_descriptor()) {
                 with_state(|state| {
                     *state = State::Unlocked { key: key.clone(), id: id.to_string(), converting: None };
                 });
@@ -1174,6 +1320,134 @@ mod tests {
         assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
     }
 
+    const FORGOTTEN: &str = "whatever it was that I chose";
+    const NEW: &str = "a new one that I will remember";
+
+    /// A protected vault with a recovery code, locked.
+    fn a_vault_whose_master_password_was_forgotten() -> Zeroizing<String> {
+        a_vault_in_use();
+        protect(FORGOTTEN).unwrap();
+        let code = crate::app::recovery::new_code();
+        set_recovery_code(&code).unwrap();
+        forget();
+        code
+    }
+
+    #[test]
+    fn the_recovery_code_opens_the_vault_to_give_it_another_master_password() {
+        let code = a_vault_whose_master_password_was_forgotten();
+        let before = everything_stored();
+        assert!(matches!(get_from_keyring("gmail"), Err(AppError::Locked)));
+
+        unlock_with_recovery_code(&code).unwrap();
+        change_master_password_after_recovery(NEW).unwrap();
+
+        assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
+        forget();
+        assert!(matches!(unlock(FORGOTTEN), Err(AppError::WrongMasterPassword)));
+        unlock(NEW).unwrap();
+        assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
+        let untouched = everything_stored().iter().filter(|value| before.contains(value)).count();
+        assert_eq!(untouched, before.len() - 1, "only what is kept about the master password changed");
+        forget();
+        unlock_with_recovery_code(&code).unwrap();
+    }
+
+    #[test]
+    fn another_code_or_the_master_password_are_not_the_recovery_code() {
+        let code = a_vault_whose_master_password_was_forgotten();
+        let before = everything_stored();
+
+        for wrong in [crate::app::recovery::new_code().as_str(), FORGOTTEN, ""] {
+            assert!(matches!(unlock_with_recovery_code(wrong), Err(AppError::WrongRecoveryCode)), "{wrong}");
+            assert!(is_locked().unwrap());
+        }
+        assert!(matches!(unlock(&code), Err(AppError::WrongMasterPassword)), "nor the other way round");
+
+        assert_eq!(everything_stored(), before);
+    }
+
+    #[test]
+    fn nothing_of_the_recovery_code_can_be_read_in_the_store() {
+        let code = a_vault_whose_master_password_was_forgotten();
+        for text in [code.as_str(), &code.replace('-', ""), &code[..11]] {
+            assert!(!readable_in_the_store(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_code_is_the_same_when_the_master_password_changes_and_goes_when_it_is_removed() {
+        let code = a_vault_whose_master_password_was_forgotten();
+        unlock(FORGOTTEN).unwrap();
+        change_master_password(NEW).unwrap();
+        assert!(has_recovery_code().unwrap());
+        forget();
+        unlock_with_recovery_code(&code).unwrap();
+
+        unprotect().unwrap();
+
+        assert!(!has_recovery_code().unwrap());
+        assert!(memory::users_of(META_SERVICE).iter().all(|key| key != RECOVERY_KEY), "nothing is left of it");
+        assert!(matches!(set_recovery_code(&code), Err(AppError::InvalidInput(_))), "there is nothing to recover");
+        assert!(matches!(unlock_with_recovery_code(&code), Err(AppError::InvalidInput(_))));
+        protect(NEW).unwrap();
+        assert!(!has_recovery_code().unwrap());
+    }
+
+    #[test]
+    fn a_new_recovery_code_replaces_the_one_before_and_it_can_be_removed() {
+        let first = a_vault_whose_master_password_was_forgotten();
+        assert!(matches!(set_recovery_code(&first), Err(AppError::Locked)));
+        unlock(FORGOTTEN).unwrap();
+        let second = crate::app::recovery::new_code();
+        set_recovery_code(&second).unwrap();
+        forget();
+        assert!(matches!(unlock_with_recovery_code(&first), Err(AppError::WrongRecoveryCode)));
+        unlock_with_recovery_code(&second).unwrap();
+
+        remove_recovery_code().unwrap();
+        forget();
+        assert!(matches!(unlock_with_recovery_code(&second), Err(AppError::InvalidInput(_))));
+        unlock(FORGOTTEN).unwrap();
+    }
+
+    /// Without it, the loss of that one entry of the store is the loss of the vault.
+    #[test]
+    fn the_recovery_code_opens_a_vault_that_lost_what_it_kept_about_its_master_password() {
+        let code = a_vault_whose_master_password_was_forgotten();
+        store::entry(META_SERVICE, DESCRIPTOR_KEY).unwrap().delete_credential().unwrap();
+        // It looks like a vault that never had one, and setting one must not make it worse.
+        assert!(protect(NEW).is_err());
+        forget();
+
+        unlock_with_recovery_code(&code).unwrap();
+        change_master_password_after_recovery(NEW).unwrap();
+
+        forget();
+        unlock(NEW).unwrap();
+        assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
+    }
+
+    #[test]
+    fn a_recovery_code_of_another_key_does_not_open_the_vault() {
+        // Someone who can write in the store puts there one of theirs, called as the key is.
+        let code = a_vault_whose_master_password_was_forgotten();
+        let id = Descriptor::read(Opener::MasterPassword).unwrap().unwrap().id;
+        let theirs: Key = Zeroizing::new([7; KEY_BYTES]);
+        Descriptor::wrapping(Opener::RecoveryCode, &theirs, &id, "their code")
+            .unwrap()
+            .write(Opener::RecoveryCode)
+            .unwrap();
+
+        assert!(matches!(unlock_with_recovery_code("their code"), Err(AppError::Inconsistent(_))));
+        assert!(is_locked().unwrap());
+        assert!(matches!(unlock_with_recovery_code(&code), Err(AppError::WrongRecoveryCode)));
+        // Nor does what wraps the key for the master password work as if it was for the code.
+        let descriptor = store::entry(META_SERVICE, DESCRIPTOR_KEY).unwrap().get_password().unwrap();
+        store::entry(META_SERVICE, RECOVERY_KEY).unwrap().set_password(&descriptor).unwrap();
+        assert!(matches!(unlock_with_recovery_code(FORGOTTEN), Err(AppError::WrongRecoveryCode)));
+    }
+
     #[test]
     fn removing_the_master_password_stores_everything_as_it_was() {
         a_vault_in_use();
@@ -1271,7 +1545,10 @@ mod tests {
         // master password and everything in it is still in plain text.
         a_vault_in_use();
         let key: Key = Zeroizing::new(seal::random_bytes());
-        Descriptor::wrapping(&key, "an-id", MASTER).unwrap().write().unwrap();
+        Descriptor::wrapping(Opener::MasterPassword, &key, "an-id", MASTER)
+            .unwrap()
+            .write(Opener::MasterPassword)
+            .unwrap();
         forget();
 
         unlock(MASTER).unwrap();
@@ -1298,7 +1575,7 @@ mod tests {
         unprotect().unwrap();
 
         assert!(!is_protected().unwrap() && readable_in_the_store("gmail-current"));
-        assert_eq!(Descriptor::read().unwrap(), None);
+        assert_eq!(Descriptor::read(Opener::MasterPassword).unwrap(), None);
         assert!(!everything_stored().iter().any(|value| is_sealed(value)));
         forget();
         assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
@@ -1561,7 +1838,7 @@ mod tests {
             let outcome = unprotect();
 
             assert!(matches!(outcome, Err(AppError::Inconsistent(_))), "{how}: {outcome:?}");
-            assert!(Descriptor::read().unwrap().is_some(), "{how}: the key was thrown away");
+            assert!(Descriptor::read(Opener::MasterPassword).unwrap().is_some(), "{how}: the key was thrown away");
             assert!(is_protected().unwrap(), "{how}");
             let gmail = store::entry(SECRET_SERVICE, "gmail").unwrap().get_password().unwrap();
             assert_eq!(open_with_the_key(&secret_context("gmail"), &gmail), "gmail-current", "{how}");
@@ -1607,7 +1884,7 @@ mod tests {
         assert!(finish_protecting().unwrap().encrypted > 0);
         unprotect().unwrap();
 
-        assert!(!is_protected().unwrap() && Descriptor::read().unwrap().is_none());
+        assert!(!is_protected().unwrap() && Descriptor::read(Opener::MasterPassword).unwrap().is_none());
         assert_eq!(get_from_keyring("gmail").unwrap(), "gmail-current");
         assert!(!everything_stored().iter().any(|value| is_sealed(value)));
     }
@@ -1780,7 +2057,10 @@ mod tests {
         protect(MASTER).unwrap();
         let (_, id) = unlocked_key().unwrap();
         let theirs: Key = Zeroizing::new(seal::random_bytes());
-        Descriptor::wrapping(&theirs, &id, "known to someone else").unwrap().write().unwrap();
+        Descriptor::wrapping(Opener::MasterPassword, &theirs, &id, "known to someone else")
+            .unwrap()
+            .write(Opener::MasterPassword)
+            .unwrap();
 
         let outcome = verify("known to someone else");
 

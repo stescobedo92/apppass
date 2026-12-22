@@ -4088,3 +4088,89 @@ fn with_another_passphrase_there_is_a_copy_that_opens_with_it() {
     let last = format!("{folder}/{}", files_in(&folder)[2]);
     assert!(Sandbox::new().run_with_input(&["import", &last], &format!("{passphrase}\n")).status.success());
 }
+
+/// A protected vault and its recovery code.
+fn vault_with_a_recovery_code() -> (Sandbox, String, String) {
+    let (sandbox, password) = protected_vault();
+    let output = sandbox.unlocked(&["master-password", "recovery-code"]);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    (sandbox, password, stdout_of(&output).trim_end().to_string())
+}
+
+#[test]
+fn a_forgotten_master_password_is_replaced_with_the_recovery_code() {
+    let (sandbox, password, code) = vault_with_a_recovery_code();
+    assert_eq!(code.len(), 35, "captured, it is the whole output: {code}");
+    let new = "another horse entirely";
+
+    // As people copy from paper.
+    let typed = code.to_lowercase().replace('-', " ");
+    let output = sandbox.run_with_input(&["master-password", "recover"], &format!("{typed}\n{new}\n"));
+
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    let opened = sandbox.run_with_env(&[("APPPASS_MASTER_PASSWORD", new)], &["get", "gmail"]);
+    assert_eq!(stdout_of(&opened).trim_end(), password);
+    assert_eq!(sandbox.unlocked(&["get", "gmail"]).status.code(), Some(7), "the forgotten one opens nothing now");
+}
+
+#[test]
+fn what_is_not_the_recovery_code_changes_nothing() {
+    let (sandbox, password, code) = vault_with_a_recovery_code();
+    let last = if code.ends_with('7') { "8" } else { "7" };
+    let another = format!("{}{last}", &code[..34]);
+
+    for (typed, exit) in [(another.as_str(), 7), ("I do not remember", 5), ("", 5)] {
+        let output = sandbox.run_with_input(&["master-password", "recover"], &format!("{typed}\n{MASTER}2\n"));
+        assert_eq!(output.status.code(), Some(exit), "{typed}: {}", stderr_of(&output));
+    }
+    let short = sandbox.run_with_input(&["master-password", "recover"], &format!("{code}\nshort\n"));
+    assert_eq!(short.status.code(), Some(5), "stderr={}", stderr_of(&short));
+    assert_eq!(stdout_of(&sandbox.unlocked(&["get", "gmail"])).trim_end(), password);
+
+    let (without, _) = protected_vault();
+    let none = without.run_with_input(&["master-password", "recover"], &format!("{code}\n{MASTER}2\n"));
+    assert_eq!(none.status.code(), Some(5), "stderr={}", stderr_of(&none));
+}
+
+#[test]
+fn a_recovery_code_is_made_only_by_who_knows_the_master_password() {
+    let (sandbox, _) = protected_vault();
+    assert!(sandbox.unlocked(&["unlock", "--for", "60s"]).status.success());
+
+    let output = sandbox.run(&["master-password", "recovery-code"]);
+    assert_eq!(output.status.code(), Some(7), "a session that was left open is not enough");
+    assert_eq!(stdout_of(&output), "");
+
+    assert!(sandbox.run(&["lock"]).status.success());
+    assert_eq!(Sandbox::new().run(&["master-password", "recovery-code"]).status.code(), Some(5));
+}
+
+#[test]
+fn another_recovery_code_takes_the_place_of_the_one_before_if_it_is_confirmed() {
+    let (sandbox, _, first) = vault_with_a_recovery_code();
+
+    let asked = sandbox.unlocked(&["master-password", "recovery-code"]);
+    assert_eq!(asked.status.code(), Some(5), "the one on paper would stop working: {}", stderr_of(&asked));
+    let second = sandbox.unlocked(&["master-password", "recovery-code", "--yes"]);
+    assert!(second.status.success());
+    let limit = "a copy of your credential store";
+    assert!(!stderr_of(&asked).contains(limit) && stderr_of(&second).contains(limit), "{}", stderr_of(&second));
+
+    let old = sandbox.run_with_input(&["master-password", "recover"], &format!("{first}\n{MASTER}2\n"));
+    assert_eq!(old.status.code(), Some(7));
+
+    assert!(stdout_of(&sandbox.run(&["master-password", "status"])).contains("has a recovery code"));
+    let removed = sandbox.unlocked(&["master-password", "remove-recovery-code"]);
+    assert!(removed.status.success() && stderr_of(&removed).contains(limit), "{}", stderr_of(&removed));
+    assert!(!stdout_of(&sandbox.run(&["master-password", "status"])).contains("has a recovery code"));
+}
+
+#[test]
+fn who_does_not_remember_the_master_password_is_told_about_the_recovery_code() {
+    let (sandbox, _, _) = vault_with_a_recovery_code();
+    let wrong = [("APPPASS_MASTER_PASSWORD", "correct horse battery stapl3")];
+    assert!(stderr_of(&sandbox.run_with_env(&wrong, &["list"])).contains("master-password recover"));
+
+    let (without, _) = protected_vault();
+    assert!(!stderr_of(&without.run_with_env(&wrong, &["list"])).contains("master-password recover"));
+}

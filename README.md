@@ -87,6 +87,7 @@ $ cargo install --git https://github.com/stescobedo92/apppass --tag v2.0.0 --loc
 - 📝 **More Than a Password**: Record the user name, the address, tags and notes of each entry.
 - 📋 **Clipboard, Not Screen**: Passwords are copied and the clipboard is cleared afterwards; nothing is printed unless you ask.
 - 🔑 **Optional Master Password**: Encrypts your passwords, and what is recorded about them, before they reach the credential store.
+- 🧾 **Recovery Code**: [A code to write on paper](#recovery-code) that opens the vault the day that the master password is forgotten.
 - 🕗 **Auto-Lock**: The interactive interface forgets every password after a period of inactivity, and locks if the vault has a master password.
 - 📂 **Export/Import**: Back up and restore passwords through standard CSV files, plain or encrypted, and import those of other managers.
 - 💾 **Copies That Make Themselves**: [Encrypted copies](#backup) of the vault in the folder you choose, as often as you say, keeping the last ones.
@@ -1082,8 +1083,9 @@ What it means in practice:
   2560 bytes for a value, and an encrypted value takes about a third more room than the value: a
   password over roughly 900 bytes cannot be stored encrypted there. `set` says which entry is too
   long before it changes anything.
-- **There is no recovery.** Nobody can read the vault without the master password, you included.
-  Keep an export somewhere safe (`--export --encrypt` has a passphrase of its own).
+- **Nobody can read the vault without the master password, you included**, unless you prepared a
+  [recovery code](#recovery-code) before you forgot it. Keep an export somewhere safe too
+  (`--export --encrypt` has a passphrase of its own): it is what is left if the computer is lost.
 - **Choose a long one.** A program that copies the credential store can try master passwords
   against the copy for as long as it likes. Each try costs it 64 MiB of memory and a fraction of
   a second, which makes a long passphrase out of reach and a short one not.
@@ -1106,6 +1108,43 @@ What it means in practice:
   and it will not remove the master password, which would throw away the key of entries that
   nothing names any more. `--master-password repair` starts an empty list, and `--adopt NAME`
   lists again an entry whose name you remember.
+
+<a id="recovery-code"></a>
+#### If you forget it
+
+A recovery code opens the vault too, and only to set another master password. Make it while you still
+know the one that there is:
+
+```bash
+$ ./apppass master-password recovery-code
+Master password:
+The recovery code of the vault:
+
+    7K3QD-0XV9M-R2T5H-C8WNA-4JZ6P-E1BYG
+
+Write it on paper and keep it where you keep what matters: it is not shown again. [...]
+
+$ ./apppass master-password recover          # the day that you need it
+Recovery code: 7k3qd 0xv9m r2t5h c8wna 4jz6p e1byg
+New master password:
+Type it again:
+The vault has another master password now. The recovery code is still good.
+
+$ ./apppass master-password remove-recovery-code
+```
+
+- **It is not kept anywhere.** It has 150 bits of chance, so trying codes leads nowhere, and what the
+  store keeps does not say what it is.
+- **Another code takes the place of the one before**, which does not open the vault any more. The key of
+  the vault is still the same: someone who had the old code *and* a copy of your credential store from
+  then can still read it. If that may have happened, `remove` the master password and `set` it again,
+  which makes a new key, and change the passwords themselves.
+- **It opens this vault in this computer.** It is not a copy of the vault: without the credential store
+  there is nothing to open. An export, or the [copies](#backup), are for the day that the computer is lost.
+- **Changing the master password does not change it**, and removing the master password removes it too. Whoever
+  finds the paper needs your user account as well.
+- **It asks for the master password even if the vault is unlocked**, so that nobody makes one for
+  themselves from a session that was left open.
 
 <a id="unlock-session"></a>
 #### Not typing it every time

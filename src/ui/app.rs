@@ -1148,7 +1148,7 @@ impl App {
                             "✓ The master password was changed".to_string()
                         } else {
                             "✓ The vault has a master password now, and everything in it is stored encrypted. Do \
-                             not lose it: there is no way to recover it"
+                             not lose it, or run `apppass master-password recovery-code`"
                                 .to_string()
                         };
                     }

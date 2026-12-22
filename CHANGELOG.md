@@ -32,6 +32,8 @@
 - `apppass get` without a name lets you choose it from a list that narrows as you type; so do `code`,
   `info`, `edit`, `update`, `delete`, `history` and `rollback`. A name that is not in the vault is
   answered with the ones that look like it.
+- `apppass master-password recovery-code` prints a code to write on paper. If the master password is
+  forgotten, `apppass master-password recover` asks for that code and sets another one.
 - `apppass backup` saves an encrypted copy of the vault in a folder and deletes the oldest ones. With
   the settings `backup-folder`, `backup-passphrase` and `backup-every` it is done by itself.
 - `apppass login github` opens its page and copies the user name, the password and the one-time code,

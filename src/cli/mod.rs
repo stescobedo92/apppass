@@ -41,7 +41,8 @@ use crate::app::vaults;
 use output::{
     at_a_terminal, confirmed, describe_details_briefly, describe_export, describe_history, describe_import,
     describe_kind, describe_problem, describe_record, describe_time, describe_trash, export_warning,
-    read_master_password, read_new_password, read_passphrase, read_secret, strength, Delivery,
+    print_recovery_code, read_master_password, read_new_password, read_passphrase, read_recovery_code, read_secret,
+    strength, Delivery,
 };
 
 /// Parses the command line, runs what it asks for and returns the process exit code.
@@ -105,6 +106,9 @@ fn finish(outcome: AppResult<()>) -> i32 {
             eprintln!("Error: {error}");
             if let Some(names) = meant(&error) {
                 eprintln!("Did you mean {names}?");
+            }
+            if matches!(error, AppError::WrongMasterPassword) && lock::has_recovery_code().unwrap_or(false) {
+                eprintln!("If you have forgotten it, `apppass master-password recover` sets another one with the recovery code.");
             }
             error.exit_code()
         }
@@ -682,7 +686,16 @@ fn close_session() -> AppResult<()> {
 }
 
 /// What can be done with the master password.
-const MASTER_PASSWORD_ACTIONS: [&str; 5] = ["set", "change", "remove", "status", "repair"];
+const MASTER_PASSWORD_ACTIONS: [&str; 8] =
+    ["set", "change", "remove", "status", "repair", "recovery-code", "recover", "remove-recovery-code"];
+
+/// An older code opens what someone copied when it was good, and says so nowhere else.
+fn say_what_the_old_code_still_opens() {
+    eprintln!(
+        "The vault is still encrypted with the same key. If someone may have had the code from before together with \
+         a copy of your credential store, this is not enough: see \"If you forget it\" in the README."
+    );
+}
 
 /// `--master-password`: sets, changes or removes the master password, says whether the vault
 /// has one, or finishes encrypting a vault where setting it was interrupted.
@@ -693,6 +706,14 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
                 println!("The vault has a master password: everything in it is stored encrypted.");
                 if let Some(seconds) = session::seconds_left()? {
                     println!("It is unlocked for {} more; `apppass lock` ends it.", describe_time(seconds));
+                }
+                if lock::has_recovery_code()? {
+                    println!("It has a recovery code, for the day that the master password is forgotten.");
+                } else {
+                    println!(
+                        "If the master password is forgotten there is no way to open it: \
+                         `apppass master-password recovery-code` prints a code for that day."
+                    );
                 }
             } else {
                 println!(
@@ -711,8 +732,9 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
             lock::protect(&new)?;
             println!("The vault has a master password now, and everything in it is stored encrypted.");
             eprintln!(
-                "Do not lose it: there is no way to recover it, and without it nothing in the vault can be read. \
-                 An export (`apppass --export`) is the only copy that does not depend on it."
+                "Do not lose it: without it nothing in the vault can be read. `apppass master-password \
+                 recovery-code` prints a code to write on paper that opens the vault if you forget it; without \
+                 that code, an export (`apppass --export`) is the only copy that does not depend on it."
             );
         }
         "change" => {
@@ -724,6 +746,49 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
                 "The vault is still encrypted with the same key. If someone may have had the old master \
                  password together with a copy of your credential store, changing it is not enough: see \
                  \"Master Password\" in the README."
+            );
+        }
+        "recovery-code" => {
+            unlock_with_the_master_password()?;
+            if !lock::is_protected()? {
+                return Err(AppError::InvalidInput(
+                    "the vault has no master password, so there is nothing to recover".to_string(),
+                ));
+            }
+            let question = "Make another recovery code? The one that there is will not open the vault any more.";
+            let had_one = lock::has_recovery_code()?;
+            if had_one && !confirmed(question, assume_yes)? {
+                println!("Nothing was changed.");
+                return Ok(());
+            }
+            let code = crate::app::recovery::new_code();
+            lock::set_recovery_code(&code)?;
+            print_recovery_code(&code);
+            if had_one {
+                say_what_the_old_code_still_opens();
+            }
+        }
+        "remove-recovery-code" => {
+            unlock_with_the_master_password()?;
+            let had_one = lock::has_recovery_code()?;
+            lock::remove_recovery_code()?;
+            if had_one {
+                println!("The recovery code does not open the vault any more.");
+                say_what_the_old_code_still_opens();
+            } else {
+                println!("The vault had no recovery code.");
+            }
+        }
+        "recover" => {
+            if !lock::has_recovery_code()? {
+                return Err(AppError::InvalidInput("the vault has no recovery code".to_string()));
+            }
+            lock::unlock_with_recovery_code(&read_recovery_code()?)?;
+            let new = zeroize::Zeroizing::new(read_new_password("New master password")?);
+            lock::change_master_password_after_recovery(&new)?;
+            println!("The vault has another master password now. The recovery code is still good.");
+            eprintln!(
+                "If someone else may have seen the code, `apppass master-password recovery-code` makes another one."
             );
         }
         "remove" => {
@@ -763,8 +828,9 @@ fn manage_master_password(action: &str, assume_yes: bool) -> AppResult<()> {
         }
         other => {
             return Err(AppError::InvalidInput(format!(
-                "'{}' is not something to do with the master password: use set, change, remove, status or repair",
-                printable(other)
+                "'{}' is not something to do with the master password: use {}",
+                printable(other),
+                MASTER_PASSWORD_ACTIONS.join(", ")
             )))
         }
     }

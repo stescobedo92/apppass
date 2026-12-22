@@ -264,7 +264,7 @@ const ALIASES: [Alias; 19] = [
     Alias {
         name: "master-password",
         aliases: &[],
-        about: "Set, change or remove the master password, or say whether there is one",
+        about: "Set, change or remove the master password, or prepare for the day it is forgotten",
         option: "master-password",
         subject: Subject::Required("ACTION", "What to do with it"),
         takes: &["yes"],
