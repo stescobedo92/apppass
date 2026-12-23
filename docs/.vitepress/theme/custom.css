@@ -1,0 +1,242 @@
+/*
+ * apppass — VitePress theme override
+ * Palette extracted directly from assets/binarycoffee.png:
+ *   #31AD7E  Binary Coffee signature emerald green
+ *   #000000  Binary Coffee obsidian brace ink
+ *   #0C1613  Deep obsidian-emerald dark background
+ *   #6EE7B7  Soft mint highlight
+ */
+
+:root {
+  --vp-c-brand-1: #1F8A61;
+  --vp-c-brand-2: #289E71;
+  --vp-c-brand-3: #31AD7E;
+  --vp-c-brand-soft: rgba(49, 173, 126, 0.14);
+  --vp-c-brand-mute: rgba(49, 173, 126, 0.08);
+
+  --vp-c-accent: #0A110F;
+
+  --vp-c-tip-1: #1F8A61;
+  --vp-c-tip-2: #289E71;
+  --vp-c-tip-3: #31AD7E;
+  --vp-c-tip-soft: rgba(49, 173, 126, 0.14);
+
+  --vp-c-note-1: #1C7C7A;
+  --vp-c-note-2: #279995;
+  --vp-c-note-3: #38B2AC;
+  --vp-c-note-soft: rgba(56, 178, 172, 0.14);
+
+  --vp-c-warning-1: #B66E12;
+  --vp-c-warning-2: #D8851E;
+  --vp-c-warning-3: #FBBF24;
+  --vp-c-warning-soft: rgba(251, 191, 36, 0.14);
+
+  --vp-c-danger-1: #B91F1F;
+  --vp-c-danger-2: #D92F2F;
+  --vp-c-danger-3: #F87171;
+  --vp-c-danger-soft: rgba(248, 113, 113, 0.14);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(125deg, #1F8A61 0%, #31AD7E 55%, #0D3326 100%);
+
+  --vp-home-hero-image-background-image: linear-gradient(
+    -45deg,
+    rgba(49, 173, 126, 0.55) 30%,
+    rgba(10, 17, 15, 0.72)
+  );
+  --vp-home-hero-image-filter: blur(56px);
+
+  --vp-button-brand-bg: #31AD7E;
+  --vp-button-brand-hover-bg: #27966B;
+  --vp-button-brand-active-bg: #1F8A61;
+  --vp-button-brand-text: #04130D;
+  --vp-button-brand-hover-text: #04130D;
+  --vp-button-brand-active-text: #04130D;
+  --vp-button-brand-border: transparent;
+}
+
+.dark {
+  --vp-c-brand-1: #3EC18E;
+  --vp-c-brand-2: #31AD7E;
+  --vp-c-brand-3: #6EE7B7;
+  --vp-c-brand-soft: rgba(49, 173, 126, 0.18);
+
+  --vp-c-bg: #0A120F;
+  --vp-c-bg-alt: #060C0A;
+  --vp-c-bg-elv: #111F1A;
+  --vp-c-bg-soft: #162922;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(125deg, #6EE7B7 0%, #31AD7E 55%, #238A62 100%);
+  --vp-home-hero-image-background-image: linear-gradient(
+    -45deg,
+    rgba(49, 173, 126, 0.42) 25%,
+    rgba(6, 12, 10, 0.85) 80%
+  );
+  --vp-home-hero-image-filter: blur(68px);
+
+  --vp-button-brand-text: #05140E;
+  --vp-button-brand-hover-text: #05140E;
+}
+
+/* Navbar Binary Coffee logo badge — preserves #000000 braces in dark mode */
+.VPNavBarTitle .logo {
+  height: 28px;
+  border-radius: 7px;
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+
+.dark .VPNavBarTitle .logo {
+  background: rgba(234, 244, 239, 0.94);
+  padding: 2px 3px;
+  box-shadow: 0 0 14px rgba(49, 173, 126, 0.35);
+}
+
+.VPNavBarTitle:hover .logo {
+  transform: translateY(-1px) scale(1.04);
+}
+
+/* Landing page hero polish & subtle ambient animation */
+@keyframes bcFloatHero {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes bcGlowPulse {
+  0%, 100% {
+    opacity: 0.72;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  50% {
+    opacity: 0.98;
+    transform: translate(-50%, -50%) scale(1.06);
+  }
+}
+
+@keyframes bcFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.VPHero .name .clip {
+  font-weight: 800;
+  letter-spacing: -0.025em;
+}
+
+.VPHero .image-src {
+  animation: bcFloatHero 5.5s ease-in-out infinite;
+  filter: drop-shadow(0 18px 34px rgba(49, 173, 126, 0.26));
+}
+
+.VPHero .image-bg {
+  animation: bcGlowPulse 6s ease-in-out infinite;
+}
+
+.VPHomeFeatures .VPFeature {
+  border-radius: 14px;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.24s ease,
+              box-shadow 0.24s ease;
+  animation: bcFadeSlideUp 0.55s ease both;
+}
+
+.VPHomeFeatures .VPFeature:hover {
+  transform: translateY(-4px);
+  border-color: var(--vp-c-brand-3);
+  box-shadow: 0 12px 28px -10px rgba(49, 173, 126, 0.28);
+}
+
+/* Soften default blocks with a hint of Binary Coffee emerald */
+.custom-block.tip {
+  border-color: var(--vp-c-tip-3);
+}
+
+/* Code block language tag in Binary Coffee emerald */
+.vp-doc div[class*='language-'] > span.lang {
+  color: var(--vp-c-brand-3);
+}
+
+/* Make <kbd> look like Binary Coffee shortcut chips */
+kbd {
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  border: 1px solid var(--vp-c-brand-3);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 0.85em;
+  font-family: var(--vp-font-family-mono);
+}
+
+.dark kbd {
+  color: var(--vp-c-brand-3);
+}
+
+/* Real CLI & TUI screenshots presentation */
+.vp-doc img[src*='/screenshots/'] {
+  display: block;
+  margin: 18px auto 24px auto;
+  border-radius: 12px;
+  border: 1px solid rgba(49, 173, 126, 0.28);
+  box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.45), 0 0 24px rgba(49, 173, 126, 0.08);
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.28s ease,
+              border-color 0.28s ease;
+}
+
+.vp-doc img[src*='/screenshots/']:hover {
+  transform: translateY(-2px) scale(1.006);
+  border-color: rgba(49, 173, 126, 0.65);
+  box-shadow: 0 22px 48px -12px rgba(0, 0, 0, 0.55), 0 0 32px rgba(49, 173, 126, 0.18);
+}
+
+/* Comparison cards on index & why-apppass */
+.bc-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  margin: 20px 0;
+}
+
+.bc-card {
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  border-radius: 12px;
+  padding: 18px 20px;
+  transition: border-color 0.22s ease, transform 0.22s ease;
+}
+
+.bc-card:hover {
+  border-color: var(--vp-c-brand-3);
+  transform: translateY(-2px);
+}
+
+.bc-card.bc-good {
+  border-left: 4px solid #31AD7E;
+}
+
+.bc-card.bc-risk {
+  border-left: 4px solid #F87171;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .VPHero .image-src,
+  .VPHero .image-bg,
+  .VPHomeFeatures .VPFeature {
+    animation: none;
+  }
+  .VPHomeFeatures .VPFeature:hover,
+  .vp-doc img[src*='/screenshots/']:hover,
+  .bc-card:hover {
+    transform: none;
+  }
+}

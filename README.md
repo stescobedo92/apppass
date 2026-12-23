@@ -1,5 +1,6 @@
 # apppass 🚀🔒
 
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-31AD7E.svg)](https://stescobedo92.github.io/apppass/)
 [![Crates.io](https://img.shields.io/crates/v/apppass.svg)](https://crates.io/crates/apppass)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 

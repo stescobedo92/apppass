@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" width="280" height="280" role="img" aria-label="Binary Coffee apppass emblem">
+  <defs>
+    <radialGradient id="bcGlow" cx="50%" cy="54%" r="48%">
+      <stop offset="0%" stop-color="#31AD7E" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#31AD7E" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0A120F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bcShield" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2FAF6"/>
+      <stop offset="100%" stop-color="#DCF3E9"/>
+    </linearGradient>
+    <linearGradient id="bcBrew" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#26996E"/>
+      <stop offset="50%" stop-color="#31AD7E"/>
+      <stop offset="100%" stop-color="#4CC396"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Ambient pulsing emerald halo -->
+  <circle cx="140" cy="144" r="126" fill="url(#bcGlow)">
+    <animate attributeName="r" values="118;132;118" dur="4.5s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0.75;1;0.75" dur="4.5s" repeatCount="indefinite"/>
+  </circle>
+
+  <!-- Rounded emblem card so pure black Binary Coffee braces pop in both light & dark themes -->
+  <rect x="28" y="28" width="224" height="224" rx="44" fill="url(#bcShield)" stroke="#31AD7E" stroke-width="4"/>
+  <rect x="36" y="36" width="208" height="208" rx="38" fill="none" stroke="#31AD7E" stroke-opacity="0.28" stroke-width="2"/>
+
+  <!-- Binary steam particles (0s and 1s rising cleanly like assets/binarycoffee.png) -->
+  <g font-family="'Cascadia Mono', Consolas, monospace" font-weight="800" fill="#31AD7E" text-anchor="middle">
+    <text x="118" y="108" font-size="24">0
+      <animateTransform attributeName="transform" type="translate" values="0 4; 0 -22; 0 -38" dur="3.6s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="0;1;1;0" dur="3.6s" repeatCount="indefinite"/>
+    </text>
+    <text x="150" y="96" font-size="22">1
+      <animateTransform attributeName="transform" type="translate" values="0 6; 0 -24; 0 -42" dur="4.2s" begin="0.6s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="0;1;1;0" dur="4.2s" begin="0.6s" repeatCount="indefinite"/>
+    </text>
+    <text x="136" y="114" font-size="18">0
+      <animateTransform attributeName="transform" type="translate" values="0 2; 0 -18; 0 -34" dur="3.1s" begin="1.2s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="0;0.9;0.9;0" dur="3.1s" begin="1.2s" repeatCount="indefinite"/>
+    </text>
+    <text x="166" y="112" font-size="16">1
+      <animateTransform attributeName="transform" type="translate" values="0 4; 0 -16; 0 -30" dur="2.9s" begin="0.3s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="0;0.85;0.85;0" dur="2.9s" begin="0.3s" repeatCount="indefinite"/>
+    </text>
+    <text x="104" y="88" font-size="15">1
+      <animateTransform attributeName="transform" type="translate" values="0 8; 0 -14; 0 -28" dur="3.9s" begin="1.7s" repeatCount="indefinite"/>
+      <animate attributeName="opacity" values="0;0.8;0.8;0" dur="3.9s" begin="1.7s" repeatCount="indefinite"/>
+    </text>
+  </g>
+
+  <!-- Binary Coffee Emerald Pool + Two Signature Drips -->
+  <ellipse cx="132" cy="116" rx="44" ry="8" fill="url(#bcBrew)">
+    <animate attributeName="rx" values="43;46;43" dur="3.2s" repeatCount="indefinite"/>
+  </ellipse>
+  <rect x="138" y="116" width="11" height="44" rx="5.5" fill="#31AD7E"/>
+  <rect x="155" y="116" width="10" height="31" rx="5" fill="#31AD7E">
+    <animate attributeName="height" values="29;35;29" dur="3.5s" repeatCount="indefinite"/>
+  </rect>
+
+  <!-- Bold Black `{ }` Coffee Mug Braces + Cup Handle (faithful to assets/binarycoffee.png) -->
+  <g fill="#000000" stroke="#000000" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left brace { -->
+    <path d="M98 110 C82 110, 82 122, 82 142 C82 154, 72 159, 66 160 C72 161, 82 166, 82 178 C82 198, 82 210, 98 210 L98 197 C93 197, 94 188, 94 176 C94 166, 88 162, 82 160 C88 158, 94 154, 94 144 C94 132, 93 123, 98 123 Z"/>
+    <!-- Right brace } -->
+    <path d="M166 110 C182 110, 182 122, 182 142 C182 154, 192 159, 198 160 C192 161, 182 166, 182 178 C182 198, 182 210, 166 210 L166 197 C171 197, 170 188, 170 176 C170 166, 176 162, 182 160 C176 158, 170 154, 170 144 C170 132, 171 123, 166 123 Z"/>
+    <!-- Cup handle ) -->
+    <path d="M198 134 C222 134, 222 186, 198 186" fill="none" stroke-width="11"/>
+  </g>
+
+  <!-- Subtle vault lock pip anchored at the bottom rim -->
+  <circle cx="140" cy="224" r="4" fill="#31AD7E"/>
+</svg>
