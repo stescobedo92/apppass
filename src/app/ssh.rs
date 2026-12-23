@@ -449,7 +449,8 @@ mod tests {
         let line = public("github").unwrap();
         assert!(line.lines().count() == 1 && line.ends_with(" github"), "{line}");
         let (listed, _) = Keys::of(&[]).unwrap().0.answer(&[11]);
-        assert!(!listed.contains(&b'\n'));
+        // Its last part is the comment. The key before it is random, and any byte can be in it.
+        assert!(listed.ends_with(b"\0\0\0\x06github"), "{listed:?}");
     }
 
     #[test]

@@ -306,7 +306,9 @@ mod tests {
         );
 
         assert_eq!(ending.unwrap(), Ending::LeftAlone);
-        assert!(waits[2].unwrap() <= limit * 2 / 3, "{waits:?}");
+        // On a busy computer the pause can take all of the time that was left, and there is no
+        // third wait. If the change of size counted there would be one, with all the time again.
+        assert!(waits.get(2).is_none_or(|left| left.unwrap() <= limit * 2 / 3), "{waits:?}");
     }
 
     #[test]
