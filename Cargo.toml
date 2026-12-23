@@ -47,7 +47,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # One-time codes (RFC 6238). The versions that `keyring` already uses, so that there are not
 # two of each in the program.
 hmac = "0.12"
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 
 # QR codes: the one that a page shows to set up its one-time codes, from a picture of it, and a
