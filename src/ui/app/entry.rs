@@ -1,12 +1,14 @@
 //! What can be done with the entry being viewed, besides seeing it: its other secrets, the seed
 //! of its one-time codes, its name and its page.
 
-use super::{App, Mode, Pending};
+use super::{strength, vaults, App, Mode, Pending};
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
-use crate::app::keyring::{record_for, rename};
-use crate::app::{browser, fields, totp};
-use crate::ui::ui_render::{input_field, masked, put_cursor_in, render_scrolling, PASSWORD_MASK};
+use crate::app::index::Kind;
+use crate::app::keyring::{copy_of, create_many, has_password, move_to_trash, record_for, rename, replace_password};
+use crate::app::vaults::{names as vault_names, select as select_vault};
+use crate::app::{browser, fields, lock, session, totp};
+use crate::ui::ui_render::{render_input_field, render_scrolling, PASSWORD_MASK};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -37,9 +39,12 @@ impl App {
     }
 
     /// Reads again what is recorded about the entry being viewed, after changing it.
-    fn view_again(&mut self, name: &str) {
+    pub(super) fn view_again(&mut self, name: &str) {
         match record_for(name) {
-            Ok(record) => self.viewed_record = Some(record),
+            Ok(record) => {
+                self.viewed_totp = totp::of_record(&record).ok().flatten();
+                self.viewed_record = Some(record);
+            }
             Err(e) => self.status_message = format!("✗ Error: {e}"),
         }
     }
@@ -87,11 +92,11 @@ impl App {
                 self.stop_editing_a_secret();
                 self.mode = Mode::View;
             }
-            (KeyCode::Up, _) => {
+            (KeyCode::Up, _) | (KeyCode::Char('k'), _) => {
                 self.shown_secret = None;
                 self.selected_secret = self.selected_secret.saturating_sub(1);
             }
-            (KeyCode::Down, _) => {
+            (KeyCode::Down, _) | (KeyCode::Char('j'), _) => {
                 self.shown_secret = None;
                 self.selected_secret = (self.selected_secret + 1).min(secrets.saturating_sub(1));
             }
@@ -118,6 +123,8 @@ impl App {
                     Err(e) => format!("✗ Error: {e}"),
                 };
             }
+            #[cfg(feature = "console")]
+            (KeyCode::Char('q'), Some(secret)) => self.open_qr_for_secret(&name, &secret),
             _ => {}
         }
         Ok(())
@@ -155,6 +162,11 @@ impl App {
             Ok(()) => format!("✓ '{}' of '{}' was destroyed", printable(secret), printable(name)),
             Err(e) => format!("✗ Error: {e}"),
         };
+        #[cfg(feature = "console")]
+        if self.mode == Mode::SshKey && secret == crate::app::ssh::FIELD {
+            self.ssh_public = None;
+            self.ssh_import_mode = false;
+        }
         self.view_again(name);
         self.selected_secret = self.selected_secret.saturating_sub(1);
     }
@@ -275,6 +287,436 @@ impl App {
             }
         };
     }
+
+    // --- Replace Custom Password (Mode::ReplacePassword) ------------------------------------
+
+    pub(super) fn open_replace_password(&mut self) {
+        if self.viewed_record.is_none() {
+            return;
+        }
+        self.password_input.clear();
+        self.reveal = false;
+        self.status_message.clear();
+        self.mode = Mode::ReplacePassword;
+    }
+
+    pub(super) fn handle_replace_password_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let Some(name) = self.viewed_name() else {
+            self.mode = Mode::Menu;
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.password_input.clear();
+                self.reveal = false;
+                self.status_message.clear();
+                self.mode = Mode::View;
+            }
+            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::Enter => {
+                let new_password = Zeroizing::new(self.password_input.value.clone());
+                match replace_password(&name, &new_password, Kind::Custom) {
+                    Ok(()) => {
+                        self.password_input.clear();
+                        self.reveal = false;
+                        self.viewed = Some(new_password);
+                        self.view_again(&name);
+                        self.load_passwords();
+                        #[cfg(feature = "console")]
+                        {
+                            self.audited = None;
+                        }
+                        self.status_message = format!("✓ Custom password updated for '{}'", printable(&name));
+                        self.mode = Mode::View;
+                    }
+                    Err(e) => self.status_message = format!("✗ Error: {e}"),
+                }
+            }
+            _ => self.password_input.edit(key),
+        }
+        Ok(())
+    }
+
+    // --- Move / Copy Entry to Another Vault (Mode::MoveEntry) --------------------------------
+
+    pub(super) fn open_move_entry(&mut self) {
+        let Some(_name) = self.viewed_name() else {
+            return;
+        };
+        let current = vaults::in_use();
+        let names = match vault_names() {
+            Ok(names) => names,
+            Err(e) => {
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        };
+        self.vault_list = std::iter::once(crate::app::vaults::DEFAULT.to_string())
+            .chain(names)
+            .filter(|vault| *vault != current)
+            .collect();
+        if self.vault_list.is_empty() {
+            self.status_message = "No other vaults exist yet: create one under Vaults in the main menu".to_string();
+            return;
+        }
+        self.selected_vault = 0;
+        self.move_keep_copy = false;
+        self.password_input.clear();
+        self.reveal = false;
+        self.active_input = 0;
+        self.status_message.clear();
+        self.mode = Mode::MoveEntry;
+    }
+
+    pub(super) fn handle_move_entry_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let Some(name) = self.viewed_name() else {
+            self.mode = Mode::Menu;
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.password_input.clear();
+                self.reveal = false;
+                self.vault_list.clear();
+                self.status_message.clear();
+                self.mode = Mode::View;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.active_input = (self.active_input + 1) % 2;
+            }
+            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::F(5) => self.move_keep_copy = !self.move_keep_copy,
+            KeyCode::Up if self.active_input == 0 => {
+                self.selected_vault = self.selected_vault.saturating_sub(1);
+            }
+            KeyCode::Down if self.active_input == 0 && self.selected_vault + 1 < self.vault_list.len() => {
+                self.selected_vault += 1;
+            }
+            KeyCode::Enter => {
+                if let Some(target) = self.vault_list.get(self.selected_vault).cloned() {
+                    self.transfer_entry_to_vault(&name, &target, self.move_keep_copy, false);
+                }
+            }
+            _ if self.active_input == 1 => self.password_input.edit(key),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn transfer_entry_to_vault(
+        &mut self,
+        name: &str,
+        target: &str,
+        keep: bool,
+        confirmed_unprotected: bool,
+    ) {
+        let from = vaults::in_use();
+        let copy = match copy_of(name) {
+            Ok(copy) => copy,
+            Err(e) => {
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        };
+        let source_protected = match lock::is_protected() {
+            Ok(protected) => protected,
+            Err(e) => {
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        };
+        let source_key = if source_protected {
+            match lock::unlocked_key() {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    self.status_message = format!("✗ Error: {e}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let restore_source = |source_key: &Option<(crate::app::seal::Key, String)>| {
+            let _ = select_vault(&from);
+            if let Some((key, id)) = source_key {
+                let _ = lock::unlock_with_key(key.clone(), id);
+            }
+        };
+
+        if let Err(e) = select_vault(target) {
+            restore_source(&source_key);
+            self.status_message = format!("✗ Error: {e}");
+            return;
+        }
+
+        match lock::is_locked() {
+            Ok(true) => {
+                let attached = session::attach().ok().flatten().is_some();
+                if !attached {
+                    if self.password_input.value.is_empty() {
+                        restore_source(&source_key);
+                        self.active_input = 1;
+                        self.status_message = format!(
+                            "✗ Vault '{}' is locked: type its master password below (Tab) and press Enter",
+                            printable(target)
+                        );
+                        return;
+                    }
+                    if let Err(e) = lock::unlock(&self.password_input.value) {
+                        restore_source(&source_key);
+                        self.password_input.clear();
+                        self.active_input = 1;
+                        self.status_message = format!("✗ Error unlocking '{}': {e}", printable(target));
+                        return;
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                restore_source(&source_key);
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        }
+
+        if source_protected && !lock::is_protected().unwrap_or(true) && !confirmed_unprotected {
+            restore_source(&source_key);
+            self.ask(Pending::MoveToUnprotectedVault { name: name.to_string(), target: target.to_string(), keep });
+            return;
+        }
+
+        let target_result = (|| -> AppResult<()> {
+            if has_password(name)? {
+                return Err(AppError::AlreadyExists(name.to_string()));
+            }
+            if let Some((_, error)) = create_many(vec![copy])?.into_iter().next() {
+                return Err(error);
+            }
+            Ok(())
+        })();
+
+        restore_source(&source_key);
+        if let Err(e) = target_result {
+            self.status_message = format!("✗ Error: {e}");
+            return;
+        }
+
+        self.password_input.clear();
+        self.reveal = false;
+        self.vault_list.clear();
+
+        if keep {
+            self.mode = Mode::View;
+            self.status_message = format!("✓ '{}' copied to vault '{}'", printable(name), printable(target));
+            return;
+        }
+
+        match move_to_trash(name) {
+            Ok(_) => {
+                self.viewed = None;
+                self.viewed_record = None;
+                self.viewed_totp = None;
+                self.load_passwords();
+                #[cfg(feature = "console")]
+                {
+                    self.audited = None;
+                }
+                self.mode = self.back;
+                self.status_message =
+                    format!("✓ '{}' moved to vault '{}' (original sent to trash)", printable(name), printable(target));
+            }
+            Err(e) => {
+                self.mode = Mode::View;
+                self.status_message =
+                    format!("! Copied to '{}', but could not move original to trash: {e}", printable(target));
+            }
+        }
+    }
+
+    // --- QR Code Modal (Mode::Qr) ------------------------------------------------------------
+
+    #[cfg(feature = "console")]
+    pub(super) fn open_qr_for_entry(&mut self) {
+        let Some(record) = &self.viewed_record else {
+            return;
+        };
+        let name = record.name.clone();
+        let password = match &self.viewed {
+            Some(pw) => Zeroizing::new(pw.to_string()),
+            None => match crate::app::keyring::get_from_keyring(&name) {
+                Ok(pw) => Zeroizing::new(pw),
+                Err(e) => {
+                    self.status_message = format!("✗ Error: {e}");
+                    return;
+                }
+            },
+        };
+        let is_wifi = record.details.tags.iter().any(|tag| tag.eq_ignore_ascii_case("wifi"));
+        let (payload, title) = if is_wifi {
+            let ssid = if record.details.username.is_empty() { name.trim() } else { record.details.username.as_str() };
+            (crate::app::qr::wifi(ssid, &password), format!("Wi-Fi QR Code for '{}'", printable(ssid)))
+        } else {
+            (password, format!("QR Code for '{}'", printable(&name)))
+        };
+        match crate::app::qr::drawn(&payload, false) {
+            Ok(drawing) => {
+                self.qr_drawing = Some(drawing);
+                self.qr_title = title;
+                self.qr_back = Mode::View;
+                self.status_message.clear();
+                self.mode = Mode::Qr;
+            }
+            Err(e) => self.status_message = format!("✗ Error: {e}"),
+        }
+    }
+
+    #[cfg(feature = "console")]
+    pub(super) fn open_qr_for_secret(&mut self, name: &str, secret: &str) {
+        let value = match fields::get(name, secret) {
+            Ok(v) => Zeroizing::new(v),
+            Err(e) => {
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        };
+        match crate::app::qr::drawn(&value, false) {
+            Ok(drawing) => {
+                self.qr_drawing = Some(drawing);
+                self.qr_title = format!("QR Code for '{}' of '{}'", printable(secret), printable(name));
+                self.qr_back = Mode::Secrets;
+                self.status_message.clear();
+                self.mode = Mode::Qr;
+            }
+            Err(e) => self.status_message = format!("✗ Error: {e}"),
+        }
+    }
+
+    #[cfg(feature = "console")]
+    pub(super) fn handle_qr_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            self.qr_drawing = None;
+            self.qr_title.clear();
+            self.mode = self.qr_back;
+        }
+        Ok(())
+    }
+
+    // --- SSH Key Management (Mode::SshKey) ---------------------------------------------------
+
+    #[cfg(feature = "console")]
+    pub(super) fn open_ssh_key(&mut self) {
+        let Some(name) = self.viewed_name() else {
+            return;
+        };
+        self.app_name_input.clear();
+        self.password_input.clear();
+        self.reveal = false;
+        self.active_input = 0;
+        self.ssh_import_mode = false;
+        self.ssh_public = None;
+        self.status_message.clear();
+        match crate::app::ssh::has_one(&name) {
+            Ok(true) => match crate::app::ssh::public(&name) {
+                Ok(public_line) => self.ssh_public = Some(public_line),
+                Err(e) => self.status_message = format!("✗ Error: {e}"),
+            },
+            Ok(false) => {}
+            Err(e) => self.status_message = format!("✗ Error: {e}"),
+        }
+        self.mode = Mode::SshKey;
+    }
+
+    #[cfg(feature = "console")]
+    pub(super) fn handle_ssh_key_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let Some(name) = self.viewed_name() else {
+            self.mode = Mode::Menu;
+            return Ok(());
+        };
+        if let Some(public_line) = self.ssh_public.clone() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.ssh_public = None;
+                    self.status_message.clear();
+                    self.mode = Mode::View;
+                }
+                KeyCode::Char('c') | KeyCode::Enter => {
+                    self.status_message = format!("✓ Public SSH key copied. {}", self.copy(&public_line));
+                }
+                KeyCode::Char('x') => {
+                    self.ask(Pending::DestroySecret { name, secret: crate::app::ssh::FIELD.to_string() });
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.leave_file_form_fields();
+                self.ssh_import_mode = false;
+                self.status_message.clear();
+                self.mode = Mode::View;
+            }
+            KeyCode::F(5) => {
+                self.ssh_import_mode = !self.ssh_import_mode;
+                self.leave_file_form_fields();
+                self.status_message.clear();
+            }
+            KeyCode::F(2) if self.ssh_import_mode => self.reveal = !self.reveal,
+            KeyCode::Tab | KeyCode::BackTab if self.ssh_import_mode => {
+                self.active_input = (self.active_input + 1) % 2;
+            }
+            KeyCode::Enter => {
+                if self.ssh_import_mode {
+                    let path = self.app_name_input.value.trim().trim_matches('"').to_string();
+                    if path.is_empty() {
+                        self.status_message = "✗ Type the path to an Ed25519 private key file".to_string();
+                        return Ok(());
+                    }
+                    let text = match std::fs::read_to_string(&path) {
+                        Ok(text) => Zeroizing::new(text),
+                        Err(e) => {
+                            self.status_message = format!("✗ Error reading '{}': {e}", printable(&path));
+                            return Ok(());
+                        }
+                    };
+                    let passphrase = Zeroizing::new(self.password_input.value.clone());
+                    match crate::app::ssh::add(&name, &text, || Ok(passphrase.clone())) {
+                        Ok(public_line) => {
+                            self.leave_file_form_fields();
+                            self.ssh_public = Some(public_line.clone());
+                            self.view_again(&name);
+                            self.status_message =
+                                format!("✓ SSH key imported. Public half copied. {}", self.copy(&public_line));
+                        }
+                        Err(e) => self.status_message = format!("✗ Error: {e}"),
+                    }
+                } else {
+                    let comment = self.app_name_input.value.trim().to_string();
+                    let comment = (!comment.is_empty()).then_some(comment.as_str());
+                    match crate::app::ssh::create(&name, comment) {
+                        Ok(public_line) => {
+                            self.leave_file_form_fields();
+                            self.ssh_public = Some(public_line.clone());
+                            self.view_again(&name);
+                            self.status_message =
+                                format!("✓ Ed25519 SSH key created. Public half copied. {}", self.copy(&public_line));
+                        }
+                        Err(e) => self.status_message = format!("✗ Error: {e}"),
+                    }
+                }
+            }
+            _ => {
+                if self.ssh_import_mode && self.active_input == 1 {
+                    self.password_input.edit(key);
+                } else {
+                    self.app_name_input.edit(key);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn render_secrets(f: &mut Frame, area: Rect, app: &App) {
@@ -308,14 +750,15 @@ pub fn render_secrets(f: &mut Frame, area: Rect, app: &App) {
 
     if app.is_editing {
         let title = if app.changing.is_some() { "What it is" } else { "What it is, such as PIN" };
-        input_field(f, rows[1], &app.app_name_input.value, title, app.active_input == 0);
-        let value = masked(&app.password_input.value, app.reveal);
-        input_field(f, rows[2], &value, "The secret (F2: show/hide)", app.active_input == 1);
-        if app.active_input == 0 {
-            put_cursor_in(f, rows[1], &app.app_name_input, true);
-        } else {
-            put_cursor_in(f, rows[2], &app.password_input, app.reveal);
-        }
+        render_input_field(f, rows[1], &app.app_name_input, title, app.active_input == 0, true);
+        render_input_field(
+            f,
+            rows[2],
+            &app.password_input,
+            "The secret (F2: show/hide)",
+            app.active_input == 1,
+            app.reveal,
+        );
     } else if !secrets.is_empty() {
         let shown = app.shown_secret.as_ref().map_or(PASSWORD_MASK, |secret| secret.as_str());
         let value = Paragraph::new(shown)
@@ -330,7 +773,7 @@ pub fn render_seed(f: &mut Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(3)])
         .split(area);
-    input_field(f, rows[0], &masked(&app.password_input.value, app.reveal), "Key (F2: show/hide)", true);
+    render_input_field(f, rows[0], &app.password_input, "Key (F2: show/hide)", true, app.reveal);
 
     let has_one = app.viewed_record.as_ref().is_some_and(|record| record.totp.is_some());
     let mut text = "Where the site sets up the two-step sign-in, it gives a key or a QR code. Type the key, or the \
@@ -349,7 +792,6 @@ pub fn render_seed(f: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title("One-time codes"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, rows[1]);
-    put_cursor_in(f, rows[0], &app.password_input, app.reveal);
 }
 
 pub fn render_rename(f: &mut Frame, area: Rect, app: &App) {
@@ -357,13 +799,196 @@ pub fn render_rename(f: &mut Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(3)])
         .split(area);
-    input_field(f, rows[0], &app.app_name_input.value, "New name", true);
+    render_input_field(f, rows[0], &app.app_name_input, "New name", true, true);
     let info = Paragraph::new("Its password, its history and everything else that it has stay the same.")
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))
         .wrap(Wrap { trim: false });
     f.render_widget(info, rows[1]);
-    put_cursor_in(f, rows[0], &app.app_name_input, true);
+}
+
+pub fn render_replace_password(f: &mut Frame, area: Rect, app: &App) {
+    let name = app.viewed_name().unwrap_or_default();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Min(3)])
+        .margin(1)
+        .split(area);
+
+    render_input_field(
+        f,
+        chunks[0],
+        &app.password_input,
+        &format!("New custom password for '{}' (F2: show/hide)", printable(&name)),
+        true,
+        app.reveal,
+    );
+    strength::render_bar(f, chunks[1], &app.password_input.value, &[&name]);
+
+    let info = Paragraph::new(
+        "ℹ️  The previous password is kept in history so you can roll back if needed.\nPress Enter to save or Esc to cancel.",
+    )
+    .style(Style::default().fg(Color::Cyan))
+    .block(Block::default().title("Info").borders(Borders::ALL))
+    .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[2]);
+}
+
+pub fn render_move_entry(f: &mut Frame, area: Rect, app: &App) {
+    let name = app.viewed_name().unwrap_or_default();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(3), Constraint::Length(4)])
+        .margin(1)
+        .split(area);
+
+    let action = if app.move_keep_copy { "Copy (keep in both vaults)" } else { "Move (send original to trash)" };
+    let items = app.vault_list.iter().enumerate().map(|(row, vault)| {
+        let style = if row == app.selected_vault {
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        ListItem::new(format!("  {}  ", printable(vault))).style(style)
+    });
+    let list = List::new(items).block(
+        Block::default()
+            .title(format!(
+                "{} '{}' to vault (F5: switch Move/Copy): {action}",
+                if app.move_keep_copy { "Copy" } else { "Move" },
+                printable(&name)
+            ))
+            .borders(Borders::ALL),
+    );
+    render_scrolling(f, chunks[0], list, app.selected_vault, app);
+
+    render_input_field(
+        f,
+        chunks[1],
+        &app.password_input,
+        "Target vault master password, if locked (Tab | F2: show/hide)",
+        app.active_input == 1,
+        app.reveal,
+    );
+
+    let info = Paragraph::new("Transfers the password, details, other secrets, one-time codes, and password history.")
+        .style(Style::default().fg(Color::Cyan))
+        .block(Block::default().title("Info").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[2]);
+}
+
+#[cfg(feature = "console")]
+pub fn render_qr(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .title(format!("{} (Esc / q: close)", app.qr_title))
+        .borders(Borders::ALL)
+        .style(Style::default().fg(Color::White));
+    let Some(drawing) = &app.qr_drawing else {
+        f.render_widget(block, area);
+        return;
+    };
+    let lines: Vec<&str> = drawing.lines().collect();
+    let qr_height = lines.len();
+    let qr_width = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+    let inner_w = usize::from(area.width.saturating_sub(2));
+    let inner_h = usize::from(area.height.saturating_sub(2));
+    if inner_w < qr_width || inner_h < qr_height {
+        let msg = format!(
+            "Terminal too small for this QR code.\nNeeds at least {}x{} cells (currently {}x{}).\nEnlarge the window or press Esc to close.",
+            qr_width + 2,
+            qr_height + 2,
+            area.width,
+            area.height
+        );
+        let warning = Paragraph::new(msg)
+            .style(Style::default().fg(Color::Yellow))
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: false })
+            .block(block);
+        f.render_widget(warning, area);
+        return;
+    }
+    let widget = Paragraph::new(drawing.as_str()).alignment(ratatui::layout::Alignment::Center).block(block);
+    f.render_widget(widget, area);
+}
+
+#[cfg(feature = "console")]
+pub fn render_ssh_key(f: &mut Frame, area: Rect, app: &App) {
+    let name = app.viewed_name().unwrap_or_default();
+    if let Some(public_line) = &app.ssh_public {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(5)])
+            .margin(1)
+            .split(area);
+        let key_box = Paragraph::new(public_line.as_str())
+            .style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+            .block(Block::default().title(format!("Public SSH Key of '{}'", printable(&name))).borders(Borders::ALL))
+            .wrap(Wrap { trim: false });
+        f.render_widget(key_box, chunks[0]);
+        let info = Paragraph::new(
+            "The private half is stored safely inside the vault (secret 'ssh key').\n\
+             Press c or Enter to copy the public line above, x to remove the key, or Esc to go back.",
+        )
+        .style(Style::default().fg(Color::Cyan))
+        .block(Block::default().title("SSH Agent Usage").borders(Borders::ALL))
+        .wrap(Wrap { trim: false });
+        f.render_widget(info, chunks[1]);
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(if app.ssh_import_mode { 3 } else { 0 }),
+            Constraint::Min(4),
+        ])
+        .margin(1)
+        .split(area);
+
+    if app.ssh_import_mode {
+        render_input_field(
+            f,
+            chunks[0],
+            &app.app_name_input,
+            "Path to OpenSSH Ed25519 private key file (e.g. ~/.ssh/id_ed25519)",
+            app.active_input == 0,
+            true,
+        );
+        render_input_field(
+            f,
+            chunks[1],
+            &app.password_input,
+            "Passphrase of the key file, if encrypted (F2: show/hide)",
+            app.active_input == 1,
+            app.reveal,
+        );
+    } else {
+        render_input_field(
+            f,
+            chunks[0],
+            &app.app_name_input,
+            &format!("Comment for new Ed25519 key (optional, default: {})", printable(&name)),
+            true,
+            true,
+        );
+    }
+
+    let mode_desc = if app.ssh_import_mode {
+        "Mode: Import existing Ed25519 key file (F5: switch to Generate new key)"
+    } else {
+        "Mode: Generate new Ed25519 key (F5: switch to Import key file)"
+    };
+    let info = Paragraph::new(format!(
+        "{mode_desc}\n\nOnly Ed25519 keys are stored. Use `apppass ssh-agent --key {} -- ssh ...` to sign with it.",
+        printable(&name)
+    ))
+    .style(Style::default().fg(Color::Cyan))
+    .block(Block::default().title(format!("SSH Key for '{}'", printable(&name))).borders(Borders::ALL))
+    .wrap(Wrap { trim: false });
+    f.render_widget(info, chunks[2]);
 }
 
 #[cfg(test)]

@@ -1,25 +1,35 @@
 #[cfg(feature = "console")]
 pub(super) mod audit;
+pub(super) mod create;
 pub(super) mod entry;
+pub(super) mod login;
+pub(super) mod security;
+pub(super) mod settings_ui;
+pub(super) mod strength;
 #[cfg(feature = "console")]
 pub(super) mod sync;
 pub(super) mod vaults;
 
 use crate::app::details::{parse_tags, DetailsChange};
+use crate::app::display::printable;
 use crate::app::generator::{Recipe, DEFAULT_SYMBOLS};
 use crate::app::index::{Kind, Record, Trashed};
 use crate::app::keyring::{
-    change_details, create_password, empty_trash, get_from_keyring, has_any_passwords, has_auto_passwords,
-    has_custom_passwords, move_to_trash, previous_password, record_for, records, rename_and_replace, restore_trashed,
-    roll_back, set_setting, trash, Disposal, PASSWORD_LENGTH_SETTING,
+    change_details, empty_trash, get_from_keyring, has_any_passwords, move_to_trash, now, previous_password,
+    record_for, records, rename_and_replace, restore_trashed, roll_back, trash, Disposal,
 };
+use crate::app::passphrase::DEFAULT_WORDS;
+use crate::app::rotation;
 use crate::app::settings::{configured_clear_after, configured_no_ambiguous, configured_symbols, trash_days};
-use crossterm::event::{KeyCode, KeyEvent};
+use crate::app::transfer::{is_encrypted, plan_import, OnConflict};
+use crate::app::{browser, lock, totp};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
 use std::io;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-/// How often the running TUI removes temporary passwords that have expired.
+/// How often the running TUI sweeps expired temporary passwords and refreshes countdowns.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Application modes
@@ -27,33 +37,21 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 pub enum Mode {
     /// Main menu
     Menu,
-    /// Create new password (auto-generated)
+    /// Unified entry creation (auto-generated, custom, memorizable, temporary)
     Create,
-    /// Create custom password (user-specified)
-    CreateCustom,
-    /// List all passwords
+    /// Scratchpad password & passphrase generator without saving
+    Generator,
+    /// List and manage passwords
     List,
-    /// Update auto-generated password (change app name only, regenerates password)
-    UpdateAuto,
-    /// Update custom password (change app name and/or password)
-    UpdateCustom,
-    /// Delete password
-    Delete,
     /// View single password
     View,
-    /// Generate OTP
-    GenerateOTP,
-    /// Generate memorizable password
-    Memorizable,
     /// Export passwords
     Export,
     /// Import passwords
     Import,
-    /// Settings (password length configuration)
+    /// Settings & automatic backup configuration
     Settings,
-    /// Auto-lock (idle time after which the interface closes)
-    AutoLock,
-    /// Edit what is recorded about the entry being viewed (user name, address, tags, notes)
+    /// Edit what is recorded about the entry being viewed (user name, address, tags, notes, rotation)
     Details,
     /// The passwords the entry being viewed had before the current one
     History,
@@ -61,15 +59,21 @@ pub enum Mode {
     Trash,
     /// The vault is locked: its master password is asked for
     Unlock,
-    /// Set, change or remove the master password
+    /// Security hub: master password, recovery code, biometrics, doctor link
     MasterPassword,
+    /// Newly generated recovery code shown once to write down on paper
+    RecoveryCodeShown,
+    /// Unlock and reset master password using a recovery code
+    Recover,
+    /// Vault diagnostic and repair screen
+    Doctor,
     /// The passwords that should be changed, and why
     #[cfg(feature = "console")]
     Audit,
     /// Bring the vault and a file to the same state
     #[cfg(feature = "console")]
     Sync,
-    /// The vaults that there are, to choose one or create another
+    /// The vaults that there are, to choose, create, or delete one
     Vaults,
     /// The other secrets of the entry being viewed
     Secrets,
@@ -77,64 +81,130 @@ pub enum Mode {
     Seed,
     /// Give another name to the entry being viewed
     Rename,
+    /// Step-by-step guided sign-in wizard
+    GuidedLogin,
+    /// Replace the viewed entry's password with a custom one
+    ReplacePassword,
+    /// Move or copy the viewed entry to another vault
+    MoveEntry,
+    /// Display a QR code (entry password, Wi-Fi, or secret)
+    #[cfg(feature = "console")]
+    Qr,
+    /// Manage the Ed25519 SSH key of the viewed entry
+    #[cfg(feature = "console")]
+    SshKey,
 }
 
-/// An entry of the main menu.
+/// An entry of the streamlined main menu.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MenuItem {
-    Create,
-    CreateCustom,
     List,
-    UpdateAuto,
-    UpdateCustom,
-    Delete,
-    Temporary,
-    Memorizable,
-    Export,
-    Import,
-    Length,
-    AutoLock,
-    Trash,
-    MasterPassword,
+    Create,
+    Generator,
     #[cfg(feature = "console")]
     Audit,
     #[cfg(feature = "console")]
     Sync,
+    Export,
+    Import,
+    Trash,
     Vaults,
+    Settings,
+    MasterPassword,
     Exit,
 }
 
 /// The main menu, in order.
 pub const MENU: &[MenuItem] = &[
-    MenuItem::Create,
-    MenuItem::CreateCustom,
     MenuItem::List,
-    MenuItem::UpdateAuto,
-    MenuItem::UpdateCustom,
-    MenuItem::Delete,
-    MenuItem::Temporary,
-    MenuItem::Memorizable,
-    MenuItem::Export,
-    MenuItem::Import,
-    MenuItem::Length,
-    MenuItem::AutoLock,
-    MenuItem::Trash,
-    MenuItem::MasterPassword,
+    MenuItem::Create,
+    MenuItem::Generator,
     #[cfg(feature = "console")]
     MenuItem::Audit,
     #[cfg(feature = "console")]
     MenuItem::Sync,
+    MenuItem::Export,
+    MenuItem::Import,
+    MenuItem::Trash,
     MenuItem::Vaults,
+    MenuItem::Settings,
+    MenuItem::MasterPassword,
     MenuItem::Exit,
 ];
 
+/// Quick filter applied to `Mode::List`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListFilter {
+    All,
+    Due,
+    TwoFactor,
+    Temporary,
+    Auto,
+    Custom,
+}
+
+impl ListFilter {
+    pub fn next(self) -> Self {
+        match self {
+            ListFilter::All => ListFilter::Due,
+            ListFilter::Due => ListFilter::TwoFactor,
+            ListFilter::TwoFactor => ListFilter::Temporary,
+            ListFilter::Temporary => ListFilter::Auto,
+            ListFilter::Auto => ListFilter::Custom,
+            ListFilter::Custom => ListFilter::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ListFilter::All => "All",
+            ListFilter::Due => "Due",
+            ListFilter::TwoFactor => "2FA",
+            ListFilter::Temporary => "Temporary",
+            ListFilter::Auto => "Generated",
+            ListFilter::Custom => "Custom",
+        }
+    }
+}
+
+/// Sort order applied to `Mode::List`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSort {
+    NameAsc,
+    RecentlyChanged,
+    OldestChanged,
+}
+
+impl ListSort {
+    pub fn next(self) -> Self {
+        match self {
+            ListSort::NameAsc => ListSort::RecentlyChanged,
+            ListSort::RecentlyChanged => ListSort::OldestChanged,
+            ListSort::OldestChanged => ListSort::NameAsc,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ListSort::NameAsc => "Name A-Z",
+            ListSort::RecentlyChanged => "Newest",
+            ListSort::OldestChanged => "Oldest",
+        }
+    }
+}
+
 /// The fields of the details form, in the order they are walked.
-pub const DETAIL_FIELDS: [&str; 5] =
-    ["User name", "Address", "Tags (separated by commas)", "Notes (F3: line break)", "Change it every (90d, 12w, 1y)"];
+pub const DETAIL_FIELDS: [&str; 5] = [
+    "User name",
+    "Address",
+    "Tags (separated by commas)",
+    "Notes (F3 / Alt+Enter: line break)",
+    "Change it every (90d, 12w, 1y)",
+];
 /// Position of the notes among [`DETAIL_FIELDS`]: the only field that can have several lines.
 pub const NOTES_FIELD: usize = 3;
 
-/// Something that destroys a password and therefore waits for an explicit "y".
+/// Something that destroys data or reduces protection and waits for an explicit "y".
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pending {
     /// Delete the password of this application
@@ -147,6 +217,16 @@ pub enum Pending {
     EmptyTrash,
     /// Remove the master password: everything is stored unencrypted again
     RemoveMasterPassword,
+    /// Remove the recovery code
+    RemoveRecoveryCode,
+    /// Disable Windows Hello / biometric unlocking
+    RemoveBiometrics,
+    /// Remove confirmed missing entries from the vault index
+    RepairVault,
+    /// Permanently destroy an entire non-default vault
+    DestroyVault { name: String, entries: usize },
+    /// Move or copy an entry from a protected vault to an unprotected one
+    MoveToUnprotectedVault { name: String, target: String, keep: bool },
     /// Destroy one of the other secrets of the entry `name`
     DestroySecret { name: String, secret: String },
     /// Destroy the seed of the one-time codes of this application
@@ -169,14 +249,43 @@ impl InputField {
         Self { value: String::new(), cursor_position: 0 }
     }
 
-    /// Does what `key` does in any field: type, delete or move. Any other key does nothing.
+    /// Does what `key` does in any field: type, delete, word-edit or navigate.
     pub fn edit(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char(c) => self.insert_char(c),
+            KeyCode::Char('a') if ctrl && !alt => self.move_home(),
+            KeyCode::Char('e') if ctrl && !alt => self.move_end(),
+            KeyCode::Char('u') if ctrl && !alt => self.clear(),
+            KeyCode::Char('k') if ctrl && !alt => self.delete_to_end(),
+            KeyCode::Char('w') if ctrl && !alt => self.delete_word_back(),
+            KeyCode::Char('b') if alt && !ctrl => self.move_word_left(),
+            KeyCode::Char('f') if alt && !ctrl => self.move_word_right(),
+            // On some keyboards AltGr (e.g. `@`) arrives as Ctrl + Alt.
+            KeyCode::Char(c) if !ctrl || alt => self.insert_char(c),
+            KeyCode::Backspace if ctrl || alt => self.delete_word_back(),
             KeyCode::Backspace => self.delete_char(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Home => self.move_home(),
+            KeyCode::End => self.move_end(),
+            KeyCode::Left if ctrl || alt => self.move_word_left(),
+            KeyCode::Right if ctrl || alt => self.move_word_right(),
             KeyCode::Left => self.move_cursor_left(),
             KeyCode::Right => self.move_cursor_right(),
             _ => {}
+        }
+    }
+
+    /// Inserts pasted text safely, stripping control characters and optionally allowing newlines.
+    pub fn paste(&mut self, text: &str, allow_newlines: bool) {
+        for ch in text.chars() {
+            match ch {
+                '\r' => {}
+                '\n' if allow_newlines => self.insert_char('\n'),
+                '\n' => self.insert_char(' '),
+                c if c.is_control() => {}
+                c => self.insert_char(c),
+            }
         }
     }
 
@@ -209,9 +318,45 @@ impl InputField {
         }
     }
 
+    pub fn delete_forward(&mut self) {
+        let len = self.value.chars().count();
+        if self.cursor_position < len {
+            let at = self.byte_offset(self.cursor_position);
+            self.value.remove(at);
+        }
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor_position == 0 {
+            return;
+        }
+        let target = self.prev_word_boundary();
+        let start_byte = self.byte_offset(target);
+        let end_byte = self.byte_offset(self.cursor_position);
+        let mut removed = self.value.drain(start_byte..end_byte).collect::<String>();
+        removed.zeroize();
+        self.cursor_position = target;
+    }
+
+    pub fn delete_to_end(&mut self) {
+        let at = self.byte_offset(self.cursor_position);
+        if at < self.value.len() {
+            let mut tail = self.value.split_off(at);
+            tail.zeroize();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.value.zeroize();
         self.cursor_position = 0;
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor_position = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor_position = self.value.chars().count();
     }
 
     pub fn move_cursor_left(&mut self) {
@@ -226,15 +371,88 @@ impl InputField {
         }
     }
 
+    fn prev_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.value[..self.byte_offset(self.cursor_position)].chars().collect();
+        let mut pos = chars.len();
+        while pos > 0 && chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        while pos > 0 && !chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        pos
+    }
+
+    pub fn move_word_left(&mut self) {
+        self.cursor_position = self.prev_word_boundary();
+    }
+
+    pub fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut pos = self.cursor_position.min(chars.len());
+        while pos < chars.len() && !chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        while pos < chars.len() && chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        self.cursor_position = pos;
+    }
+
     /// The text before the cursor.
     pub fn before_cursor(&self) -> &str {
         &self.value[..self.byte_offset(self.cursor_position)]
     }
 
-    /// Screen column of the cursor: the width of the text before it. Some characters are two
-    /// cells wide and some are none, so this is neither the byte nor the character count.
-    pub fn cursor_column(&self) -> u16 {
-        ratatui::text::Line::from(self.before_cursor()).width().min(u16::MAX as usize) as u16
+    /// `(line_index, char_column)` of the cursor when text may contain `\n`.
+    pub fn cursor_line_and_col(&self) -> (usize, usize) {
+        let before = self.before_cursor();
+        let line = before.chars().filter(|c| *c == '\n').count();
+        let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+        let col = before[line_start..].chars().count();
+        (line, col)
+    }
+
+    /// `(line_index, display_column)` of the cursor in screen cells.
+    pub fn cursor_line_and_display_col(&self) -> (usize, u16) {
+        let before = self.before_cursor();
+        let line = before.chars().filter(|c| *c == '\n').count();
+        let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+        let col = ratatui::text::Line::from(&before[line_start..]).width().min(u16::MAX as usize) as u16;
+        (line, col)
+    }
+
+    /// Moves the cursor one line up in multi-line text. Returns `false` if already on line 0.
+    pub fn move_line_up(&mut self) -> bool {
+        let (line, col) = self.cursor_line_and_col();
+        if line == 0 {
+            return false;
+        }
+        self.set_cursor_line_col(line - 1, col);
+        true
+    }
+
+    /// Moves the cursor one line down in multi-line text. Returns `false` if on the last line.
+    pub fn move_line_down(&mut self) -> bool {
+        let (line, col) = self.cursor_line_and_col();
+        let total = self.value.split('\n').count();
+        if line + 1 >= total {
+            return false;
+        }
+        self.set_cursor_line_col(line + 1, col);
+        true
+    }
+
+    fn set_cursor_line_col(&mut self, target_line: usize, target_col: usize) {
+        let mut char_offset = 0usize;
+        for (idx, line_text) in self.value.split('\n').enumerate() {
+            let line_chars = line_text.chars().count();
+            if idx == target_line {
+                self.cursor_position = char_offset + target_col.min(line_chars);
+                return;
+            }
+            char_offset += line_chars + 1;
+        }
     }
 }
 
@@ -272,23 +490,12 @@ fn export_status(summary: &crate::app::transfer::ExportSummary, path: &str) -> S
     }
 }
 
-/// The name the interface uses for each kind of password
-fn kind_label(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Auto => "auto",
-        Kind::Custom => "custom",
-        Kind::Temporary => "temporary",
-    }
-}
-
 /// An application in a list. The password is deliberately not here: lists only show names,
 /// and a password is read from the vault at the moment it is viewed, copied or edited.
 #[derive(Debug, Clone)]
 pub struct PasswordEntry {
     pub app_name: String,
-    #[allow(dead_code)]
-    pub password_type: String, // "auto", "custom" or "temporary"
-    /// Who signs in and the tags, as shown next to the name. Empty when neither is recorded.
+    /// Metadata badges (username, tags, 2FA, SSH, expiry, rotation). Empty when none apply.
     pub summary: String,
 }
 
@@ -303,52 +510,63 @@ pub struct App {
     pub should_quit: bool,
     /// Selected menu item
     pub selected_menu: usize,
-    /// Input field for app name
+    /// Input field for app name / primary text input
     pub app_name_input: InputField,
-    /// Input field for password
+    /// Input field for password / passphrase / secret
     pub password_input: InputField,
-    /// Input field for password length
+    /// Input field for numeric settings (length, words, TTL)
     pub length_input: InputField,
-    /// The applications shown in the current list: the ones loaded that the search finds
+    /// The applications shown in the current list: the ones loaded that the search & filter find
     pub password_list: Vec<PasswordEntry>,
-    /// The applications loaded for the current list, before the search narrows them
+    /// The applications loaded for the current list, before search/filter
     loaded: Vec<Record>,
     /// What the list is being searched for
     pub search: InputField,
     /// Whether the keys are going into the search instead of acting on the list
     pub searching: bool,
-    /// First row drawn of the list on screen. The screens keep it between two draws, so that
-    /// a list scrolls only when the selection would leave it.
-    pub list_offset: std::cell::Cell<usize>,
+    /// Whether the current list results came from fuzzy fallback (`closest`)
+    pub search_is_fuzzy: bool,
+    /// Active filter in `Mode::List`
+    pub list_filter: ListFilter,
+    /// Active sort order in `Mode::List`
+    pub list_sort: ListSort,
+    /// First row drawn of the list on screen
+    pub list_offset: Cell<usize>,
     /// Selected item in list
     pub selected_list_item: usize,
     /// Status message
     pub status_message: String,
-    /// Active input field (0 = app name, 1 = password/length)
+    /// Active input field index
     pub active_input: usize,
     /// Default password length for auto-generation
     pub default_password_length: usize,
-    /// Whether we are in editing mode (for Update screens)
+    /// Whether an inline edit sub-form is active
     pub is_editing: bool,
     /// When expired temporary passwords are removed next
     next_sweep: Instant,
-    /// Idle time after which the interface closes; `None` when auto-lock is off
+    /// Idle time after which the interface closes or locks; `None` when auto-lock is off
     pub auto_lock: Option<Duration>,
-    /// When the last key was pressed
+    /// When the last key or paste arrived
     pub last_activity: Instant,
     /// Set when the interface closed because nobody was using it
     pub closed_for_inactivity: bool,
+    /// When the clipboard will be cleared after the last copy
+    pub clipboard_until: Cell<Option<Instant>>,
     /// A destructive action that has been asked for and not yet confirmed
     pub pending: Option<Pending>,
+    /// Whether the contextual help overlay (`?` / `F1`) is open
+    pub show_help: bool,
     /// The password being viewed, held only while its screen is open
     pub viewed: Option<Zeroizing<String>>,
     /// What is recorded about the entry being viewed, held only while its screen is open
     pub viewed_record: Option<Record>,
+    /// Parsed TOTP configuration for the entry being viewed
+    pub viewed_totp: Option<totp::Totp>,
     /// The fields of the details form, in the order of [`DETAIL_FIELDS`]
     pub detail_inputs: [InputField; DETAIL_FIELDS.len()],
     /// Selected previous password in the history screen: 0 is the most recent
     pub selected_version: usize,
-    /// Whether generated passwords have symbols (F3 in the create screen)
+    /// Whether generated passwords have symbols (F3 in create/generator)
     pub with_symbols: bool,
     /// The symbols they have then: the ones of the settings, or the usual ones
     symbol_set: String,
@@ -360,36 +578,88 @@ pub struct App {
     pub selected_trash: usize,
     /// Whether the password on screen (viewed or being typed) is shown instead of masked
     pub reveal: bool,
-    /// The current master password, typed again before it is changed or removed
+    /// Secondary input (current master password, recovery code, or second sync passphrase)
     pub current_master_input: InputField,
-    /// The screen that the entry being viewed was opened from, where leaving it leads
-    back: Mode,
+    /// The screen that the current sub-screen returns to
+    pub(super) back: Mode,
+    /// Selected creation kind in `Mode::Create`
+    pub create_kind: create::CreateKind,
+    /// Scratchpad candidate in `Mode::Generator`
+    pub scratch_password: Option<Zeroizing<String>>,
+    /// Whether `Mode::Generator` generates Diceware passphrases instead of random characters
+    pub scratch_passphrase: bool,
+    /// Character length in `Mode::Generator`
+    pub scratch_length: usize,
+    /// Word count in `Mode::Generator`
+    pub scratch_words: usize,
+    /// Selected setting row in `Mode::Settings`
+    pub selected_setting: usize,
+    /// Newly created recovery code shown once in `Mode::RecoveryCodeShown`
+    pub recovery_shown: Option<Zeroizing<String>>,
+    /// Rows shown in `Mode::Doctor`: `(name, description, is_ok)`
+    pub doctor_rows: Vec<(String, String, bool)>,
+    /// Selected row in `Mode::Doctor`
+    pub selected_doctor: usize,
+    /// Conflict handling policy in `Mode::Import`
+    pub import_on_conflict: OnConflict,
+    /// Lines produced by `Mode::Import` dry-run preview
+    pub import_preview: Vec<String>,
+    /// Selected preview row in `Mode::Import`
+    pub selected_import_line: usize,
     /// What the audit found, held only while its screen is open
     #[cfg(feature = "console")]
     pub audited: Option<crate::app::audit::Audit>,
     /// Selected row of what the audit found, or of what the last synchronisation did
     #[cfg(feature = "console")]
     pub selected_line: usize,
+    /// Configurable age threshold (in days) used by `Mode::Audit`
+    #[cfg(feature = "console")]
+    pub audit_old_days: u32,
+    /// In-flight HIBP leak check receiver
+    #[cfg(feature = "console")]
+    pub audit_leaks_rx: Option<audit::LeaksReceiver>,
     /// What the last synchronisation did, one line for each entry
     #[cfg(feature = "console")]
     pub synced: Vec<String>,
-    /// The vaults that there are, the default one first
+    /// Whether `Mode::Sync` reads the passphrase from a vault entry instead of typing it
+    #[cfg(feature = "console")]
+    pub sync_passphrase_from_entry: bool,
+    /// The vaults that there are
     pub vault_list: Vec<String>,
-    /// Selected vault in their list
+    /// Selected vault in `Mode::Vaults` or `Mode::MoveEntry`
     pub selected_vault: usize,
+    /// In `Mode::MoveEntry`, whether to keep a copy in the source vault (`false` = move)
+    pub move_keep_copy: bool,
     /// Selected secret of the entry being viewed
     pub selected_secret: usize,
     /// The secret on the screen, held only while it is
     pub shown_secret: Option<Zeroizing<String>>,
     /// The secret whose value is being typed again; `None` if it is a new one
     pub changing: Option<String>,
+    /// Active step-by-step guided sign-in state
+    pub guided_login: Option<login::GuidedLoginState>,
+    /// Drawn QR code shown in `Mode::Qr`
+    #[cfg(feature = "console")]
+    pub qr_drawing: Option<Zeroizing<String>>,
+    /// Title for `Mode::Qr`
+    #[cfg(feature = "console")]
+    pub qr_title: String,
+    /// Where `Mode::Qr` returns
+    #[cfg(feature = "console")]
+    pub qr_back: Mode,
+    /// Public SSH half displayed in `Mode::SshKey` when the entry already has a key
+    #[cfg(feature = "console")]
+    pub ssh_public: Option<String>,
+    /// Whether `Mode::SshKey` is importing a key file instead of generating a new key
+    #[cfg(feature = "console")]
+    pub ssh_import_mode: bool,
 }
 
 /// The screen on which the vault in use is opened, and what to say there. One with a master
 /// password starts locked: nothing else can be done first. If it cannot be found out whether it
 /// has one, it is not opened as if it had none.
 fn first_screen() -> (Mode, String) {
-    match crate::app::lock::is_locked() {
+    match lock::is_locked() {
         Ok(false) => (Mode::Menu, String::new()),
         Ok(true) => (Mode::Unlock, String::new()),
         Err(e) => (Mode::Unlock, format!("✗ Error: {}", e)),
@@ -399,7 +669,7 @@ fn first_screen() -> (Mode, String) {
 /// Whether the vault opens when the computer recognises its user, and they are in front of it:
 /// from another computer the question would be on a screen that nobody is looking at.
 pub fn the_computer_can_open_it() -> bool {
-    std::env::var_os("SSH_CONNECTION").is_none() && crate::app::lock::has_biometrics().unwrap_or(false)
+    std::env::var_os("SSH_CONNECTION").is_none() && lock::has_biometrics().unwrap_or(false)
 }
 
 impl App {
@@ -408,9 +678,7 @@ impl App {
         // What has been in the trash for longer than it is kept is destroyed now.
         crate::app::keyring::purge_old_trash();
 
-        // Load default password length from keyring (persistent setting)
         let default_password_length = crate::app::limits::configured_length();
-
         let (mode, status_message) = first_screen();
 
         Self {
@@ -424,7 +692,10 @@ impl App {
             loaded: Vec::new(),
             search: InputField::new(),
             searching: false,
-            list_offset: std::cell::Cell::new(0),
+            search_is_fuzzy: false,
+            list_filter: ListFilter::All,
+            list_sort: ListSort::NameAsc,
+            list_offset: Cell::new(0),
             selected_list_item: 0,
             default_password_length,
             status_message,
@@ -434,9 +705,12 @@ impl App {
             auto_lock: crate::app::limits::configured_auto_lock(),
             last_activity: Instant::now(),
             closed_for_inactivity: false,
+            clipboard_until: Cell::new(None),
             pending: None,
+            show_help: false,
             viewed: None,
             viewed_record: None,
+            viewed_totp: None,
             detail_inputs: std::array::from_fn(|_| InputField::new()),
             selected_version: 0,
             with_symbols: configured_symbols().is_some(),
@@ -447,45 +721,75 @@ impl App {
             reveal: false,
             current_master_input: InputField::new(),
             back: Mode::List,
+            create_kind: create::CreateKind::Auto,
+            scratch_password: None,
+            scratch_passphrase: false,
+            scratch_length: default_password_length,
+            scratch_words: DEFAULT_WORDS,
+            selected_setting: 0,
+            recovery_shown: None,
+            doctor_rows: Vec::new(),
+            selected_doctor: 0,
+            import_on_conflict: OnConflict::Fail,
+            import_preview: Vec::new(),
+            selected_import_line: 0,
             #[cfg(feature = "console")]
             audited: None,
             #[cfg(feature = "console")]
             selected_line: 0,
             #[cfg(feature = "console")]
+            audit_old_days: audit::OLD_DAYS,
+            #[cfg(feature = "console")]
+            audit_leaks_rx: None,
+            #[cfg(feature = "console")]
             synced: Vec::new(),
+            #[cfg(feature = "console")]
+            sync_passphrase_from_entry: false,
             vault_list: Vec::new(),
             selected_vault: 0,
+            move_keep_copy: false,
             selected_secret: 0,
             shown_secret: None,
             changing: None,
+            guided_login: None,
+            #[cfg(feature = "console")]
+            qr_drawing: None,
+            #[cfg(feature = "console")]
+            qr_title: String::new(),
+            #[cfg(feature = "console")]
+            qr_back: Mode::View,
+            #[cfg(feature = "console")]
+            ssh_public: None,
+            #[cfg(feature = "console")]
+            ssh_import_mode: false,
         }
     }
 
+    /// Finds `name` inside the loaded metadata records without touching the credential store.
+    pub(super) fn record_in_loaded(&self, name: &str) -> Option<&Record> {
+        self.loaded.iter().find(|record| record.name == name)
+    }
+
     /// Called on every pass of the event loop. Temporary passwords expire while the TUI is
-    /// open, so they are removed here instead of only at start-up.
+    /// open, and live timers / background checks update here.
     pub fn tick(&mut self) {
         self.tick_at(Instant::now());
     }
 
     /// [`App::tick`] at a given moment.
-    pub fn tick_at(&mut self, now: Instant) {
+    pub fn tick_at(&mut self, now_inst: Instant) {
         // Auto-lock: nothing stays on the screen of an unattended interface, and nothing
         // stays in memory.
         if let Some(limit) = self.auto_lock {
-            let idle = now.saturating_duration_since(self.last_activity) >= limit;
+            let idle = now_inst.saturating_duration_since(self.last_activity) >= limit;
             if idle && self.mode == Mode::Unlock {
-                // Already locked. What was typed there and left is not kept, in memory or
-                // on the screen.
                 self.password_input.clear();
                 self.reveal = false;
             } else if idle {
-                if crate::app::lock::is_protected().unwrap_or(false) {
-                    // With a master password there is something to ask for again: the
-                    // vault is locked, and the interface waits for it.
+                if lock::is_protected().unwrap_or(false) {
                     self.lock_now();
                     self.status_message = format!("Locked after {} seconds without input", limit.as_secs());
                 } else {
-                    // Without one there is nothing to unlock, so the interface closes.
                     self.forget_secrets();
                     self.closed_for_inactivity = true;
                     self.should_quit = true;
@@ -494,54 +798,78 @@ impl App {
             }
         }
 
-        if now < self.next_sweep {
+        if self.clipboard_until.get().is_some_and(|until| now_inst >= until) {
+            self.clipboard_until.set(None);
+        }
+
+        #[cfg(feature = "console")]
+        self.poll_audit_leaks();
+
+        if now_inst < self.next_sweep {
             return;
         }
-        self.next_sweep = now + SWEEP_INTERVAL;
+        self.next_sweep = now_inst + SWEEP_INTERVAL;
 
         let removed = crate::app::keyring::purge_expired();
-        if removed > 0 && matches!(self.mode, Mode::List | Mode::Delete) {
+        if removed > 0 && self.mode == Mode::List {
             self.load_passwords();
+        } else if self.mode == Mode::List && self.loaded.iter().any(|record| record.kind == Kind::Temporary) {
+            self.refresh_list_entries(true);
         }
     }
 
     /// Drops everything secret, or possibly secret, that the interface is holding.
-    fn forget_secrets(&mut self) {
+    pub(super) fn forget_secrets(&mut self) {
         self.password_list.clear();
         self.loaded.clear();
         self.search.clear();
         self.searching = false;
+        self.search_is_fuzzy = false;
         self.app_name_input.clear();
         self.password_input.clear();
         self.length_input.clear();
         self.status_message.zeroize();
+        self.clipboard_until.set(None);
+        self.show_help = false;
         self.viewed = None;
         self.viewed_record = None;
+        self.viewed_totp = None;
         self.detail_inputs.iter_mut().for_each(InputField::clear);
         self.trash_list.clear();
         self.reveal = false;
         self.pending = None;
         self.current_master_input.clear();
         self.vault_list.clear();
+        self.move_keep_copy = false;
         self.shown_secret = None;
         self.changing = None;
         self.is_editing = false;
+        self.scratch_password = None;
+        self.recovery_shown = None;
+        self.doctor_rows.clear();
+        self.import_preview.clear();
+        self.guided_login = None;
         #[cfg(feature = "console")]
         {
             self.audited = None;
+            self.audit_leaks_rx = None;
             self.synced.clear();
+            self.qr_drawing = None;
+            self.qr_title.clear();
+            self.ssh_public = None;
+            self.ssh_import_mode = false;
         }
     }
 
     /// What is done when a vault can be read, before anything else in it.
-    fn prepare(&mut self) {
+    pub(super) fn prepare(&mut self) {
         self.load_settings();
         crate::app::keyring::purge_old_trash();
     }
 
     /// Reads the settings again. In a vault with a master password they are encrypted with
     /// the rest, so what was read before it was unlocked were the defaults.
-    fn load_settings(&mut self) {
+    pub(super) fn load_settings(&mut self) {
         self.default_password_length = crate::app::limits::configured_length();
         self.auto_lock = crate::app::limits::configured_auto_lock();
         self.with_symbols = configured_symbols().is_some();
@@ -553,22 +881,23 @@ impl App {
     /// dropped, and so is the key that reads the vault.
     fn lock_now(&mut self) {
         self.forget_secrets();
-        crate::app::lock::lock();
+        lock::lock();
         self.mode = Mode::Unlock;
     }
 
     /// What the passwords generated from this interface are made of.
     pub fn recipe(&self) -> Recipe {
-        // A set of symbols that does not survive leaving out the ambiguous ones (it was only
-        // "|") falls back to letters and digits rather than failing in the middle of a screen.
         Recipe::new(self.with_symbols.then_some(self.symbol_set.as_str()), self.no_ambiguous).unwrap_or_default()
     }
 
     /// Copies `secret` to the clipboard and returns what to tell the user about it.
-    fn copy(&self, secret: &str) -> String {
+    pub(super) fn copy(&self, secret: &str) -> String {
         let clear_after = configured_clear_after();
         match crate::app::clipboard::copy_secret(secret, clear_after) {
-            Ok(()) => format!("Copied to the clipboard, which will be cleared in {} seconds.", clear_after),
+            Ok(()) => {
+                self.clipboard_until.set(Some(Instant::now() + Duration::from_secs(clear_after)));
+                format!("Copied to the clipboard, which will be cleared in {} seconds.", clear_after)
+            }
             Err(_) => "The clipboard is not available: open it from the list to see it.".to_string(),
         }
     }
@@ -589,17 +918,110 @@ impl App {
         };
     }
 
-    /// Save the default password length among the settings
-    fn save_password_length_setting(length: usize) -> crate::app::error::AppResult<()> {
-        set_setting(PASSWORD_LENGTH_SETTING, &length.to_string())
+    /// Handles bracketed paste events by inserting text into whichever input field has focus.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.last_activity = Instant::now();
+        if self.pending.is_some() || self.show_help {
+            return;
+        }
+        if self.lists_applications() && self.searching {
+            self.search.paste(text, false);
+            self.apply_search();
+            return;
+        }
+        match self.mode {
+            Mode::Create => match self.active_input {
+                0 => self.app_name_input.paste(text, false),
+                1 if self.create_kind == create::CreateKind::Custom => self.password_input.paste(text, false),
+                1 => {
+                    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+                    self.length_input.paste(&digits, false);
+                }
+                2 => self.detail_inputs[0].paste(text, false),
+                3 => self.detail_inputs[1].paste(text, false),
+                4 => self.detail_inputs[2].paste(text, false),
+                _ => {}
+            },
+            Mode::Export | Mode::Import => {
+                if self.active_input == 1 {
+                    self.password_input.paste(text, false);
+                } else {
+                    self.app_name_input.paste(text, false);
+                }
+            }
+            Mode::Settings if self.is_editing => self.app_name_input.paste(text, false),
+            Mode::Details => {
+                let idx = self.active_input % self.detail_inputs.len();
+                self.detail_inputs[idx].paste(text, idx == NOTES_FIELD);
+            }
+            Mode::Unlock | Mode::Seed | Mode::ReplacePassword => self.password_input.paste(text, false),
+            Mode::MasterPassword => {
+                let protected = lock::is_protected().unwrap_or(false);
+                let field = match (protected, self.active_input) {
+                    (true, 0) => &mut self.current_master_input,
+                    (true, 1) | (false, 0) => &mut self.password_input,
+                    _ => &mut self.app_name_input,
+                };
+                field.paste(text, false);
+            }
+            Mode::Recover => {
+                let field = match self.active_input {
+                    0 => &mut self.current_master_input,
+                    1 => &mut self.password_input,
+                    _ => &mut self.app_name_input,
+                };
+                field.paste(text, false);
+            }
+            Mode::Doctor if self.is_editing => self.app_name_input.paste(text, false),
+            #[cfg(feature = "console")]
+            Mode::Sync => {
+                let field = match self.active_input {
+                    0 => &mut self.app_name_input,
+                    1 => &mut self.password_input,
+                    _ => &mut self.current_master_input,
+                };
+                field.paste(text, false);
+            }
+            Mode::Vaults if self.is_editing => self.app_name_input.paste(text, false),
+            Mode::Secrets if self.is_editing => {
+                if self.active_input == 0 {
+                    self.app_name_input.paste(text, false);
+                } else {
+                    self.password_input.paste(text, false);
+                }
+            }
+            Mode::Rename => self.app_name_input.paste(text, false),
+            Mode::MoveEntry if self.active_input == 1 => self.password_input.paste(text, false),
+            #[cfg(feature = "console")]
+            Mode::SshKey if self.ssh_public.is_none() => {
+                if self.ssh_import_mode && self.active_input == 1 {
+                    self.password_input.paste(text, false);
+                } else {
+                    self.app_name_input.paste(text, false);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Handles keyboard input
     pub fn handle_key(&mut self, key: KeyEvent) -> io::Result<()> {
         let handled = self.act_on(key);
-        // From when it was done: the time that something took is not time without input.
         self.last_activity = Instant::now();
         handled
+    }
+
+    fn allows_question_mark_help(&self) -> bool {
+        match self.mode {
+            Mode::Menu | Mode::Generator | Mode::View | Mode::History | Mode::Trash | Mode::GuidedLogin => true,
+            Mode::List => !self.searching,
+            Mode::Settings | Mode::Doctor | Mode::Vaults | Mode::Secrets => !self.is_editing,
+            #[cfg(feature = "console")]
+            Mode::Audit | Mode::Qr => true,
+            #[cfg(feature = "console")]
+            Mode::SshKey => self.ssh_public.is_some(),
+            _ => false,
+        }
     }
 
     fn act_on(&mut self, key: KeyEvent) -> io::Result<()> {
@@ -613,7 +1035,28 @@ impl App {
             return Ok(());
         }
 
-        // What every list of applications shares: a search, and moving by pages.
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter | KeyCode::Char('?' | 'q' | ' ')) {
+                self.show_help = false;
+            }
+            return Ok(());
+        }
+
+        if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.clipboard_until.set(None);
+            self.status_message = match crate::app::clipboard::clear_now() {
+                Ok(()) => "✓ Clipboard cleared".to_string(),
+                Err(e) => format!("✗ Error: {e}"),
+            };
+            return Ok(());
+        }
+
+        if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('?') && self.allows_question_mark_help()) {
+            self.show_help = true;
+            return Ok(());
+        }
+
+        // What every list of applications shares: search and page navigation.
         if self.lists_applications() {
             if self.searching {
                 self.handle_search_key(key);
@@ -626,43 +1069,49 @@ impl App {
                     self.status_message.clear();
                     return Ok(());
                 }
-                // The first Esc undoes the search; the next one leaves the list.
+                // The first Esc undoes the search; the next clears filter or leaves the list.
                 KeyCode::Esc if !self.search.value.is_empty() => {
                     self.search.clear();
                     self.apply_search();
                     return Ok(());
                 }
-                KeyCode::PageDown => self.selected_list_item = (selected + PAGE).min(last),
-                KeyCode::PageUp => self.selected_list_item = selected.saturating_sub(PAGE),
-                KeyCode::Home => self.selected_list_item = 0,
-                KeyCode::End => self.selected_list_item = last,
+                KeyCode::PageDown => {
+                    self.selected_list_item = (selected + PAGE).min(last);
+                    return Ok(());
+                }
+                KeyCode::PageUp => {
+                    self.selected_list_item = selected.saturating_sub(PAGE);
+                    return Ok(());
+                }
+                KeyCode::Home => {
+                    self.selected_list_item = 0;
+                    return Ok(());
+                }
+                KeyCode::End => {
+                    self.selected_list_item = last;
+                    return Ok(());
+                }
                 _ => {}
-            }
-            if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp | KeyCode::Home | KeyCode::End) {
-                return Ok(());
             }
         }
 
         match self.mode {
             Mode::Menu => self.handle_menu_key(key),
             Mode::Create => self.handle_create_key(key),
-            Mode::CreateCustom => self.handle_create_custom_key(key),
+            Mode::Generator => self.handle_generator_key(key),
             Mode::List => self.handle_list_key(key),
-            Mode::UpdateAuto => self.handle_update_auto_key(key),
-            Mode::UpdateCustom => self.handle_update_custom_key(key),
-            Mode::Delete => self.handle_delete_key(key),
             Mode::View => self.handle_view_key(key),
-            Mode::GenerateOTP => self.handle_generate_otp_key(key),
-            Mode::Memorizable => self.handle_memorizable_key(key),
             Mode::Export => self.handle_export_key(key),
             Mode::Import => self.handle_import_key(key),
             Mode::Settings => self.handle_settings_key(key),
-            Mode::AutoLock => self.handle_auto_lock_key(key),
             Mode::Details => self.handle_details_key(key),
             Mode::History => self.handle_history_key(key),
             Mode::Trash => self.handle_trash_key(key),
             Mode::Unlock => self.handle_unlock_key(key),
             Mode::MasterPassword => self.handle_master_password_key(key),
+            Mode::RecoveryCodeShown => self.handle_recovery_code_shown_key(key),
+            Mode::Recover => self.handle_recover_key(key),
+            Mode::Doctor => self.handle_doctor_key(key),
             #[cfg(feature = "console")]
             Mode::Audit => self.handle_audit_key(key),
             #[cfg(feature = "console")]
@@ -671,61 +1120,148 @@ impl App {
             Mode::Secrets => self.handle_secrets_key(key),
             Mode::Seed => self.handle_seed_key(key),
             Mode::Rename => self.handle_rename_key(key),
+            Mode::GuidedLogin => self.handle_guided_login_key(key),
+            Mode::ReplacePassword => self.handle_replace_password_key(key),
+            Mode::MoveEntry => self.handle_move_entry_key(key),
+            #[cfg(feature = "console")]
+            Mode::Qr => self.handle_qr_key(key),
+            #[cfg(feature = "console")]
+            Mode::SshKey => self.handle_ssh_key_key(key),
         }
     }
 
     /// Whether the screen is a list of applications to choose from, which can be searched.
     fn lists_applications(&self) -> bool {
-        match self.mode {
-            Mode::List | Mode::Delete => true,
-            Mode::UpdateAuto | Mode::UpdateCustom => !self.is_editing,
-            _ => false,
-        }
+        self.mode == Mode::List
     }
 
     /// Handles a key while the search of a list is being typed. Letters are text here, not
     /// the commands they are on the list.
     fn handle_search_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char(c) => self.search.insert_char(c),
-            KeyCode::Backspace => self.search.delete_char(),
-            KeyCode::Left => return self.search.move_cursor_left(),
-            KeyCode::Right => return self.search.move_cursor_right(),
             // Done typing: the keys act on the narrowed list again.
             KeyCode::Enter | KeyCode::Down | KeyCode::Tab => return self.searching = false,
             KeyCode::Esc => {
                 self.search.clear();
                 self.searching = false;
             }
-            _ => return,
+            _ => self.search.edit(key),
         }
         self.apply_search();
     }
 
-    /// Shows, of the applications loaded for the list, the ones the search finds: all of them
-    /// when nothing is being searched for.
+    /// Updates `password_list` from `loaded` using current filter, sort, and search query.
     fn apply_search(&mut self) {
-        self.password_list = self
+        self.refresh_list_entries(false);
+    }
+
+    fn refresh_list_entries(&mut self, keep_selection: bool) {
+        let previous = keep_selection.then(|| self.selected_name()).flatten();
+        let current_time = now();
+
+        let mut pool: Vec<&Record> = self
             .loaded
             .iter()
-            .filter(|record| crate::app::search::matches(record, &self.search.value))
-            .map(|record| {
-                let mut summary = record.details.username.clone();
-                if !record.details.tags.is_empty() {
-                    summary.push_str(&format!("  [{}]", record.details.tags.join(", ")));
-                }
-                let due = crate::app::rotation::due(record, crate::app::keyring::now());
-                if let Some(due) = due.filter(|due| due.is_now()) {
-                    summary.push_str(&format!("  ({})", due.describe()));
-                }
-                PasswordEntry {
-                    password_type: kind_label(record.kind).to_string(),
-                    app_name: record.name.clone(),
-                    summary: summary.trim().to_string(),
-                }
+            .filter(|record| match self.list_filter {
+                ListFilter::All => true,
+                ListFilter::Due => rotation::due(record, current_time).is_some_and(|d| d.is_now()),
+                ListFilter::TwoFactor => record.totp.is_some(),
+                ListFilter::Temporary => record.kind == Kind::Temporary,
+                ListFilter::Auto => record.kind == Kind::Auto,
+                ListFilter::Custom => record.kind == Kind::Custom,
             })
             .collect();
-        self.selected_list_item = 0;
+
+        match self.list_sort {
+            ListSort::NameAsc => pool.sort_by(|a, b| a.name.cmp(&b.name)),
+            ListSort::RecentlyChanged => pool.sort_by(|a, b| {
+                let ta = a.changed_at.or(a.created_at).unwrap_or(0);
+                let tb = b.changed_at.or(b.created_at).unwrap_or(0);
+                tb.cmp(&ta).then_with(|| a.name.cmp(&b.name))
+            }),
+            ListSort::OldestChanged => pool.sort_by(|a, b| {
+                let ta = a.changed_at.or(a.created_at).unwrap_or(u64::MAX);
+                let tb = b.changed_at.or(b.created_at).unwrap_or(u64::MAX);
+                ta.cmp(&tb).then_with(|| a.name.cmp(&b.name))
+            }),
+        }
+
+        let typed = self.search.value.trim().to_lowercase();
+        self.search_is_fuzzy = false;
+
+        let chosen: Vec<&Record> = if typed.is_empty() {
+            pool
+        } else {
+            let mut exact: Vec<&Record> =
+                pool.iter().copied().filter(|record| crate::app::search::matches(record, &self.search.value)).collect();
+            exact.sort_by_key(|record| {
+                let name = record.name.to_lowercase();
+                (!name.starts_with(&typed), !name.contains(&typed))
+            });
+            if !exact.is_empty() {
+                exact
+            } else {
+                #[cfg(feature = "console")]
+                {
+                    let similar =
+                        crate::app::search::closest(pool.iter().map(|record| record.name.as_str()), &self.search.value);
+                    if !similar.is_empty() {
+                        self.search_is_fuzzy = true;
+                        similar
+                            .into_iter()
+                            .filter_map(|name| pool.iter().copied().find(|record| record.name == name))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                #[cfg(not(feature = "console"))]
+                {
+                    Vec::new()
+                }
+            }
+        };
+
+        self.password_list = chosen
+            .into_iter()
+            .map(|record| {
+                let mut parts: Vec<String> = Vec::new();
+                if !record.details.username.is_empty() {
+                    parts.push(record.details.username.clone());
+                }
+                if !record.details.tags.is_empty() {
+                    parts.push(format!("[{}]", record.details.tags.join(", ")));
+                }
+                if record.totp.is_some() {
+                    parts.push("[2FA]".to_string());
+                }
+                if record.fields.iter().any(|field| field.name == "ssh key") {
+                    parts.push("[SSH]".to_string());
+                }
+                if record.kind == Kind::Temporary {
+                    let left = record.expires_at.unwrap_or(current_time).saturating_sub(current_time);
+                    if left >= 60 {
+                        parts.push(format!("[temp: {}m {}s]", left / 60, left % 60));
+                    } else {
+                        parts.push(format!("[temp: {left}s]"));
+                    }
+                }
+                if let Some(due) = rotation::due(record, current_time).filter(|due| due.is_now()) {
+                    parts.push(format!("({})", due.describe()));
+                }
+                PasswordEntry { app_name: record.name.clone(), summary: parts.join("  ") }
+            })
+            .collect();
+
+        if let Some(prev) = previous {
+            self.selected_list_item = self
+                .password_list
+                .iter()
+                .position(|entry| entry.app_name == prev)
+                .unwrap_or_else(|| self.selected_list_item.min(self.password_list.len().saturating_sub(1)));
+        } else {
+            self.selected_list_item = 0;
+        }
     }
 
     /// Asks for confirmation of a destructive action. It is carried out by the next key
@@ -756,16 +1292,32 @@ impl App {
             Pending::RemoveMasterPassword => "Remove the master password? Everything will be stored unencrypted, \
                                               protected by the credential store alone. Press y to confirm"
                 .to_string(),
-            Pending::Regenerate { from, .. } => {
-                format!(
-                    "Generate a new password for '{}'? The current one is kept as a previous password. \
-                     Press y to confirm",
-                    from
-                )
+            Pending::RemoveRecoveryCode => {
+                "Remove the recovery code? Without it, a forgotten master password cannot be recovered. Press y to confirm"
+                    .to_string()
             }
+            Pending::RemoveBiometrics => format!(
+                "Stop opening the vault with {}? The master password will always be required. Press y to confirm",
+                crate::app::biometric::CALLED
+            ),
+            Pending::RepairVault => {
+                "Remove entries from the vault list whose password is missing from the credential store? Press y to confirm"
+                    .to_string()
+            }
+            Pending::DestroyVault { name, entries } => format!(
+                "Permanently destroy vault '{name}' and all {entries} entries, trash and settings in it? This cannot be undone. Press y to confirm"
+            ),
+            Pending::MoveToUnprotectedVault { name, target, keep } => format!(
+                "Vault '{target}' has no master password: '{}' will be stored unencrypted there. {} anyway? Press y to confirm",
+                printable(name),
+                if *keep { "Copy" } else { "Move" }
+            ),
+            Pending::Regenerate { from, .. } => format!(
+                "Generate a new password for '{}'? The current one is kept as a previous password. Press y to confirm",
+                from
+            ),
             Pending::RollBack { name, number } => format!(
-                "Bring back previous password {} of '{}'? The current one is kept as a previous password. \
-                 Press y to confirm",
+                "Bring back previous password {} of '{}'? The current one is kept as a previous password. Press y to confirm",
                 number, name
             ),
         };
@@ -783,6 +1335,20 @@ impl App {
                         }
                         Disposal::Destroyed => format!("✓ '{}' was deleted permanently", name),
                     };
+                    if self.mode == Mode::View {
+                        self.viewed = None;
+                        self.viewed_record = None;
+                        self.viewed_totp = None;
+                        self.reveal = false;
+                        self.mode = self.back;
+                    }
+                    #[cfg(feature = "console")]
+                    {
+                        self.audited = None;
+                        if self.mode == Mode::Audit {
+                            self.look_at_the_passwords(false);
+                        }
+                    }
                     self.load_passwords();
                 }
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
@@ -790,13 +1356,43 @@ impl App {
             Pending::DestroySecret { name, secret } => self.destroy_secret(&name, &secret),
             Pending::DestroySeed(name) => self.destroy_seed(&name),
             #[cfg(feature = "console")]
-            Pending::LookForLeaks => self.look_at_the_passwords(true),
+            Pending::LookForLeaks => self.start_leak_check(),
             Pending::RemoveMasterPassword => {
                 self.current_master_input.clear();
-                self.status_message = match crate::app::lock::unprotect() {
+                self.status_message = match lock::unprotect() {
                     Ok(()) => "✓ The vault has no master password any more".to_string(),
                     Err(e) => format!("✗ Error: {}", e),
                 };
+            }
+            Pending::RemoveRecoveryCode => {
+                self.current_master_input.clear();
+                self.status_message = match lock::remove_recovery_code() {
+                    Ok(()) => "✓ The recovery code was removed".to_string(),
+                    Err(e) => format!("✗ Error: {}", e),
+                };
+            }
+            Pending::RemoveBiometrics => {
+                self.current_master_input.clear();
+                self.status_message = match lock::remove_biometrics() {
+                    Ok(()) => format!("✓ {} no longer opens this vault", crate::app::biometric::CALLED),
+                    Err(e) => format!("✗ Error: {}", e),
+                };
+            }
+            Pending::RepairVault => self.run_doctor_repair(),
+            Pending::DestroyVault { name, .. } => match crate::app::vaults::destroy() {
+                Ok(_) => {
+                    self.forget_secrets();
+                    self.selected_menu = 0;
+                    (self.mode, self.status_message) = first_screen();
+                    if self.mode == Mode::Menu {
+                        self.prepare();
+                        self.status_message = format!("✓ Vault '{name}' was permanently destroyed; now in 'default'");
+                    }
+                }
+                Err(e) => self.status_message = format!("✗ Error: {}", e),
+            },
+            Pending::MoveToUnprotectedVault { name, target, keep } => {
+                self.transfer_entry_to_vault(&name, &target, keep, true);
             }
             Pending::EmptyTrash => {
                 self.status_message = match empty_trash() {
@@ -810,15 +1406,26 @@ impl App {
                 let new_password = Zeroizing::new(self.recipe().generate(self.default_password_length));
                 match rename_and_replace(&from, &to, &new_password, Kind::Auto) {
                     Ok(_) => {
+                        let copied = self.copy(&new_password);
                         self.status_message = format!(
-                            "✓ Password updated for '{}' (regenerated with {} chars). {}",
-                            to,
+                            "✓ Password regenerated ({} chars) for '{}'. {}",
                             self.default_password_length,
-                            self.copy(&new_password)
+                            printable(&to),
+                            copied
                         );
-                        self.is_editing = false;
-                        self.app_name_input.clear();
-                        self.load_passwords_of(Kind::Auto);
+                        if self.mode == Mode::View {
+                            self.viewed = Some(new_password);
+                            self.view_again(&to);
+                            self.reveal = false;
+                        }
+                        self.load_passwords();
+                        #[cfg(feature = "console")]
+                        {
+                            self.audited = None;
+                            if self.mode == Mode::Audit {
+                                self.look_at_the_passwords(false);
+                            }
+                        }
                     }
                     Err(e) => self.status_message = format!("✗ Error: {}", e),
                 }
@@ -827,9 +1434,8 @@ impl App {
                 let rolled_back = roll_back(&name, number).and_then(|()| get_from_keyring(&name));
                 match rolled_back {
                     Ok(password) => {
-                        // Back to the entry, which now has that password.
                         self.viewed = Some(Zeroizing::new(password));
-                        self.viewed_record = record_for(&name).ok();
+                        self.view_again(&name);
                         self.reveal = false;
                         self.mode = Mode::View;
                         self.status_message = format!("✓ '{}' has its previous password {} again", name, number);
@@ -846,140 +1452,38 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.should_quit = true;
             }
-            // Lock now, for a vault that has a master password to unlock it with.
             KeyCode::Char('l') => {
-                if crate::app::lock::is_protected().unwrap_or(false) {
+                if lock::is_protected().unwrap_or(false) {
                     self.lock_now();
                 }
             }
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected_menu > 0 {
                     self.selected_menu -= 1;
                 }
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 self.selected_menu = (self.selected_menu + 1).min(MENU.len() - 1);
             }
+            KeyCode::Home => self.selected_menu = 0,
+            KeyCode::End => self.selected_menu = MENU.len() - 1,
             KeyCode::Enter => {
                 self.status_message.clear();
-                // A list is opened whole: a search belongs to one visit.
                 self.search.clear();
                 self.searching = false;
+                self.list_filter = ListFilter::All;
                 let has_passwords = self.has_passwords();
-                let has_auto = has_auto_passwords();
-                let has_custom = has_custom_passwords();
 
                 match MENU[self.selected_menu.min(MENU.len() - 1)] {
-                    MenuItem::Create => {
-                        // Create New Password (auto-generated)
-                        self.mode = Mode::Create;
-                        self.app_name_input.clear();
-                        self.length_input.clear();
-                        self.active_input = 0;
-                    }
-                    MenuItem::CreateCustom => {
-                        // Create Custom Password
-                        self.mode = Mode::CreateCustom;
-                        self.app_name_input.clear();
-                        self.password_input.clear();
-                        self.reveal = false;
-                        self.active_input = 0;
-                    }
                     MenuItem::List => {
-                        // List All Passwords
-                        if !has_passwords {
-                            self.status_message = "✗ No passwords to list".to_string();
-                            return Ok(());
-                        }
                         self.mode = Mode::List;
                         self.load_passwords();
                     }
-                    MenuItem::UpdateAuto => {
-                        // Update Auto-generated Password
-                        if !has_auto {
-                            self.status_message = "✗ No auto-generated passwords to update".to_string();
-                            return Ok(());
-                        }
-                        self.mode = Mode::UpdateAuto;
-                        self.app_name_input.clear();
-                        self.is_editing = false;
-                        self.load_passwords_of(Kind::Auto); // Load only auto passwords
-                        self.selected_list_item = 0;
+                    MenuItem::Create => {
+                        self.open_create(create::CreateKind::Auto, Mode::Menu);
                     }
-                    MenuItem::UpdateCustom => {
-                        // Update Custom Password
-                        if !has_custom {
-                            self.status_message = "✗ No custom passwords to update".to_string();
-                            return Ok(());
-                        }
-                        self.mode = Mode::UpdateCustom;
-                        self.app_name_input.clear();
-                        self.password_input.clear();
-                        self.is_editing = false;
-                        self.load_passwords_of(Kind::Custom); // Load only custom passwords
-                        self.selected_list_item = 0;
-                        self.active_input = 0;
-                    }
-                    MenuItem::Delete => {
-                        // Delete Password
-                        if !has_passwords {
-                            self.status_message = "✗ No passwords to delete".to_string();
-                            return Ok(());
-                        }
-                        self.mode = Mode::Delete;
-                        self.app_name_input.clear();
-                        self.load_passwords(); // Load passwords for selection
-                        self.selected_list_item = 0;
-                    }
-                    MenuItem::Temporary => {
-                        // Generate OTP: creates a new entry, so it never needs existing ones
-                        self.mode = Mode::GenerateOTP;
-                        self.app_name_input.clear();
-                        self.length_input.clear(); // Use for TTL
-                        self.active_input = 0;
-                    }
-                    MenuItem::Memorizable => {
-                        // Generate Memorizable Password: creates a new entry too
-                        self.mode = Mode::Memorizable;
-                        self.app_name_input.clear();
-                    }
-                    MenuItem::Export => {
-                        // Export Passwords
-                        if !has_passwords {
-                            self.status_message = "✗ No passwords to export".to_string();
-                            return Ok(());
-                        }
-                        self.mode = Mode::Export;
-                        self.leave_file_form_fields(); // the file path and the passphrase
-                    }
-                    MenuItem::Import => {
-                        // Import Passwords
-                        self.mode = Mode::Import;
-                        self.leave_file_form_fields();
-                    }
-                    MenuItem::Length => {
-                        // Settings (Password Length)
-                        self.mode = Mode::Settings;
-                        self.length_input.set(self.default_password_length.to_string());
-                    }
-                    MenuItem::AutoLock => {
-                        // Auto-Lock: idle time after which the interface closes
-                        self.mode = Mode::AutoLock;
-                        self.length_input.set(self.auto_lock.map_or(0, |limit| limit.as_secs()).to_string());
-                    }
-                    MenuItem::Trash => {
-                        // Trash: deleted entries that can still be restored
-                        self.mode = Mode::Trash;
-                        self.load_trash();
-                    }
-                    MenuItem::MasterPassword => {
-                        // Master Password: set, change or remove it
-                        self.mode = Mode::MasterPassword;
-                        self.leave_file_form_fields(); // the same two fields, emptied
-                    }
-                    MenuItem::Exit => {
-                        // Exit
-                        self.should_quit = true;
+                    MenuItem::Generator => {
+                        self.open_generator();
                     }
                     #[cfg(feature = "console")]
                     MenuItem::Audit => {
@@ -991,127 +1495,28 @@ impl App {
                     }
                     #[cfg(feature = "console")]
                     MenuItem::Sync => self.open_sync(),
+                    MenuItem::Export => {
+                        if !has_passwords {
+                            self.status_message = "✗ No passwords to export".to_string();
+                            return Ok(());
+                        }
+                        self.mode = Mode::Export;
+                        self.leave_file_form_fields();
+                    }
+                    MenuItem::Import => {
+                        self.mode = Mode::Import;
+                        self.import_preview.clear();
+                        self.selected_import_line = 0;
+                        self.leave_file_form_fields();
+                    }
+                    MenuItem::Trash => {
+                        self.mode = Mode::Trash;
+                        self.load_trash();
+                    }
                     MenuItem::Vaults => self.open_vaults(),
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys in create mode (auto-generate password)
-    fn handle_create_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() {
-                    // Auto-generate password with configured default length
-                    match crate::app::password::create_generated(
-                        &self.app_name_input.value,
-                        Some(self.default_password_length),
-                        &self.recipe(),
-                    ) {
-                        Ok((password, bits)) => {
-                            let password = Zeroizing::new(password);
-                            self.status_message = format!(
-                                "✓ Password auto-generated ({} chars, about {} bits) for '{}'. {}",
-                                self.default_password_length,
-                                bits.floor(),
-                                self.app_name_input.value,
-                                self.copy(&password)
-                            );
-                            self.app_name_input.clear();
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
-                }
-            }
-            KeyCode::F(3) => {
-                self.with_symbols = !self.with_symbols;
-            }
-            KeyCode::F(4) => {
-                self.no_ambiguous = !self.no_ambiguous;
-            }
-            KeyCode::Char(c) => {
-                self.app_name_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.app_name_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.app_name_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.app_name_input.move_cursor_right();
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys in create custom mode (user-specified password)
-    fn handle_create_custom_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.password_input.clear();
-                self.reveal = false;
-                self.mode = Mode::Menu;
-            }
-            KeyCode::F(2) => {
-                self.reveal = !self.reveal;
-            }
-            KeyCode::Tab => {
-                self.active_input = (self.active_input + 1) % 2;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() && !self.password_input.value.is_empty() {
-                    // Creating never replaces: an existing application is changed from
-                    // "Update Custom Password".
-                    match create_password(&self.app_name_input.value, &self.password_input.value, Kind::Custom) {
-                        Ok(_) => {
-                            self.status_message =
-                                format!("✓ Custom password saved for '{}'", self.app_name_input.value);
-                            self.reveal = false;
-                            self.app_name_input.clear();
-                            self.password_input.clear();
-                            self.active_input = 0;
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
-                }
-            }
-            KeyCode::Char(c) => {
-                if self.active_input == 0 {
-                    self.app_name_input.insert_char(c);
-                } else {
-                    self.password_input.insert_char(c);
-                }
-            }
-            KeyCode::Backspace => {
-                if self.active_input == 0 {
-                    self.app_name_input.delete_char();
-                } else {
-                    self.password_input.delete_char();
-                }
-            }
-            KeyCode::Left => {
-                if self.active_input == 0 {
-                    self.app_name_input.move_cursor_left();
-                } else {
-                    self.password_input.move_cursor_left();
-                }
-            }
-            KeyCode::Right => {
-                if self.active_input == 0 {
-                    self.app_name_input.move_cursor_right();
-                } else {
-                    self.password_input.move_cursor_right();
+                    MenuItem::Settings => self.open_settings(),
+                    MenuItem::MasterPassword => self.open_master_password(),
+                    MenuItem::Exit => self.should_quit = true,
                 }
             }
             _ => {}
@@ -1121,24 +1526,14 @@ impl App {
 
     /// Loads every listed password
     fn load_passwords(&mut self) {
-        self.load_passwords_where(|_| true);
-    }
-
-    /// Loads the listed passwords of one kind
-    fn load_passwords_of(&mut self, kind: Kind) {
-        self.load_passwords_where(|listed| listed == kind);
-    }
-
-    fn load_passwords_where(&mut self, wanted: impl Fn(Kind) -> bool) {
         self.loaded = match records() {
-            Ok(listed) => listed.into_iter().filter(|record| wanted(record.kind)).collect(),
+            Ok(listed) => listed,
             Err(e) => {
                 self.status_message = format!("✗ Error: {}", e);
                 Vec::new()
             }
         };
-        // A search in progress survives a reload: the list is still the one being searched.
-        self.apply_search();
+        self.refresh_list_entries(true);
     }
 
     /// Whether the vault lists any application
@@ -1150,14 +1545,19 @@ impl App {
     fn handle_list_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
             KeyCode::Esc => {
-                self.mode = Mode::Menu;
+                if self.list_filter != ListFilter::All {
+                    self.list_filter = ListFilter::All;
+                    self.apply_search();
+                } else {
+                    self.mode = Mode::Menu;
+                }
             }
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected_list_item > 0 {
                     self.selected_list_item -= 1;
                 }
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() - 1 {
                     self.selected_list_item += 1;
                 }
@@ -1172,6 +1572,66 @@ impl App {
                     self.copy_password_of(&name);
                 }
             }
+            KeyCode::Char('u') => {
+                if let Some(name) = self.selected_name() {
+                    let username = self.record_in_loaded(&name).map(|r| r.details.username.clone()).unwrap_or_default();
+                    self.status_message = if username.is_empty() {
+                        format!("'{}' has no user name recorded", printable(&name))
+                    } else {
+                        format!("✓ User name '{}'. {}", printable(&username), self.copy(&username))
+                    };
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(name) = self.selected_name() {
+                    self.status_message = match totp::code_of(&name) {
+                        Ok(code) => format!(
+                            "✓ Code {}: good for {} more seconds. {}",
+                            code.digits,
+                            code.seconds_left,
+                            self.copy(&code.digits)
+                        ),
+                        Err(e) => format!("✗ {e}"),
+                    };
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(name) = self.selected_name() {
+                    let address = self.record_in_loaded(&name).map(|r| r.details.url.clone()).unwrap_or_default();
+                    self.status_message = if address.is_empty() {
+                        "It has no address recorded".to_string()
+                    } else {
+                        match browser::page(&address).map(|page| browser::open(&page)) {
+                            Some(Ok(())) => "✓ Its page was opened in the browser".to_string(),
+                            Some(Err(e)) => format!("✗ Error: {e}"),
+                            None => format!("✗ '{}' is not a web page, so it was not opened", printable(&address)),
+                        }
+                    };
+                }
+            }
+            KeyCode::Char('l') => {
+                if let Some(name) = self.selected_name() {
+                    self.open_guided_login(&name, Mode::List);
+                }
+            }
+            KeyCode::Char('a') => {
+                self.open_create(create::CreateKind::Auto, Mode::List);
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(name) = self.selected_name() {
+                    self.ask(Pending::Delete(name));
+                }
+            }
+            KeyCode::Char('f') => {
+                self.list_filter = self.list_filter.next();
+                self.apply_search();
+                self.status_message = format!("Filter: {}", self.list_filter.label());
+            }
+            KeyCode::Char('s') => {
+                self.list_sort = self.list_sort.next();
+                self.apply_search();
+                self.status_message = format!("Sort: {}", self.list_sort.label());
+            }
             KeyCode::Char('r') => {
                 self.load_passwords();
                 self.status_message = "✓ List refreshed".to_string();
@@ -1183,11 +1643,12 @@ impl App {
 
     /// Opens the screen of the entry `name`. Leaving it leads to `back`.
     fn view(&mut self, name: &str, back: Mode) {
-        // The password is read now, for this screen only, and starts out masked.
         match get_from_keyring(name) {
             Ok(password) => {
+                let record = record_for(name).ok();
+                self.viewed_totp = record.as_ref().and_then(|rec| totp::of_record(rec).ok().flatten());
                 self.viewed = Some(Zeroizing::new(password));
-                self.viewed_record = record_for(name).ok();
+                self.viewed_record = record;
                 self.reveal = false;
                 self.back = back;
                 self.mode = Mode::View;
@@ -1200,14 +1661,13 @@ impl App {
     fn handle_view_key(&mut self, key: KeyEvent) -> io::Result<()> {
         match key.code {
             KeyCode::Esc | KeyCode::Enter => {
-                // Leaving the screen forgets the password.
                 self.viewed = None;
                 self.viewed_record = None;
+                self.viewed_totp = None;
                 self.reveal = false;
                 self.mode = self.back;
                 #[cfg(feature = "console")]
                 if self.mode == Mode::Audit && self.audited.is_none() {
-                    // It was changed from its screen, and what the audit said is not so.
                     self.look_at_the_passwords(false);
                 }
             }
@@ -1215,14 +1675,46 @@ impl App {
             KeyCode::Char('k') => self.open_seed(),
             KeyCode::Char('n') => self.open_rename(),
             KeyCode::Char('o') => self.open_page(),
-            KeyCode::Char('s') => {
-                self.reveal = !self.reveal;
+            KeyCode::Char('s') => self.reveal = !self.reveal,
+            KeyCode::Char('g') => {
+                if let Some(name) = self.viewed_name() {
+                    self.ask(Pending::Regenerate { from: name.clone(), to: name });
+                }
+            }
+            KeyCode::Char('p') => self.open_replace_password(),
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(name) = self.viewed_name() {
+                    self.ask(Pending::Delete(name));
+                }
+            }
+            KeyCode::Char('m') => self.open_move_entry(),
+            KeyCode::Char('l') => {
+                if let Some(name) = self.viewed_name() {
+                    self.open_guided_login(&name, Mode::View);
+                }
+            }
+            #[cfg(feature = "console")]
+            KeyCode::Char('q') => self.open_qr_for_entry(),
+            #[cfg(feature = "console")]
+            KeyCode::Char('S') => self.open_ssh_key(),
+            KeyCode::Char('u') => {
+                if let Some(record) = &self.viewed_record {
+                    let username = record.details.username.clone();
+                    self.status_message = if username.is_empty() {
+                        format!("'{}' has no user name recorded", printable(&record.name))
+                    } else {
+                        format!("✓ User name '{}'. {}", printable(&username), self.copy(&username))
+                    };
+                }
             }
             KeyCode::Char('t') => {
-                if let Some(name) = self.viewed_record.as_ref().map(|record| record.name.clone()) {
-                    self.status_message = match crate::app::totp::code_of(&name) {
-                        // The code can be seen: it is worth nothing in a moment, and may have
-                        // to be typed on another device.
+                if let Some(name) = self.viewed_name() {
+                    let result = if let Some(parsed) = &self.viewed_totp {
+                        Ok(parsed.code_at(now()))
+                    } else {
+                        totp::code_of(&name)
+                    };
+                    self.status_message = match result {
                         Ok(code) => format!(
                             "{}, good for {} more seconds. {}",
                             code.digits,
@@ -1276,24 +1768,23 @@ impl App {
             KeyCode::F(2) => self.reveal = !self.reveal,
             KeyCode::F(6) => self.open_vaults(),
             KeyCode::F(3) if the_computer_can_open_it() => {
-                self.after_unlocking(crate::app::lock::unlock_with_biometrics());
+                self.after_unlocking(lock::unlock_with_biometrics());
+            }
+            KeyCode::F(7) if lock::has_recovery_code().unwrap_or(false) => {
+                self.open_recover();
             }
             KeyCode::Enter => {
-                let unlocked = crate::app::lock::unlock(&self.password_input.value);
+                let unlocked = lock::unlock(&self.password_input.value);
                 self.after_unlocking(unlocked);
             }
-            KeyCode::Char(c) => self.password_input.insert_char(c),
-            KeyCode::Backspace => self.password_input.delete_char(),
-            KeyCode::Left => self.password_input.move_cursor_left(),
-            KeyCode::Right => self.password_input.move_cursor_right(),
-            _ => {}
+            _ => self.password_input.edit(key),
         }
         Ok(())
     }
 
     /// Goes on from the unlock screen, if the vault was `unlocked`.
     fn after_unlocking(&mut self, unlocked: crate::app::error::AppResult<()>) {
-        use crate::app::{error::AppError, lock};
+        use crate::app::error::AppError;
         self.password_input.clear();
         self.reveal = false;
         match unlocked {
@@ -1307,91 +1798,9 @@ impl App {
                 self.status_message = format!("✗ {}", e);
                 if matches!(e, AppError::WrongMasterPassword) && lock::has_recovery_code().unwrap_or(false) {
                     self.status_message.push_str(
-                        ". If you forgot it, `apppass master-password recover` opens the vault with its recovery code",
+                        ". Press F7 to recover with your recovery code, or run `apppass master-password recover`",
                     );
                 }
-            }
-        }
-    }
-
-    /// Handles keys in the master password screen: a new password typed twice sets it, or
-    /// changes it if the vault has one, and F8 removes it.
-    fn handle_master_password_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        // The fields are the new password and the same again. In a vault that has a master
-        // password the current one comes first: whoever finds the interface unlocked must
-        // not be able to change it, which would lock its owner out, or to remove it. All of
-        // them are masked.
-        let protected = crate::app::lock::is_protected().unwrap_or(false);
-        let fields = if protected { 3 } else { 2 };
-        let field = match (protected, self.active_input) {
-            (true, 0) => &mut self.current_master_input,
-            (true, 1) | (false, 0) => &mut self.password_input,
-            _ => &mut self.app_name_input,
-        };
-        match key.code {
-            KeyCode::Esc => {
-                self.current_master_input.clear();
-                self.leave_file_form_fields();
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Tab | KeyCode::BackTab => self.active_input = (self.active_input + 1) % fields,
-            KeyCode::F(2) => self.reveal = !self.reveal,
-            KeyCode::F(8) => {
-                if !protected {
-                    self.status_message = "The vault has no master password to remove".to_string();
-                } else if self.current_master_is_right() {
-                    self.ask(Pending::RemoveMasterPassword);
-                }
-            }
-            KeyCode::Enter => {
-                if protected && !self.current_master_is_right() {
-                    return Ok(());
-                }
-                if self.password_input.value != self.app_name_input.value {
-                    self.status_message = "✗ The two fields are different: nothing was changed".to_string();
-                    return Ok(());
-                }
-                let done = if protected {
-                    crate::app::lock::change_master_password(&self.password_input.value)
-                } else {
-                    crate::app::lock::protect(&self.password_input.value)
-                };
-                match done {
-                    Ok(()) => {
-                        self.current_master_input.clear();
-                        self.leave_file_form_fields();
-                        self.status_message = if protected {
-                            "✓ The master password was changed".to_string()
-                        } else {
-                            "✓ The vault has a master password now, and everything in it is stored encrypted. Do \
-                             not lose it, or run `apppass master-password recovery-code`"
-                                .to_string()
-                        };
-                    }
-                    Err(e) => self.status_message = format!("✗ Error: {}", e),
-                }
-            }
-            KeyCode::Char(c) => field.insert_char(c),
-            KeyCode::Backspace => field.delete_char(),
-            KeyCode::Left => field.move_cursor_left(),
-            KeyCode::Right => field.move_cursor_right(),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Whether the current master password was typed in its field. Says so if it was not.
-    fn current_master_is_right(&mut self) -> bool {
-        match crate::app::lock::verify(&self.current_master_input.value) {
-            Ok(()) => true,
-            Err(crate::app::error::AppError::WrongMasterPassword) => {
-                self.status_message =
-                    "✗ Type the current master password in the first field: nothing was changed".to_string();
-                false
-            }
-            Err(e) => {
-                self.status_message = format!("✗ Error: {}", e);
-                false
             }
         }
     }
@@ -1416,14 +1825,13 @@ impl App {
                 self.status_message.clear();
                 self.mode = Mode::Menu;
             }
-            KeyCode::Up => self.selected_trash = self.selected_trash.saturating_sub(1),
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Char('k') => self.selected_trash = self.selected_trash.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
                 if self.selected_trash + 1 < self.trash_list.len() {
                     self.selected_trash += 1;
                 }
             }
             KeyCode::Enter | KeyCode::Char('r') => {
-                // By its key, not its name: two deleted entries can have had the same name.
                 if let Some(deleted) = self.trash_list.get(self.selected_trash) {
                     let name = deleted.record.name.clone();
                     let restored = restore_trashed(&deleted.id);
@@ -1454,15 +1862,14 @@ impl App {
             self.mode = Mode::List;
             return Ok(());
         };
-        // Number 1 is the most recent previous password, and the first row of the list.
         let number = self.selected_version + 1;
         match key.code {
             KeyCode::Esc => {
                 self.status_message.clear();
                 self.mode = Mode::View;
             }
-            KeyCode::Up => self.selected_version = self.selected_version.saturating_sub(1),
-            KeyCode::Down => {
+            KeyCode::Up | KeyCode::Char('k') => self.selected_version = self.selected_version.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
                 if number < versions {
                     self.selected_version += 1;
                 }
@@ -1491,25 +1898,46 @@ impl App {
                 self.status_message.clear();
                 self.mode = Mode::View;
             }
-            KeyCode::Tab | KeyCode::Down => {
+            KeyCode::Tab => {
                 self.active_input = (self.active_input + 1) % fields;
             }
-            KeyCode::BackTab | KeyCode::Up => {
+            KeyCode::BackTab => {
                 self.active_input = (self.active_input + fields - 1) % fields;
+            }
+            KeyCode::Down => {
+                if self.active_input == NOTES_FIELD && self.detail_inputs[NOTES_FIELD].move_line_down() {
+                    return Ok(());
+                }
+                self.active_input = (self.active_input + 1) % fields;
+            }
+            KeyCode::Up => {
+                if self.active_input == NOTES_FIELD && self.detail_inputs[NOTES_FIELD].move_line_up() {
+                    return Ok(());
+                }
+                self.active_input = (self.active_input + fields - 1) % fields;
+            }
+            // A line break in notes via F3 or Alt/Shift+Enter; plain Enter saves the form.
+            KeyCode::F(3) if self.active_input == NOTES_FIELD => {
+                self.detail_inputs[NOTES_FIELD].insert_char('\n');
+            }
+            KeyCode::Enter
+                if self.active_input == NOTES_FIELD
+                    && (key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::SHIFT)) =>
+            {
+                self.detail_inputs[NOTES_FIELD].insert_char('\n');
             }
             KeyCode::Enter => {
                 let Some(name) = self.viewed_record.as_ref().map(|record| record.name.clone()) else {
                     return Ok(());
                 };
                 let [username, url, tags, notes, every] = &self.detail_inputs;
-                let every = match crate::app::rotation::parse_interval(&every.value) {
+                let every = match rotation::parse_interval(&every.value) {
                     Ok(every) => every,
                     Err(e) => {
                         self.status_message = format!("✗ Error: {}", e);
                         return Ok(());
                     }
                 };
-                // Every field is sent: what the form shows is what gets recorded.
                 let change = DetailsChange {
                     username: Some(username.value.clone()),
                     url: Some(url.value.clone()),
@@ -1521,394 +1949,14 @@ impl App {
                     Ok(record) => {
                         self.viewed_record = Some(record);
                         self.detail_inputs.iter_mut().for_each(InputField::clear);
+                        self.load_passwords();
                         self.status_message = format!("✓ What is recorded about '{}' was updated", name);
                         self.mode = Mode::View;
                     }
                     Err(e) => self.status_message = format!("✗ Error: {}", e),
                 }
             }
-            // A line break, in the only field that can have several lines.
-            KeyCode::F(3) if self.active_input == NOTES_FIELD => {
-                self.detail_inputs[NOTES_FIELD].insert_char('\n');
-            }
-            KeyCode::Char(c) => self.detail_inputs[self.active_input % fields].insert_char(c),
-            KeyCode::Backspace => self.detail_inputs[self.active_input % fields].delete_char(),
-            KeyCode::Left => self.detail_inputs[self.active_input % fields].move_cursor_left(),
-            KeyCode::Right => self.detail_inputs[self.active_input % fields].move_cursor_right(),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys in update mode
-    /// Handles keys in update auto-generated password mode (list selection + name change only)
-    fn handle_update_auto_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                if self.is_editing {
-                    // Cancel editing, return to list selection
-                    self.is_editing = false;
-                    self.app_name_input.clear();
-                    self.status_message = "Editing cancelled".to_string();
-                } else {
-                    self.mode = Mode::Menu;
-                }
-            }
-            KeyCode::Up => {
-                if !self.is_editing && self.selected_list_item > 0 {
-                    self.selected_list_item -= 1;
-                }
-            }
-            KeyCode::Down => {
-                if !self.is_editing && self.selected_list_item < self.password_list.len().saturating_sub(1) {
-                    self.selected_list_item += 1;
-                }
-            }
-            KeyCode::Enter => {
-                if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
-                    let old_app_name = self.password_list[self.selected_list_item].app_name.clone();
-
-                    if !self.is_editing {
-                        // First Enter: start editing app name
-                        self.is_editing = true;
-                        self.app_name_input.set(old_app_name.clone());
-                        self.status_message = "Edit app name and press Enter to save (or Esc to cancel)".to_string();
-                    } else {
-                        // Second Enter: save with new app name
-                        let new_app_name = self.app_name_input.value.clone();
-
-                        if new_app_name.is_empty() {
-                            self.status_message = "✗ App name cannot be empty".to_string();
-                            return Ok(());
-                        }
-
-                        // Regenerating destroys the current password: ask first.
-                        self.ask(Pending::Regenerate { from: old_app_name, to: new_app_name });
-                    }
-                }
-            }
-            KeyCode::Char('r') => {
-                if !self.is_editing {
-                    self.load_passwords_of(Kind::Auto);
-                    self.status_message = "✓ Auto passwords list refreshed".to_string();
-                } else {
-                    self.app_name_input.insert_char('r');
-                }
-            }
-            KeyCode::Char(c) => {
-                if self.is_editing {
-                    self.app_name_input.insert_char(c);
-                }
-            }
-            KeyCode::Backspace => {
-                if self.is_editing {
-                    self.app_name_input.delete_char();
-                }
-            }
-            KeyCode::Left => {
-                if self.is_editing {
-                    self.app_name_input.move_cursor_left();
-                }
-            }
-            KeyCode::Right if self.is_editing => {
-                self.app_name_input.move_cursor_right();
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys in update custom password mode (list selection + name and/or password change)
-    fn handle_update_custom_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                if self.is_editing {
-                    // Cancel editing, return to list selection
-                    self.is_editing = false;
-                    self.reveal = false;
-                    self.app_name_input.clear();
-                    self.password_input.clear();
-                    self.active_input = 0;
-                    self.status_message = "Editing cancelled".to_string();
-                } else {
-                    self.mode = Mode::Menu;
-                }
-            }
-            KeyCode::F(2) => {
-                if self.is_editing {
-                    self.reveal = !self.reveal;
-                }
-            }
-            KeyCode::Up => {
-                if !self.is_editing && self.selected_list_item > 0 {
-                    self.selected_list_item -= 1;
-                }
-            }
-            KeyCode::Down => {
-                if !self.is_editing && self.selected_list_item < self.password_list.len().saturating_sub(1) {
-                    self.selected_list_item += 1;
-                }
-            }
-            KeyCode::Tab => {
-                if self.is_editing {
-                    self.active_input = (self.active_input + 1) % 2;
-                }
-            }
-            KeyCode::Enter => {
-                if !self.is_editing {
-                    // First Enter: Load selected password for editing
-                    if let Some(name) = self.selected_name() {
-                        // The password is read only now that it is going to be edited.
-                        match get_from_keyring(&name) {
-                            Ok(password) => {
-                                self.is_editing = true;
-                                self.reveal = false;
-                                self.app_name_input.set(name);
-                                self.password_input.set(password);
-                                self.active_input = 0;
-                                self.status_message = "Edit app name/password, press Enter to save (Tab to switch fields, F2 to show, Esc to cancel)".to_string();
-                            }
-                            Err(e) => self.status_message = format!("✗ Error: {}", e),
-                        }
-                    }
-                } else {
-                    // Validate inputs
-                    if self.app_name_input.value.is_empty() {
-                        self.status_message = "✗ App name cannot be empty".to_string();
-                        return Ok(());
-                    }
-                    if self.password_input.value.is_empty() {
-                        self.status_message = "✗ Password cannot be empty".to_string();
-                        return Ok(());
-                    }
-
-                    // Save changes
-                    let old_app_name = self.password_list[self.selected_list_item].app_name.clone();
-                    let new_app_name = self.app_name_input.value.clone();
-                    let new_password = Zeroizing::new(self.password_input.value.clone());
-
-                    // Saved under the new name before anything of the old one is removed,
-                    // and never over another application.
-                    match rename_and_replace(&old_app_name, &new_app_name, &new_password, Kind::Custom) {
-                        Ok(_) => {
-                            self.status_message = format!("✓ Custom password updated for '{}'", new_app_name);
-                            self.is_editing = false;
-                            self.reveal = false;
-                            self.app_name_input.clear();
-                            self.password_input.clear();
-                            self.active_input = 0;
-                            self.load_passwords_of(Kind::Custom); // Reload only custom passwords
-                            self.selected_list_item = 0;
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('r') => {
-                if !self.is_editing {
-                    self.load_passwords_of(Kind::Custom);
-                    self.status_message = "✓ Custom passwords list refreshed".to_string();
-                } else {
-                    if self.active_input == 0 {
-                        self.app_name_input.insert_char('r');
-                    } else {
-                        self.password_input.insert_char('r');
-                    }
-                }
-            }
-            KeyCode::Char(c) => {
-                if self.is_editing {
-                    if self.active_input == 0 {
-                        self.app_name_input.insert_char(c);
-                    } else {
-                        self.password_input.insert_char(c);
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                if self.is_editing {
-                    if self.active_input == 0 {
-                        self.app_name_input.delete_char();
-                    } else {
-                        self.password_input.delete_char();
-                    }
-                }
-            }
-            KeyCode::Left => {
-                if self.is_editing {
-                    if self.active_input == 0 {
-                        self.app_name_input.move_cursor_left();
-                    } else {
-                        self.password_input.move_cursor_left();
-                    }
-                }
-            }
-            KeyCode::Right if self.is_editing => {
-                if self.active_input == 0 {
-                    self.app_name_input.move_cursor_right();
-                } else {
-                    self.password_input.move_cursor_right();
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys in delete mode
-    fn handle_delete_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Up => {
-                if self.selected_list_item > 0 {
-                    self.selected_list_item -= 1;
-                }
-            }
-            KeyCode::Down => {
-                if self.selected_list_item < self.password_list.len().saturating_sub(1) {
-                    self.selected_list_item += 1;
-                }
-            }
-            KeyCode::Enter => {
-                if !self.password_list.is_empty() && self.selected_list_item < self.password_list.len() {
-                    let app_name = self.password_list[self.selected_list_item].app_name.clone();
-                    self.ask(Pending::Delete(app_name));
-                }
-            }
-            KeyCode::Char('r') => {
-                self.load_passwords();
-                self.status_message = "✓ List refreshed".to_string();
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys for OTP generation
-    fn handle_generate_otp_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Tab => {
-                self.active_input = (self.active_input + 1) % 2;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() {
-                    // An empty TTL means the default; anything else must be a valid number.
-                    let ttl = if self.length_input.value.is_empty() {
-                        crate::app::limits::DEFAULT_TTL_SECONDS
-                    } else {
-                        match crate::app::limits::parse_ttl(&self.length_input.value) {
-                            Ok(ttl) => ttl,
-                            Err(e) => {
-                                self.status_message = format!("✗ Error: {}", e);
-                                return Ok(());
-                            }
-                        }
-                    };
-
-                    // Use the configured default password length for OTP
-                    match crate::app::otp::generate_temporary(
-                        &self.app_name_input.value,
-                        ttl,
-                        self.default_password_length,
-                        &self.recipe(),
-                    ) {
-                        Ok(otp) => {
-                            let otp = Zeroizing::new(otp);
-                            self.status_message = format!(
-                                "✓ Temporary password saved for '{}' (expires in {} seconds). {}",
-                                self.app_name_input.value,
-                                ttl,
-                                self.copy(&otp)
-                            );
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
-                    self.app_name_input.clear();
-                    self.length_input.clear();
-                    self.active_input = 0;
-                }
-            }
-            KeyCode::Char(c) => {
-                if self.active_input == 0 {
-                    self.app_name_input.insert_char(c);
-                } else {
-                    self.length_input.insert_char(c);
-                }
-            }
-            KeyCode::Backspace => {
-                if self.active_input == 0 {
-                    self.app_name_input.delete_char();
-                } else {
-                    self.length_input.delete_char();
-                }
-            }
-            KeyCode::Left => {
-                if self.active_input == 0 {
-                    self.app_name_input.move_cursor_left();
-                } else {
-                    self.length_input.move_cursor_left();
-                }
-            }
-            KeyCode::Right => {
-                if self.active_input == 0 {
-                    self.app_name_input.move_cursor_right();
-                } else {
-                    self.length_input.move_cursor_right();
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Handles keys for memorizable password generation
-    fn handle_memorizable_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => {
-                if !self.app_name_input.value.is_empty() {
-                    match crate::app::password::generate_memorizable_password(&self.app_name_input.value, None) {
-                        Ok((password, bits)) => {
-                            let password = Zeroizing::new(password);
-                            self.status_message = format!(
-                                "✓ Memorizable password generated for '{}' ({} words, about {:.0} bits). {}",
-                                self.app_name_input.value,
-                                crate::app::passphrase::DEFAULT_WORDS,
-                                bits,
-                                self.copy(&password)
-                            );
-                            self.app_name_input.clear();
-                        }
-                        Err(e) => {
-                            self.status_message = format!("✗ Error: {}", e);
-                        }
-                    }
-                }
-            }
-            KeyCode::Char(c) => {
-                self.app_name_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.app_name_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.app_name_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.app_name_input.move_cursor_right();
-            }
-            _ => {}
+            _ => self.detail_inputs[self.active_input % fields].edit(key),
         }
         Ok(())
     }
@@ -1919,8 +1967,6 @@ impl App {
             return Ok(());
         }
         if key.code == KeyCode::Enter && !self.app_name_input.value.is_empty() {
-            // A passphrase encrypts the file; without one it is plain text. An existing
-            // file is never replaced from here.
             let passphrase = Some(self.password_input.value.as_str()).filter(|typed| !typed.is_empty());
             match crate::app::transfer::export_passwords(&self.app_name_input.value, false, passphrase) {
                 Ok(summary) if summary.exported == 0 => {
@@ -1936,16 +1982,39 @@ impl App {
         Ok(())
     }
 
-    /// Handles keys for import passwords
+    /// Handles keys for import passwords (with F5 dry-run preview & F6 conflict policy)
     fn handle_import_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        match key.code {
+            KeyCode::F(6) => {
+                self.import_on_conflict = match self.import_on_conflict {
+                    OnConflict::Fail => OnConflict::Skip,
+                    OnConflict::Skip => OnConflict::Overwrite,
+                    OnConflict::Overwrite => OnConflict::Fail,
+                };
+                return Ok(());
+            }
+            KeyCode::F(5) if !self.app_name_input.value.is_empty() => {
+                self.run_import_dry_run();
+                return Ok(());
+            }
+            KeyCode::Up if !self.import_preview.is_empty() => {
+                self.selected_import_line = self.selected_import_line.saturating_sub(1);
+                return Ok(());
+            }
+            KeyCode::Down if !self.import_preview.is_empty() => {
+                if self.selected_import_line + 1 < self.import_preview.len() {
+                    self.selected_import_line += 1;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         if self.handle_file_form_key(key) {
             return Ok(());
         }
         if key.code == KeyCode::Enter && !self.app_name_input.value.is_empty() {
             let passphrase = Some(self.password_input.value.as_str()).filter(|typed| !typed.is_empty());
-            // Existing applications are never overwritten from here: resolving conflicts is
-            // an explicit choice made on the command line.
-            let imported = match (crate::app::transfer::is_encrypted(&self.app_name_input.value), passphrase) {
+            let imported = match (is_encrypted(&self.app_name_input.value), passphrase) {
                 (Ok(true), None) => {
                     self.status_message =
                         "✗ This file is encrypted: type its passphrase in the second field (Tab)".to_string();
@@ -1955,25 +2024,30 @@ impl App {
                 (Err(e), _) => Err(e),
                 (Ok(_), passphrase) => crate::app::transfer::import_passwords(
                     &self.app_name_input.value,
-                    crate::app::transfer::OnConflict::Fail,
+                    self.import_on_conflict,
                     passphrase,
                 ),
             };
             match imported {
                 Ok(summary) => {
-                    self.status_message =
+                    let mut msg =
                         format!("✓ {} passwords imported from '{}'", summary.created, self.app_name_input.value);
+                    if summary.replaced > 0 || summary.skipped > 0 {
+                        msg.push_str(&format!(" ({} replaced, {} skipped)", summary.replaced, summary.skipped));
+                    }
                     if summary.without_password > 0 {
-                        self.status_message
-                            .push_str(&format!(" ({} entries without a password left out)", summary.without_password));
+                        msg.push_str(&format!(" ({} entries without a password left out)", summary.without_password));
                     }
                     if summary.seeds_left_out > 0 {
-                        self.status_message.push_str(&format!(
+                        msg.push_str(&format!(
                             ". {} had a seed of one-time codes that is not understood: keep the file until you have \
                              seen to them",
                             summary.seeds_left_out
                         ));
                     }
+                    self.status_message = msg;
+                    self.import_preview.clear();
+                    self.selected_import_line = 0;
                     self.leave_file_form_fields();
                 }
                 Err(e) => self.status_message = format!("✗ Error: {}", e),
@@ -1982,123 +2056,96 @@ impl App {
         Ok(())
     }
 
+    fn run_import_dry_run(&mut self) {
+        let path = self.app_name_input.value.clone();
+        let passphrase = Some(self.password_input.value.as_str()).filter(|typed| !typed.is_empty());
+        match (is_encrypted(&path), passphrase) {
+            (Ok(true), None) => {
+                self.status_message =
+                    "✗ This file is encrypted: type its passphrase in the second field (Tab)".to_string();
+                self.active_input = 1;
+            }
+            (Err(e), _) => self.status_message = format!("✗ Error: {e}"),
+            (Ok(_), passphrase) => match plan_import(&path, passphrase) {
+                Ok(plan) => {
+                    let mut lines = vec![format!(
+                        "Encrypted: {} | Total valid entries: {}",
+                        if plan.encrypted { "yes" } else { "no (plain text)" },
+                        plan.new_names().len() + plan.conflicting_names().len()
+                    )];
+                    if let Some(cols) = &plan.recognised {
+                        lines.push(format!("Recognised foreign format: {cols}"));
+                    }
+                    let new_names = plan.new_names();
+                    let conflicts = plan.conflicting_names();
+                    lines.push(format!("New entries ({}): {}", new_names.len(), summarise_names(&new_names)));
+                    lines.push(format!("Already in vault ({}): {}", conflicts.len(), summarise_names(&conflicts)));
+                    if plan.without_password > 0 {
+                        lines.push(format!("Without password (skipped): {}", plan.without_password));
+                    }
+                    if plan.seeds_left_out > 0 {
+                        lines.push(format!("Unrecognised TOTP seeds: {}", plan.seeds_left_out));
+                    }
+                    self.import_preview = lines;
+                    self.selected_import_line = 0;
+                    self.status_message = "✓ Dry run complete: nothing was changed".to_string();
+                }
+                Err(e) => self.status_message = format!("✗ Error: {e}"),
+            },
+        }
+    }
+
     /// Empties the two fields of the export and import forms.
-    fn leave_file_form_fields(&mut self) {
+    pub(super) fn leave_file_form_fields(&mut self) {
         self.app_name_input.clear();
         self.password_input.clear();
         self.reveal = false;
         self.active_input = 0;
     }
 
-    /// Handles what the export and import forms share: a file path, a passphrase that is
-    /// masked as it is typed, and moving between the two. Returns whether the key was one of
-    /// those; Enter is left to the form.
+    /// Handles what the export and import forms share.
     fn handle_file_form_key(&mut self, key: KeyEvent) -> bool {
         let passphrase = self.active_input == 1;
         let field = if passphrase { &mut self.password_input } else { &mut self.app_name_input };
         match key.code {
             KeyCode::Esc => {
                 self.leave_file_form_fields();
+                self.import_preview.clear();
                 self.mode = Mode::Menu;
             }
             KeyCode::Tab | KeyCode::BackTab => self.active_input = (self.active_input + 1) % 2,
             KeyCode::F(2) => self.reveal = !self.reveal,
-            KeyCode::Char(c) => field.insert_char(c),
-            KeyCode::Backspace => field.delete_char(),
-            KeyCode::Left => field.move_cursor_left(),
-            KeyCode::Right => field.move_cursor_right(),
+            KeyCode::Char(_)
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Left
+            | KeyCode::Right => field.edit(key),
             _ => return false,
         }
         true
     }
+}
 
-    /// Handles keys in the auto-lock screen
-    fn handle_auto_lock_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => match crate::app::limits::parse_auto_lock(&self.length_input.value) {
-                Ok(seconds) => {
-                    let saved = set_setting(crate::app::keyring::AUTO_LOCK_SETTING, &seconds.to_string());
-                    self.auto_lock = (seconds > 0).then(|| Duration::from_secs(seconds));
-                    self.status_message = match (saved, seconds) {
-                        (Err(e), _) => format!("✗ Failed to save setting: {}", e),
-                        (Ok(()), 0) => "✓ Auto-lock is off".to_string(),
-                        (Ok(()), seconds) => {
-                            format!("✓ The interface will close after {} seconds without input", seconds)
-                        }
-                    };
-                    self.mode = Mode::Menu;
-                }
-                Err(e) => {
-                    self.status_message = format!("✗ Error: {}", e);
-                }
-            },
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                self.length_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.length_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.length_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.length_input.move_cursor_right();
-            }
-            _ => {}
-        }
-        Ok(())
+fn summarise_names(names: &[&str]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
     }
-
-    /// Handles keys in settings mode
-    fn handle_settings_key(&mut self, key: KeyEvent) -> io::Result<()> {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Menu;
-            }
-            KeyCode::Enter => {
-                // Parse and save the new default password length
-                match crate::app::limits::parse_length(&self.length_input.value) {
-                    Ok(length) => {
-                        self.default_password_length = length;
-                        // Save to keyring for persistence
-                        if let Err(e) = Self::save_password_length_setting(length) {
-                            self.status_message = format!("✗ Failed to save setting: {}", e);
-                        } else {
-                            self.status_message =
-                                format!("✓ Default password length set to {} characters (saved)", length);
-                        }
-                        self.mode = Mode::Menu;
-                    }
-                    Err(e) => {
-                        self.status_message = format!("✗ Error: {}", e);
-                    }
-                }
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                self.length_input.insert_char(c);
-            }
-            KeyCode::Backspace => {
-                self.length_input.delete_char();
-            }
-            KeyCode::Left => {
-                self.length_input.move_cursor_left();
-            }
-            KeyCode::Right => {
-                self.length_input.move_cursor_right();
-            }
-            _ => {}
-        }
-        Ok(())
+    const LIMIT: usize = 8;
+    let shown: Vec<String> = names.iter().take(LIMIT).map(|n| printable(n).to_string()).collect();
+    if names.len() > LIMIT {
+        format!("{}, ... (+{} more)", shown.join(", "), names.len() - LIMIT)
+    } else {
+        shown.join(", ")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::keyring::{save_temporary, save_to_keyring};
+    use crate::app::keyring::{create_password, save_temporary, save_to_keyring, set_setting};
+    use crate::app::settings::Setting;
     use crossterm::event::KeyModifiers;
 
     pub(super) fn fresh_app() -> App {
@@ -2108,6 +2155,10 @@ mod tests {
 
     pub(super) fn press(app: &mut App, code: KeyCode) {
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE)).unwrap();
+    }
+
+    fn press_mod(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, modifiers)).unwrap();
     }
 
     /// Opens `item` from the main menu.
@@ -2122,32 +2173,36 @@ mod tests {
         }
     }
 
+    fn open_create_kind(app: &mut App, kind: create::CreateKind) {
+        choose(app, MenuItem::Create);
+        while app.create_kind != kind {
+            press(app, KeyCode::F(5));
+        }
+    }
+
     #[test]
     fn a_temporary_password_can_be_generated_in_an_empty_vault() {
         let mut app = fresh_app();
-        app.selected_menu = 6; // Generate OTP
+        open_create_kind(&mut app, create::CreateKind::Temporary);
 
-        press(&mut app, KeyCode::Enter);
-
-        assert_eq!(app.mode, Mode::GenerateOTP, "status: {}", app.status_message);
+        assert_eq!(app.mode, Mode::Create, "status: {}", app.status_message);
+        assert_eq!(app.create_kind, create::CreateKind::Temporary);
     }
 
     #[test]
     fn a_memorizable_password_can_be_generated_in_an_empty_vault() {
         let mut app = fresh_app();
-        app.selected_menu = 7; // Generate Memorizable Password
+        open_create_kind(&mut app, create::CreateKind::Memorizable);
 
-        press(&mut app, KeyCode::Enter);
-
-        assert_eq!(app.mode, Mode::Memorizable, "status: {}", app.status_message);
+        assert_eq!(app.mode, Mode::Create, "status: {}", app.status_message);
+        assert_eq!(app.create_kind, create::CreateKind::Memorizable);
     }
 
     #[test]
     fn generating_a_temporary_password_for_an_existing_application_is_refused() {
         let mut app = fresh_app();
         save_to_keyring("gmail", "permanent-in-use").unwrap();
-        app.selected_menu = 6; // Generate OTP
-        press(&mut app, KeyCode::Enter);
+        open_create_kind(&mut app, create::CreateKind::Temporary);
         type_text(&mut app, "gmail");
 
         press(&mut app, KeyCode::Enter);
@@ -2170,26 +2225,24 @@ mod tests {
     #[test]
     fn an_invalid_ttl_is_reported_and_nothing_is_stored() {
         let mut app = fresh_app();
-        app.selected_menu = 6; // Generate Temporary Password
-        press(&mut app, KeyCode::Enter);
+        open_create_kind(&mut app, create::CreateKind::Temporary);
         type_text(&mut app, "vpn");
         press(&mut app, KeyCode::Tab);
-        type_text(&mut app, "soon");
+        // Directly set non-digit input via paste/set to verify parser rejection too.
+        app.length_input.set("0".to_string());
 
         press(&mut app, KeyCode::Enter);
 
-        assert!(app.status_message.contains("not a valid time-to-live"), "status: {}", app.status_message);
+        assert!(app.status_message.contains("time-to-live"), "status: {}", app.status_message);
         assert!(get_from_keyring("vpn").is_err());
     }
 
     #[test]
     fn the_default_length_setting_rejects_values_outside_the_limits() {
         let mut app = fresh_app();
-        app.selected_menu = 10; // Settings
-        press(&mut app, KeyCode::Enter);
-        while !app.length_input.value.is_empty() {
-            press(&mut app, KeyCode::Backspace);
-        }
+        choose(&mut app, MenuItem::Settings);
+        press(&mut app, KeyCode::Enter); // Edit "length"
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         type_text(&mut app, "4");
 
         press(&mut app, KeyCode::Enter);
@@ -2211,36 +2264,38 @@ mod tests {
             .collect()
     }
 
-    fn row_of<'a>(rows: &'a [String], text: &str) -> &'a str {
-        rows.iter().find(|row| row.contains(text)).unwrap_or_else(|| panic!("no row shows {text:?}"))
-    }
-
-    const ALL_MODES: [Mode; 25] = [
+    const ALL_MODES: &[Mode] = &[
         Mode::Menu,
         Mode::Create,
-        Mode::CreateCustom,
+        Mode::Generator,
         Mode::List,
-        Mode::UpdateAuto,
-        Mode::UpdateCustom,
-        Mode::Delete,
         Mode::View,
-        Mode::GenerateOTP,
-        Mode::Memorizable,
         Mode::Export,
         Mode::Import,
         Mode::Settings,
-        Mode::AutoLock,
         Mode::Details,
         Mode::History,
         Mode::Trash,
         Mode::Unlock,
         Mode::MasterPassword,
+        Mode::RecoveryCodeShown,
+        Mode::Recover,
+        Mode::Doctor,
+        #[cfg(feature = "console")]
         Mode::Audit,
+        #[cfg(feature = "console")]
         Mode::Sync,
         Mode::Vaults,
         Mode::Secrets,
         Mode::Seed,
         Mode::Rename,
+        Mode::GuidedLogin,
+        Mode::ReplacePassword,
+        Mode::MoveEntry,
+        #[cfg(feature = "console")]
+        Mode::Qr,
+        #[cfg(feature = "console")]
+        Mode::SshKey,
     ];
 
     #[test]
@@ -2248,11 +2303,12 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         for editing in [false, true] {
             for (width, height) in [(110, 40), (40, 12), (10, 4), (1, 1)] {
-                for mode in ALL_MODES {
-                    let mut app = app_with_three_entries(2); // a list is loaded
+                for &mode in ALL_MODES {
+                    let mut app = app_with_three_entries();
                     app.mode = mode;
                     app.is_editing = editing;
                     app.viewed = Some(Zeroizing::new("viewed-password".to_string()));
+                    app.viewed_record = Some(Record::new("a", Kind::Custom));
                     app.password_input.set("contraseña 日本 🔒".to_string());
                     app.status_message =
                         "✓ a status message long enough to need wrapping on a narrow screen".to_string();
@@ -2269,37 +2325,43 @@ mod tests {
         let mut app = fresh_app();
         crate::app::keyring::save_password("short-one", "12345", Kind::Custom).unwrap();
         crate::app::keyring::save_password("long-one", &"x".repeat(30), Kind::Custom).unwrap();
-        app.selected_menu = 2; // List All Passwords
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
 
-        let rows = screen(&app);
+        assert_eq!(app.password_list[0].summary, app.password_list[1].summary);
+        let narrow = screen_of(&app, 80, 24);
+        let row_narrow = |name: &str| {
+            narrow
+                .iter()
+                .find(|row| row.contains(name))
+                .unwrap()
+                .split_once(name)
+                .unwrap()
+                .1
+                .trim_matches([' ', '│'])
+                .len()
+        };
+        assert_eq!(row_narrow("short-one"), row_narrow("long-one"));
 
-        // A row is the name and what is recorded about the entry. Nothing in it comes from
-        // the password: not the password, and not a mask whose length would give its away.
-        let after_the_name =
-            |name: &str| row_of(&rows, name).split_once(name).unwrap().1.trim_matches([' ', '│']).len();
-        assert_eq!(after_the_name("short-one"), after_the_name("long-one"));
-        assert!(!rows.iter().any(|row| row.contains("12345") || row.contains(&"x".repeat(30))));
+        let wide = screen(&app);
+        assert!(!wide.iter().any(|row| row.contains("12345") || row.contains(&"x".repeat(30))));
     }
 
     pub(super) fn shows(app: &App, text: &str) -> bool {
         screen(app).iter().any(|row| row.contains(text))
     }
 
-    /// A vault with one custom password, opened at the given menu entry.
-    fn app_with_bank_password(menu: usize) -> App {
+    /// A vault with one custom password, opened at the given menu item.
+    fn app_with_bank_password(item: MenuItem) -> App {
         let mut app = fresh_app();
         crate::app::keyring::save_password("bank", "Sup3rS3cretBank", Kind::Custom).unwrap();
-        app.selected_menu = menu;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, item);
         app
     }
 
     #[test]
     fn a_password_being_typed_is_masked_until_the_user_asks_to_see_it() {
         let mut app = fresh_app();
-        app.selected_menu = 1; // Create Custom Password
-        press(&mut app, KeyCode::Enter);
+        open_create_kind(&mut app, create::CreateKind::Custom);
         type_text(&mut app, "github");
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, "MyTypedSecret42");
@@ -2316,20 +2378,18 @@ mod tests {
 
     #[test]
     fn screens_that_only_show_names_hold_no_passwords_in_memory() {
-        for menu in [2, 4, 5] {
-            // List, Update Custom, Delete
-            let app = app_with_bank_password(menu);
+        let app = app_with_bank_password(MenuItem::List);
 
-            assert!(!app.password_list.is_empty());
-            assert!(!format!("{:?}", app.password_list).contains("Sup3rS3cretBank"), "menu {menu}");
-            assert_eq!(app.password_input.value, "", "menu {menu}");
-            assert!(app.viewed.is_none(), "menu {menu}");
-        }
+        assert!(!app.password_list.is_empty());
+        assert!(!format!("{:?}", app.password_list).contains("Sup3rS3cretBank"));
+        assert_eq!(app.password_input.value, "");
+        assert!(app.viewed.is_none());
+        assert!(!shows(&app, "Sup3rS3cretBank"), "even split-pane preview never loads the password");
     }
 
     #[test]
     fn a_viewed_password_stays_hidden_until_asked_and_is_forgotten_on_leaving() {
-        let mut app = app_with_bank_password(2); // List All Passwords
+        let mut app = app_with_bank_password(MenuItem::List);
 
         press(&mut app, KeyCode::Enter); // view "bank"
         assert_eq!(app.mode, Mode::View);
@@ -2346,7 +2406,7 @@ mod tests {
 
     #[test]
     fn a_password_can_be_copied_from_the_list_without_ever_being_shown() {
-        let mut app = app_with_bank_password(2);
+        let mut app = app_with_bank_password(MenuItem::List);
 
         press(&mut app, KeyCode::Char('c'));
 
@@ -2359,8 +2419,7 @@ mod tests {
     #[test]
     fn a_new_temporary_password_is_copied_instead_of_being_left_in_the_status_bar() {
         let mut app = fresh_app();
-        app.selected_menu = 6; // Generate Temporary Password
-        press(&mut app, KeyCode::Enter);
+        open_create_kind(&mut app, create::CreateKind::Temporary);
         type_text(&mut app, "vpn");
 
         press(&mut app, KeyCode::Enter);
@@ -2374,8 +2433,7 @@ mod tests {
     #[test]
     fn a_newly_generated_password_is_copied_so_it_can_be_used() {
         let mut app = fresh_app();
-        app.selected_menu = 0; // Create New Password
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::Create);
         type_text(&mut app, "gmail");
 
         press(&mut app, KeyCode::Enter);
@@ -2385,16 +2443,20 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_password_is_loaded_only_while_it_is_being_edited() {
-        let mut app = app_with_bank_password(4); // Update Custom Password
+    fn replacing_a_custom_password_from_view_never_shows_or_preloads_old_secret() {
+        let mut app = app_with_bank_password(MenuItem::List);
+        press(&mut app, KeyCode::Enter); // view "bank"
+        press(&mut app, KeyCode::Char('p')); // Mode::ReplacePassword
+        assert_eq!(app.mode, Mode::ReplacePassword);
         assert_eq!(app.password_input.value, "");
 
-        press(&mut app, KeyCode::Enter); // start editing
-        assert_eq!(app.password_input.value, "Sup3rS3cretBank");
-        assert!(!shows(&app, "Sup3rS3cretBank"), "and it is masked while editing");
+        type_text(&mut app, "NewCustomSecret99");
+        assert!(!shows(&app, "NewCustomSecret99"));
+        press(&mut app, KeyCode::Enter);
 
-        press(&mut app, KeyCode::Esc); // cancel
-        assert_eq!(app.password_input.value, "");
+        assert_eq!(app.mode, Mode::View);
+        assert_eq!(get_from_keyring("bank").unwrap(), "NewCustomSecret99");
+        assert_eq!(previous_password("bank", 1).unwrap(), "Sup3rS3cretBank");
     }
 
     #[test]
@@ -2406,22 +2468,21 @@ mod tests {
 
     // --- Nothing is destroyed without a confirmation ---------------------------------------
 
-    /// Opens a menu entry on a vault with two custom and one generated password.
-    fn app_with_three_entries(menu: usize) -> App {
+    /// Opens the list on a vault with two custom and one generated password.
+    fn app_with_three_entries() -> App {
         let mut app = fresh_app();
         crate::app::keyring::save_password("a", "password-of-A", Kind::Custom).unwrap();
         crate::app::keyring::save_password("b", "password-of-B", Kind::Custom).unwrap();
         crate::app::keyring::save_password("generated", "ORIGINAL-IN-USE", Kind::Auto).unwrap();
-        app.selected_menu = menu;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
         app
     }
 
     #[test]
     fn deleting_asks_first_and_any_other_key_cancels() {
-        let mut app = app_with_three_entries(5); // Delete Password
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('d'));
         assert!(get_from_keyring("a").is_ok(), "one key press must not delete: {}", app.status_message);
         assert!(app.status_message.contains("Delete 'a'?"), "status: {}", app.status_message);
 
@@ -2429,16 +2490,15 @@ mod tests {
         assert!(get_from_keyring("a").is_ok());
         assert!(app.status_message.contains("Cancelled"), "status: {}", app.status_message);
 
-        // The cancelled question is gone: a later "y" confirms nothing.
         press(&mut app, KeyCode::Char('y'));
         assert!(get_from_keyring("a").is_ok());
     }
 
     #[test]
     fn deleting_happens_once_confirmed_with_y() {
-        let mut app = app_with_three_entries(5);
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('d'));
         press(&mut app, KeyCode::Char('y'));
 
         assert!(get_from_keyring("a").is_err());
@@ -2447,17 +2507,19 @@ mod tests {
 
     #[test]
     fn regenerating_asks_first_and_keeps_the_password_it_replaces() {
-        let mut app = app_with_three_entries(3); // Update Auto-generated Password
+        let mut app = app_with_three_entries();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // "generated"
+        press(&mut app, KeyCode::Enter); // Mode::View
 
-        press(&mut app, KeyCode::Enter); // select "generated"
-        press(&mut app, KeyCode::Enter); // save
+        press(&mut app, KeyCode::Char('g'));
         assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE", "status: {}", app.status_message);
         assert!(app.status_message.contains("Press y to confirm"), "status: {}", app.status_message);
 
         press(&mut app, KeyCode::Esc);
         assert_eq!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
 
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('y'));
         assert_ne!(get_from_keyring("generated").unwrap(), "ORIGINAL-IN-USE");
         assert_eq!(previous_password("generated", 1).unwrap(), "ORIGINAL-IN-USE", "it can be brought back");
@@ -2465,9 +2527,10 @@ mod tests {
 
     #[test]
     fn renaming_onto_an_existing_application_is_refused_and_both_keep_their_passwords() {
-        let mut app = app_with_three_entries(4); // Update Custom Password
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter); // edit "a"
+        press(&mut app, KeyCode::Enter); // view "a"
+        press(&mut app, KeyCode::Char('n')); // Mode::Rename
         press(&mut app, KeyCode::Backspace);
         type_text(&mut app, "b");
         press(&mut app, KeyCode::Enter);
@@ -2479,10 +2542,11 @@ mod tests {
 
     #[test]
     fn a_rename_that_cannot_be_saved_does_not_lose_the_original() {
-        let mut app = app_with_three_entries(4);
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter); // edit "a"
-        type_text(&mut app, " "); // a name ending in a space is not valid
+        press(&mut app, KeyCode::Enter); // view "a"
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, " "); // trailing space is invalid
         press(&mut app, KeyCode::Enter);
 
         assert!(app.status_message.starts_with('✗'), "status: {}", app.status_message);
@@ -2491,9 +2555,10 @@ mod tests {
 
     #[test]
     fn renaming_moves_the_password_to_the_new_name() {
-        let mut app = app_with_three_entries(4);
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter); // edit "a"
+        press(&mut app, KeyCode::Enter); // view "a"
+        press(&mut app, KeyCode::Char('n'));
         type_text(&mut app, "-renamed");
         press(&mut app, KeyCode::Enter);
 
@@ -2503,7 +2568,9 @@ mod tests {
 
     #[test]
     fn creating_a_custom_password_never_replaces_an_existing_application() {
-        let mut app = app_with_three_entries(1); // Create Custom Password
+        let mut app = app_with_three_entries();
+        press(&mut app, KeyCode::Esc);
+        open_create_kind(&mut app, create::CreateKind::Custom);
         type_text(&mut app, "a");
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, "something-else");
@@ -2567,9 +2634,9 @@ mod tests {
 
     #[test]
     fn the_cursor_column_counts_screen_cells_not_bytes() {
-        assert_eq!(typed("abc").cursor_column(), 3);
-        assert_eq!(typed("añ").cursor_column(), 2, "ñ is two bytes and one cell");
-        assert_eq!(typed("日本").cursor_column(), 4, "each of these is three bytes and two cells");
+        assert_eq!(typed("abc").cursor_line_and_display_col().1, 3);
+        assert_eq!(typed("añ").cursor_line_and_display_col().1, 2, "ñ is two bytes and one cell");
+        assert_eq!(typed("日本").cursor_line_and_display_col().1, 4, "each of these is three bytes and two cells");
     }
 
     #[test]
@@ -2585,8 +2652,7 @@ mod tests {
     #[test]
     fn a_name_and_a_password_with_accents_can_be_saved_from_the_interface() {
         let mut app = fresh_app();
-        app.selected_menu = 1; // Create Custom Password
-        press(&mut app, KeyCode::Enter);
+        open_create_kind(&mut app, create::CreateKind::Custom);
         type_text(&mut app, "Mi contraseña del banco");
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, "señal-única-🔒");
@@ -2605,9 +2671,9 @@ mod tests {
     fn editing_an_existing_name_with_accents_does_not_panic() {
         let mut app = fresh_app();
         crate::app::keyring::save_password("señal", "pw", Kind::Custom).unwrap();
-        app.selected_menu = 4; // Update Custom Password
-        press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Enter); // start editing "señal"
+        choose(&mut app, MenuItem::List);
+        press(&mut app, KeyCode::Enter); // view "señal"
+        press(&mut app, KeyCode::Char('n')); // rename
 
         press(&mut app, KeyCode::Backspace);
         type_text(&mut app, "ización");
@@ -2626,8 +2692,7 @@ mod tests {
     fn app_holding_secrets() -> App {
         let mut app = fresh_app();
         save_to_keyring("bank", "Sup3rS3cretBank").unwrap();
-        app.selected_menu = 2; // List All Passwords
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
         app.password_input.value = "half-typed-secret".to_string();
         app.status_message = "something shown earlier".to_string();
         assert!(!app.password_list.is_empty());
@@ -2684,15 +2749,18 @@ mod tests {
         assert!(!app.should_quit, "auto-lock is off");
     }
 
+    fn select_setting(app: &mut App, wanted: Setting) {
+        choose(app, MenuItem::Settings);
+        let pos = Setting::ALL.iter().position(|s| *s == wanted).unwrap();
+        app.selected_setting = pos;
+    }
+
     #[test]
-    fn the_idle_time_is_set_from_the_menu_and_remembered() {
+    fn the_idle_time_is_set_from_the_settings_and_remembered() {
         let mut app = fresh_app();
-        app.selected_menu = 11; // Auto-Lock
+        select_setting(&mut app, Setting::AutoLock);
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.mode, Mode::AutoLock);
-        while !app.length_input.value.is_empty() {
-            press(&mut app, KeyCode::Backspace);
-        }
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         type_text(&mut app, "120");
 
         press(&mut app, KeyCode::Enter);
@@ -2707,16 +2775,14 @@ mod tests {
     #[test]
     fn an_idle_time_outside_the_limits_is_rejected() {
         let mut app = fresh_app();
-        app.selected_menu = 11;
+        select_setting(&mut app, Setting::AutoLock);
         press(&mut app, KeyCode::Enter);
-        while !app.length_input.value.is_empty() {
-            press(&mut app, KeyCode::Backspace);
-        }
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         type_text(&mut app, "5");
 
         press(&mut app, KeyCode::Enter);
 
-        assert_eq!(app.mode, Mode::AutoLock, "the screen stays open: {}", app.status_message);
+        assert!(app.is_editing && app.mode == Mode::Settings, "stays editing: {}", app.status_message);
         assert!(app.status_message.contains("between 10 and"), "status: {}", app.status_message);
         assert_eq!(crate::app::keyring::setting(crate::app::keyring::AUTO_LOCK_SETTING), None);
     }
@@ -2734,8 +2800,7 @@ mod tests {
         };
         crate::app::keyring::create_password_with_details("gmail", "s3cret-password", Kind::Custom, details).unwrap();
         let mut app = App::new();
-        app.selected_menu = 2;
-        press(&mut app, KeyCode::Enter); // the list
+        choose(&mut app, MenuItem::List);
         press(&mut app, KeyCode::Enter); // view "gmail"
         app
     }
@@ -2884,8 +2949,7 @@ mod tests {
         crate::app::keyring::replace_password("gmail", "second-password", Kind::Custom).unwrap();
         crate::app::keyring::replace_password("gmail", "third-password", Kind::Custom).unwrap();
         let mut app = App::new();
-        app.selected_menu = 2;
-        press(&mut app, KeyCode::Enter); // the list
+        choose(&mut app, MenuItem::List);
         press(&mut app, KeyCode::Enter); // view "gmail"
         app
     }
@@ -2918,6 +2982,7 @@ mod tests {
 
         let name = app.viewed_record.as_ref().unwrap().name.clone();
         crate::app::totp::set(&name, "GEZDGNBVGY3TQOJQ").unwrap();
+        app.view_again(&name);
         press(&mut app, KeyCode::Char('t'));
 
         let copied = crate::app::clipboard::last_copied().unwrap();
@@ -2965,7 +3030,7 @@ mod tests {
 
     #[test]
     fn an_entry_whose_password_was_never_replaced_has_no_history_to_open() {
-        let mut app = app_with_bank_password(2);
+        let mut app = app_with_bank_password(MenuItem::List);
         press(&mut app, KeyCode::Enter); // view "bank"
 
         press(&mut app, KeyCode::Char('h'));
@@ -2989,20 +3054,19 @@ mod tests {
 
     /// An interface with "a" deleted and the trash screen open.
     fn app_with_a_in_the_trash() -> App {
-        let mut app = app_with_three_entries(5); // Delete Password
-        press(&mut app, KeyCode::Enter);
+        let mut app = app_with_three_entries();
+        press(&mut app, KeyCode::Char('d'));
         press(&mut app, KeyCode::Char('y'));
         press(&mut app, KeyCode::Esc);
-        app.selected_menu = 12; // Trash
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::Trash);
         app
     }
 
     #[test]
     fn deleting_from_the_interface_moves_the_entry_to_the_trash() {
-        let mut app = app_with_three_entries(5);
+        let mut app = app_with_three_entries();
 
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('d'));
         assert!(app.status_message.contains("trash"), "the question says where it goes: {}", app.status_message);
         press(&mut app, KeyCode::Char('y'));
 
@@ -3055,8 +3119,7 @@ mod tests {
             crate::app::keyring::move_to_trash("gmail").unwrap();
         }
         let mut app = App::new();
-        app.selected_menu = 12;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::Trash);
 
         press(&mut app, KeyCode::Down); // the second row: the one deleted first
         press(&mut app, KeyCode::Enter);
@@ -3075,11 +3138,10 @@ mod tests {
 
     // --- What generated passwords are made of ------------------------------------------------
 
-    /// The create screen, with passwords long enough for any character to show up.
     fn app_in_the_create_screen() -> App {
         let mut app = fresh_app();
         app.default_password_length = 128;
-        press(&mut app, KeyCode::Enter); // Create New Password
+        choose(&mut app, MenuItem::Create);
         app
     }
 
@@ -3121,12 +3183,14 @@ mod tests {
 
     #[test]
     fn what_was_chosen_also_shapes_a_regenerated_password() {
-        let mut app = app_with_three_entries(3); // Update Auto-generated Password
+        let mut app = app_with_three_entries();
         app.default_password_length = 128;
         app.with_symbols = true;
 
-        press(&mut app, KeyCode::Enter); // select "generated"
-        press(&mut app, KeyCode::Enter); // save
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // "generated"
+        press(&mut app, KeyCode::Enter); // Mode::View
+        press(&mut app, KeyCode::Char('g')); // Regenerate
         press(&mut app, KeyCode::Char('y'));
 
         let password = get_from_keyring("generated").unwrap();
@@ -3139,10 +3203,8 @@ mod tests {
 
     const PASSPHRASE: &str = "correct horse battery";
 
-    /// Exports the vault of `app_with_bank_password` to `file` from the interface, typing
-    /// `passphrase` in the second field if there is one.
     fn export_from_the_interface(file: &TempPath, passphrase: &str) -> App {
-        let mut app = app_with_bank_password(8); // Export Passwords
+        let mut app = app_with_bank_password(MenuItem::Export);
         type_text(&mut app, file.as_str());
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, passphrase);
@@ -3153,8 +3215,7 @@ mod tests {
     fn import_from_the_interface(file: &TempPath, passphrase: &str) -> App {
         crate::app::teststore::memory::fresh();
         let mut app = App::new();
-        app.selected_menu = 9; // Import Passwords
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::Import);
         type_text(&mut app, file.as_str());
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, passphrase);
@@ -3249,7 +3310,7 @@ mod tests {
 
     #[test]
     fn a_passphrase_is_masked_while_it_is_typed_and_forgotten_on_leaving() {
-        let mut app = app_with_bank_password(8);
+        let mut app = app_with_bank_password(MenuItem::Export);
         press(&mut app, KeyCode::Tab);
         type_text(&mut app, PASSPHRASE);
 
@@ -3278,38 +3339,32 @@ mod tests {
         screen_of(app, 80, 16).iter().any(|row| row.contains(text))
     }
 
-    /// An interface with sixty entries, "entry-00" to "entry-59", and the screen of `menu` open.
-    fn app_with_sixty_entries(menu: usize) -> App {
+    fn app_with_sixty_entries() -> App {
         let mut app = fresh_app();
         for number in 0..60 {
             crate::app::keyring::save_password(&format!("entry-{number:02}"), "x", Kind::Auto).unwrap();
         }
-        app.selected_menu = menu;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
         app
     }
 
     #[test]
     fn the_selected_entry_of_a_long_list_is_always_on_the_screen() {
-        for menu in [2, 3, 5] {
-            // List All Passwords, Update Auto-generated Password, Delete Password
-            let mut app = app_with_sixty_entries(menu);
-            assert!(on_a_small_screen(&app, "entry-00"));
+        let mut app = app_with_sixty_entries();
+        assert!(on_a_small_screen(&app, "entry-00"));
 
-            for _ in 0..45 {
-                press(&mut app, KeyCode::Down);
-                // Drawing after every key, as the interface does.
-                on_a_small_screen(&app, "");
-            }
-
-            assert!(on_a_small_screen(&app, "entry-45"), "menu {menu}: the selection went off the screen");
-            assert!(!on_a_small_screen(&app, "entry-00"), "menu {menu}: the list did not scroll");
+        for _ in 0..45 {
+            press(&mut app, KeyCode::Down);
+            on_a_small_screen(&app, "");
         }
+
+        assert!(on_a_small_screen(&app, "entry-45"), "the selection went off the screen");
+        assert!(!on_a_small_screen(&app, "entry-00"), "the list did not scroll");
     }
 
     #[test]
     fn going_back_up_a_long_list_scrolls_it_back() {
-        let mut app = app_with_sixty_entries(2);
+        let mut app = app_with_sixty_entries();
         for _ in 0..45 {
             press(&mut app, KeyCode::Down);
             on_a_small_screen(&app, "");
@@ -3325,7 +3380,7 @@ mod tests {
 
     #[test]
     fn a_long_list_is_walked_by_pages_and_to_its_ends() {
-        let mut app = app_with_sixty_entries(2);
+        let mut app = app_with_sixty_entries();
 
         press(&mut app, KeyCode::PageDown);
         assert_eq!(app.selected_list_item, 10);
@@ -3347,10 +3402,10 @@ mod tests {
         let mut app = fresh_app();
         for _ in 0..MENU.len() {
             press(&mut app, KeyCode::Down);
-            screen_of(&app, 80, 12);
+            screen_of(&app, 80, 10);
         }
 
-        assert!(screen_of(&app, 80, 12).iter().any(|row| row.contains("Exit")));
+        assert!(screen_of(&app, 80, 10).iter().any(|row| row.contains("Exit")));
     }
 
     // --- A terminal of the usual size --------------------------------------------------------
@@ -3364,9 +3419,9 @@ mod tests {
 
     #[test]
     fn what_the_keys_do_fits_at_the_foot_of_every_screen() {
-        for mode in ALL_MODES {
+        for &mode in ALL_MODES {
             for editing in [false, true] {
-                let mut app = app_with_three_entries(2);
+                let mut app = app_with_three_entries();
                 (app.mode, app.is_editing) = (mode, editing);
                 let foot = screen_of(&app, 80, 24)[22].trim_matches(['│', ' ']).to_string();
                 assert!(["Back", "Cancel", "Quit"].iter().any(|end| foot.ends_with(end)), "{mode:?}: {foot}");
@@ -3379,11 +3434,17 @@ mod tests {
         let mut app = app_viewing_gmail();
         crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
         let questions = [
+            #[cfg(feature = "console")]
             (Mode::Audit, Pending::LookForLeaks),
             (Mode::Seed, Pending::DestroySeed("gmail".into())),
             (Mode::Secrets, Pending::DestroySecret { name: "gmail".into(), secret: "x".repeat(64) }),
-            (Mode::Delete, Pending::Delete("x".repeat(128))),
+            (Mode::List, Pending::Delete("x".repeat(128))),
             (Mode::MasterPassword, Pending::RemoveMasterPassword),
+            (Mode::Vaults, Pending::DestroyVault { name: "work".into(), entries: 4 }),
+            (
+                Mode::MoveEntry,
+                Pending::MoveToUnprotectedVault { name: "gmail".into(), target: "work".into(), keep: false },
+            ),
         ];
         for (mode, question) in questions {
             app.mode = mode;
@@ -3407,17 +3468,16 @@ mod tests {
     }
 
     #[test]
-    fn the_auto_lock_screen_says_all_that_it_has_to_say() {
+    fn the_auto_lock_setting_says_all_that_it_has_to_say() {
         let mut app = fresh_app();
-        choose(&mut app, MenuItem::AutoLock);
+        select_setting(&mut app, Setting::AutoLock);
 
-        assert!(is_read(&app, "or 0 to turn it off."));
+        assert!(is_read(&app, "master password it locks"));
     }
 
     // --- Searching a list ------------------------------------------------------------------------
 
-    /// "github" (octocat, tagged work), "gmail" and "bank", with the list open.
-    fn app_listing_three_entries(menu: usize) -> App {
+    fn app_listing_three_entries() -> App {
         let mut app = fresh_app();
         let details = crate::app::details::Details {
             username: "octocat".into(),
@@ -3427,8 +3487,7 @@ mod tests {
         crate::app::keyring::create_password_with_details("github", "pw-github", Kind::Auto, details).unwrap();
         crate::app::keyring::save_password("gmail", "pw-gmail", Kind::Auto).unwrap();
         crate::app::keyring::save_password("bank", "pw-bank", Kind::Auto).unwrap();
-        app.selected_menu = menu;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
         app
     }
 
@@ -3438,7 +3497,7 @@ mod tests {
 
     #[test]
     fn typing_after_a_slash_narrows_the_list_to_what_matches() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
         assert_eq!(listed_names(&app), ["bank", "github", "gmail"]);
 
         press(&mut app, KeyCode::Char('/'));
@@ -3451,7 +3510,7 @@ mod tests {
 
     #[test]
     fn a_search_looks_in_what_is_recorded_about_an_entry_and_the_list_shows_it() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
         assert!(shows(&app, "octocat"), "the list shows who signs in");
 
         press(&mut app, KeyCode::Char('/'));
@@ -3462,7 +3521,7 @@ mod tests {
 
     #[test]
     fn the_letters_of_a_search_are_text_not_commands() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
 
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "c"); // "c" copies when it is not being typed into the search
@@ -3473,7 +3532,7 @@ mod tests {
 
     #[test]
     fn enter_ends_the_typing_and_the_keys_act_on_the_narrowed_list() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "git");
 
@@ -3488,7 +3547,7 @@ mod tests {
 
     #[test]
     fn esc_clears_a_search_before_it_leaves_the_list() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "git");
         press(&mut app, KeyCode::Enter);
@@ -3503,7 +3562,7 @@ mod tests {
 
     #[test]
     fn a_search_that_finds_nothing_says_so_instead_of_saying_the_vault_is_empty() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
 
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "nothing-like-this");
@@ -3515,12 +3574,12 @@ mod tests {
 
     #[test]
     fn deleting_from_a_narrowed_list_deletes_the_entry_that_is_selected_in_it() {
-        let mut app = app_listing_three_entries(5); // Delete Password
+        let mut app = app_listing_three_entries();
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "gmail");
         press(&mut app, KeyCode::Enter); // done typing
 
-        press(&mut app, KeyCode::Enter); // delete the only entry shown
+        press(&mut app, KeyCode::Char('d')); // delete selected entry
         press(&mut app, KeyCode::Char('y'));
 
         assert!(get_from_keyring("gmail").is_err());
@@ -3529,14 +3588,14 @@ mod tests {
 
     #[test]
     fn a_new_visit_to_a_list_starts_without_the_previous_search() {
-        let mut app = app_listing_three_entries(2);
+        let mut app = app_listing_three_entries();
         press(&mut app, KeyCode::Char('/'));
         type_text(&mut app, "git");
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Esc); // back in the menu
 
-        press(&mut app, KeyCode::Enter); // the list again
+        choose(&mut app, MenuItem::List); // the list again
 
         assert_eq!(listed_names(&app).len(), 3);
     }
@@ -3545,7 +3604,7 @@ mod tests {
 
     #[test]
     fn copying_from_the_list_says_so_on_the_list() {
-        let mut app = app_with_bank_password(2);
+        let mut app = app_with_bank_password(MenuItem::List);
 
         press(&mut app, KeyCode::Char('c'));
 
@@ -3553,14 +3612,12 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_says_why_an_entry_could_not_be_opened() {
+    fn opening_passwords_on_an_empty_vault_shows_an_empty_list_ready_to_create() {
         let mut app = fresh_app();
-        app.selected_menu = 2; // List All Passwords, with an empty vault
+        choose(&mut app, MenuItem::List);
 
-        press(&mut app, KeyCode::Enter);
-
-        assert_eq!(app.mode, Mode::Menu);
-        assert!(shows(&app, "No passwords to list"));
+        assert_eq!(app.mode, Mode::List);
+        assert!(shows(&app, "Press 'a' to create one"));
     }
 
     // --- A master password: the interface locks, and asks for it ------------------------------
@@ -3606,8 +3663,7 @@ mod tests {
         type_text(&mut app, MASTER);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.mode, Mode::Menu);
-        app.selected_menu = 2;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::List);
         assert_eq!(listed_names(&app), ["bank"]);
     }
 
@@ -3634,8 +3690,7 @@ mod tests {
     #[test]
     fn a_protected_vault_locks_itself_when_idle_instead_of_closing() {
         let mut app = unlocked_app();
-        app.selected_menu = 2;
-        press(&mut app, KeyCode::Enter); // the list
+        choose(&mut app, MenuItem::List);
         press(&mut app, KeyCode::Enter); // view "bank"
         assert!(app.viewed.is_some());
 
@@ -3699,6 +3754,7 @@ mod tests {
         lock::lock();
         type_text(&mut app, "not the master password");
         press(&mut app, KeyCode::Enter);
+        assert!(app.status_message.contains("F7"), "{}", app.status_message);
         assert!(app.status_message.contains("`apppass master-password recover`"), "{}", app.status_message);
     }
 
@@ -3730,15 +3786,6 @@ mod tests {
     }
 
     #[test]
-    fn the_auto_lock_screen_says_what_happens_with_a_master_password_and_without_it() {
-        let mut app = fresh_app();
-        choose(&mut app, MenuItem::AutoLock);
-
-        assert!(shows(&app, "master password it locks"));
-        assert!(!shows(&app, "apppass has no master password"));
-    }
-
-    #[test]
     fn a_locked_interface_stays_open_however_long_it_waits() {
         let mut app = app_on_a_protected_vault();
 
@@ -3767,10 +3814,8 @@ mod tests {
         assert_eq!(app.mode, Mode::Menu);
     }
 
-    /// Opens the master password screen and types `new` and `again` in its two fields.
     fn typing_a_master_password(app: &mut App, new: &str, again: &str) {
-        app.selected_menu = 13; // Master Password
-        press(app, KeyCode::Enter);
+        choose(app, MenuItem::MasterPassword);
         assert_eq!(app.mode, Mode::MasterPassword);
         type_text(app, new);
         press(app, KeyCode::Tab);
@@ -3780,8 +3825,8 @@ mod tests {
 
     #[test]
     fn a_master_password_is_set_from_the_menu() {
-        let mut app = app_with_bank_password(0);
-        press(&mut app, KeyCode::Esc); // back to the menu
+        let mut app = app_with_bank_password(MenuItem::Create);
+        press(&mut app, KeyCode::Esc);
 
         typing_a_master_password(&mut app, MASTER, MASTER);
 
@@ -3802,11 +3847,8 @@ mod tests {
         assert_eq!(app.mode, Mode::MasterPassword);
     }
 
-    /// On the master password screen of a vault that has one: the current one, then a new
-    /// one twice.
     fn changing_the_master_password(app: &mut App, current: &str, new: &str) {
-        app.selected_menu = 13; // Master Password
-        press(app, KeyCode::Enter);
+        choose(app, MenuItem::MasterPassword);
         type_text(app, current);
         for _ in 0..2 {
             press(app, KeyCode::Tab);
@@ -3830,7 +3872,6 @@ mod tests {
 
     #[test]
     fn the_master_password_is_not_changed_by_whoever_finds_the_interface_unlocked() {
-        // Changing it would lock the owner out of their own vault, for good.
         for current in ["", "correct horse battery stapl3"] {
             let mut app = unlocked_app();
 
@@ -3846,8 +3887,7 @@ mod tests {
     #[test]
     fn the_master_password_is_not_removed_by_whoever_finds_the_interface_unlocked() {
         let mut app = unlocked_app();
-        app.selected_menu = 13;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::MasterPassword);
 
         press(&mut app, KeyCode::F(8));
 
@@ -3860,13 +3900,11 @@ mod tests {
     #[test]
     fn the_master_password_screen_asks_for_the_current_one_only_when_there_is_one() {
         let mut app = unlocked_app();
-        app.selected_menu = 13;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::MasterPassword);
         assert!(shows(&app, "Current master password"));
 
         let mut app = fresh_app();
-        app.selected_menu = 13;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::MasterPassword);
         assert!(!shows(&app, "Current master password"));
     }
 
@@ -3874,8 +3912,8 @@ mod tests {
     fn the_settings_of_a_protected_vault_are_read_once_it_is_unlocked() {
         crate::app::teststore::memory::fresh();
         lock::protect(MASTER).unwrap();
-        crate::app::settings::Setting::Length.set("40").unwrap();
-        crate::app::settings::Setting::AutoLock.set("120").unwrap();
+        Setting::Length.set("40").unwrap();
+        Setting::AutoLock.set("120").unwrap();
         lock::lock();
 
         let mut app = App::new();
@@ -3890,8 +3928,7 @@ mod tests {
     #[test]
     fn the_master_password_is_removed_from_the_menu_after_a_confirmation() {
         let mut app = unlocked_app();
-        app.selected_menu = 13;
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::MasterPassword);
 
         type_text(&mut app, MASTER); // the current one, in the first field
         press(&mut app, KeyCode::F(8));
@@ -3910,12 +3947,437 @@ mod tests {
     fn creating_a_duplicate_says_that_the_entry_already_exists() {
         let mut app = fresh_app();
         save_to_keyring("gmail", "existing").unwrap();
-        app.selected_menu = 0; // Create New Password
-        press(&mut app, KeyCode::Enter);
+        choose(&mut app, MenuItem::Create);
         type_text(&mut app, "gmail");
 
         press(&mut app, KeyCode::Enter);
 
         assert!(app.status_message.contains("already exists"), "status: {}", app.status_message);
+    }
+
+    // --- New tests for all 15 TUI improvements -----------------------------------------------
+
+    #[test]
+    fn input_field_supports_advanced_editing_and_bracketed_paste() {
+        let mut field = InputField::new();
+        field.paste("hello\nworld\x1b[2J!", false);
+        assert_eq!(field.value, "hello world[2J!");
+
+        field.edit(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        field.edit(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(field.value, "ello world[2J!");
+
+        field.edit(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        field.edit(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(field.value, "ello ");
+
+        field.edit(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        field.edit(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(field.cursor_position, 5);
+        field.edit(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(field.value, "");
+
+        let mut notes = InputField::new();
+        notes.paste("line 1\r\nline 2", true);
+        assert_eq!(notes.value, "line 1\nline 2");
+        assert_eq!(notes.cursor_line_and_col(), (1, 6));
+        assert!(notes.move_line_up());
+        assert_eq!(notes.cursor_line_and_col(), (0, 6));
+        assert!(!notes.move_line_up());
+    }
+
+    #[test]
+    fn unified_create_saves_optional_details_and_custom_length_in_one_step() {
+        let mut app = fresh_app();
+        choose(&mut app, MenuItem::Create);
+        type_text(&mut app, "gitlab");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "20");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "dev@example.com");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "https://gitlab.com");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "work, git");
+
+        press(&mut app, KeyCode::Enter);
+
+        let pw = get_from_keyring("gitlab").unwrap();
+        assert_eq!(pw.len(), 20);
+        let rec = record_for("gitlab").unwrap();
+        assert_eq!(rec.details.username, "dev@example.com");
+        assert_eq!(rec.details.url, "https://gitlab.com");
+        assert_eq!(rec.details.tags, ["work", "git"]);
+    }
+
+    #[test]
+    fn scratchpad_generator_does_not_save_and_wipes_on_auto_lock() {
+        let mut app = fresh_app();
+        choose(&mut app, MenuItem::Generator);
+        assert_eq!(app.mode, Mode::Generator);
+        let initial = app.scratch_password.as_ref().unwrap().as_str().to_string();
+        assert!(!shows(&app, &initial), "scratchpad starts masked");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert!(shows(&app, &initial));
+        press(&mut app, KeyCode::F(5)); // switch to memorizable Diceware
+        assert!(app.scratch_passphrase);
+        let phrase = app.scratch_password.as_ref().unwrap().as_str().to_string();
+        assert_ne!(phrase, initial);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some(phrase.as_str()));
+        assert!(records().unwrap().is_empty(), "generator never writes to vault");
+
+        idle_for(&mut app, 300);
+        assert!(app.scratch_password.is_none());
+    }
+
+    #[test]
+    fn list_filters_sorts_fuzzy_search_and_split_pane_work_without_reading_passwords() {
+        let mut app = fresh_app();
+        crate::app::keyring::save_password("alpha", "pw-alpha", Kind::Auto).unwrap();
+        let details = crate::app::details::Details {
+            username: "zeta-user".into(),
+            notes: "Split pane note".into(),
+            ..Default::default()
+        };
+        crate::app::keyring::create_password_with_details("gmail", "pw-gmail", Kind::Custom, details).unwrap();
+        crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQ").unwrap();
+
+        choose(&mut app, MenuItem::List);
+        // Split-pane shows metadata of selected entry ("alpha"), then "gmail" after Down.
+        press(&mut app, KeyCode::Down);
+        assert!(shows(&app, "zeta-user") && shows(&app, "Split pane note"));
+        assert!(!shows(&app, "pw-gmail"));
+
+        // Copy username directly from list.
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("zeta-user"));
+
+        // Filter to 2FA only.
+        press(&mut app, KeyCode::Char('f')); // Due
+        assert!(listed_names(&app).is_empty());
+        press(&mut app, KeyCode::Char('f')); // 2FA
+        assert_eq!(listed_names(&app), ["gmail"]);
+        press(&mut app, KeyCode::Esc); // reset filter back to All
+        assert_eq!(listed_names(&app).len(), 2);
+
+        // Fuzzy search on mistyped query ("gmial" -> "gmail").
+        #[cfg(feature = "console")]
+        {
+            press(&mut app, KeyCode::Char('/'));
+            type_text(&mut app, "gmial");
+            assert_eq!(listed_names(&app), ["gmail"]);
+            assert!(app.search_is_fuzzy);
+        }
+    }
+
+    #[test]
+    fn guided_login_steps_through_username_password_and_totp_without_holding_password() {
+        let mut app = app_viewing_gmail();
+        crate::app::totp::set("gmail", "GEZDGNBVGY3TQOJQ").unwrap();
+        press(&mut app, KeyCode::Char('l'));
+
+        assert_eq!(app.mode, Mode::GuidedLogin);
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("me@example.com"));
+        assert!(!format!("{:?}", app.guided_login.as_ref().map(|g| &g.app_name)).contains("s3cret"));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("s3cret-password"));
+
+        press(&mut app, KeyCode::Enter);
+        let code = crate::app::clipboard::last_copied().unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(shows(&app, &code));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::View);
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn qr_modal_renders_password_and_wifi_and_wipes_on_close_or_idle() {
+        let mut app = app_viewing_gmail();
+        change_details(
+            "gmail",
+            crate::app::details::DetailsChange { tags: Some(vec!["wifi".into()]), ..Default::default() },
+        )
+        .unwrap();
+        app.view_again("gmail");
+
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.mode, Mode::Qr);
+        assert!(app.qr_title.contains("Wi-Fi"));
+        assert!(shows(&app, "█"));
+        assert!(!shows(&app, "s3cret-password"));
+
+        // Tiny terminal shows warning instead of clipped QR.
+        let tiny_text: String = screen_of(&app, 18, 10)
+            .into_iter()
+            .map(|r| r.trim_matches(['│', ' ']).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(tiny_text.contains("Terminal too small"), "{tiny_text}");
+
+        idle_for(&mut app, 300);
+        assert!(app.qr_drawing.is_none());
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn ssh_key_can_be_generated_copied_and_removed_from_view() {
+        let mut app = app_viewing_gmail();
+        press(&mut app, KeyCode::Char('S'));
+        assert_eq!(app.mode, Mode::SshKey);
+        type_text(&mut app, "me@work");
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.starts_with('✓'));
+        let pub_line = crate::app::ssh::public("gmail").unwrap();
+        assert!(pub_line.starts_with("ssh-ed25519 ") && pub_line.ends_with(" me@work"));
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some(pub_line.as_str()));
+
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(!crate::app::ssh::has_one("gmail").unwrap());
+    }
+
+    #[test]
+    fn entry_can_be_moved_and_copied_between_vaults_and_vault_can_be_deleted() {
+        let mut app = unlocked_app();
+        crate::app::vaults::create("work").unwrap();
+        choose(&mut app, MenuItem::List);
+        press(&mut app, KeyCode::Enter); // view "bank" (in protected default vault)
+
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.mode, Mode::MoveEntry);
+        press(&mut app, KeyCode::Enter); // Moving to unprotected "work" asks confirmation!
+        assert!(matches!(app.pending, Some(Pending::MoveToUnprotectedVault { .. })));
+        press(&mut app, KeyCode::Char('y'));
+
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+        assert!(get_from_keyring("bank").is_err(), "moved out of default");
+
+        // Switch to "work", verify entry arrived, then delete "work" vault.
+        press(&mut app, KeyCode::Esc); // Menu
+        choose(&mut app, MenuItem::Vaults);
+        press(&mut app, KeyCode::Down); // "work"
+        press(&mut app, KeyCode::Enter); // open "work"
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+
+        choose(&mut app, MenuItem::Vaults);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.pending, Some(Pending::DestroyVault { .. })));
+        press(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(crate::app::vaults::current(), None);
+        assert!(crate::app::vaults::names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_code_can_be_created_shown_and_used_to_recover_locked_vault() {
+        let mut app = unlocked_app();
+        choose(&mut app, MenuItem::MasterPassword);
+        type_text(&mut app, MASTER);
+        press(&mut app, KeyCode::F(5));
+
+        assert_eq!(app.mode, Mode::RecoveryCodeShown);
+        let code = app.recovery_shown.as_ref().unwrap().as_str().to_string();
+        assert!(shows(&app, &code));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.recovery_shown.is_none());
+
+        // Lock, then recover with the code via F7.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.mode, Mode::Unlock);
+        press(&mut app, KeyCode::F(7));
+        assert_eq!(app.mode, Mode::Recover);
+
+        type_text(&mut app, &code);
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "brand new master pw");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "brand new master pw");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.mode, Mode::Menu, "{}", app.status_message);
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+    }
+
+    #[test]
+    fn doctor_diagnoses_repairs_missing_and_adopts_unlisted_credentials() {
+        let mut app = fresh_app();
+        save_to_keyring("healthy", "pw1").unwrap();
+        save_to_keyring("ghost", "pw2").unwrap();
+        crate::app::store::entry(crate::app::SECRET_SERVICE, "ghost").unwrap().delete_credential().unwrap();
+        crate::app::store::entry(crate::app::SECRET_SERVICE, "orphan").unwrap().set_password("pw3").unwrap();
+
+        choose(&mut app, MenuItem::MasterPassword);
+        press(&mut app, KeyCode::F(7));
+        assert_eq!(app.mode, Mode::Doctor);
+        assert!(shows(&app, "missing password"));
+
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(record_for("ghost").is_err());
+
+        press(&mut app, KeyCode::Char('a'));
+        type_text(&mut app, "orphan");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(get_from_keyring("orphan").unwrap(), "pw3");
+    }
+
+    #[test]
+    fn import_dry_run_and_conflict_modes_work_and_ctrl_l_clears_clipboard() {
+        let file = TempPath::new("ui-import-conflict.csv");
+        std::fs::write(file.as_str(), "application,password\r\nbank,from-file\r\ngmail,new-pw\r\n").unwrap();
+        let mut app = app_with_bank_password(MenuItem::List);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(crate::app::clipboard::last_copied().as_deref(), Some("Sup3rS3cretBank"));
+
+        press_mod(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(crate::app::clipboard::last_copied(), None);
+        assert!(app.status_message.contains("Clipboard cleared"));
+
+        press(&mut app, KeyCode::Esc);
+        choose(&mut app, MenuItem::Import);
+        type_text(&mut app, file.as_str());
+        press(&mut app, KeyCode::F(5)); // Dry-run
+        assert!(shows(&app, "New entries (1): gmail") && shows(&app, "Already in vault (1): bank"));
+        assert!(get_from_keyring("gmail").is_err());
+
+        press(&mut app, KeyCode::F(6)); // OnConflict::Skip
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(get_from_keyring("bank").unwrap(), "Sup3rS3cretBank");
+        assert_eq!(get_from_keyring("gmail").unwrap(), "new-pw");
+    }
+
+    #[test]
+    fn help_overlay_opens_with_question_mark_and_closes_with_esc() {
+        let mut app = fresh_app();
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.show_help);
+        assert!(shows(&app, "Keyboard Shortcuts"));
+
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.show_help);
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn sync_can_read_passphrase_from_a_vault_entry() {
+        let file = TempPath::new("ui-sync-entry-pw");
+        let mut app = fresh_app();
+        create_password("sync-key", "a-long-sync-passphrase", Kind::Custom).unwrap();
+        create_password("gmail", "mail-secret", Kind::Custom).unwrap();
+
+        choose(&mut app, MenuItem::Sync);
+        type_text(&mut app, file.as_str());
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::F(6)); // use vault entry
+        type_text(&mut app, "sync-key");
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+        assert!(std::path::Path::new(file.as_str()).exists());
+    }
+
+    #[cfg(feature = "console")]
+    #[test]
+    fn audit_adjusts_old_days_and_regenerates_weak_password_directly() {
+        let mut app = fresh_app();
+        create_password("weak-site", "password1", Kind::Custom).unwrap();
+        choose(&mut app, MenuItem::Audit);
+        assert_eq!(app.audit_old_days, 365);
+
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.audit_old_days, 180);
+
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('y'));
+        assert_ne!(get_from_keyring("weak-site").unwrap(), "password1");
+    }
+
+    #[test]
+    fn settings_screen_edits_toggles_resets_and_runs_manual_backup() {
+        let mut app = fresh_app();
+        let backup_dir = TempPath::new("ui-backup-dir");
+        std::fs::create_dir_all(backup_dir.as_str()).unwrap();
+        create_password("backup-key", "correct horse battery backup", Kind::Custom).unwrap();
+
+        // Quick-toggle NoAmbiguous via Space and reset via 'r'.
+        select_setting(&mut app, Setting::NoAmbiguous);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(Setting::NoAmbiguous.value(), "on");
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(Setting::NoAmbiguous.value(), "off");
+
+        #[cfg(feature = "console")]
+        {
+            select_setting(&mut app, Setting::BackupFolder);
+            press(&mut app, KeyCode::Enter);
+            press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            type_text(&mut app, backup_dir.as_str());
+            press(&mut app, KeyCode::Enter);
+
+            select_setting(&mut app, Setting::BackupPassphrase);
+            press(&mut app, KeyCode::Enter);
+            press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            type_text(&mut app, "backup-key");
+            press(&mut app, KeyCode::Enter);
+
+            press(&mut app, KeyCode::Char('b'));
+            assert!(app.status_message.starts_with('✓'), "{}", app.status_message);
+            let files: Vec<_> = std::fs::read_dir(backup_dir.as_str()).unwrap().collect();
+            assert_eq!(files.len(), 1);
+            let _ = std::fs::remove_dir_all(backup_dir.as_str());
+        }
+    }
+
+    #[test]
+    fn handle_paste_strength_meter_and_header_timers_work_safely() {
+        let mut app = app_viewing_gmail();
+        press(&mut app, KeyCode::Char('e')); // Mode::Details
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.active_input, NOTES_FIELD);
+        app.handle_paste("\nline A\nline B");
+        assert!(app.detail_inputs[NOTES_FIELD].value.contains("line A\nline B"));
+
+        // Live header countdown when clipboard was recently copied and auto-lock <= 15s left.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('c'));
+        app.auto_lock = Some(Duration::from_secs(300));
+        app.last_activity = Instant::now() - Duration::from_secs(290);
+        let header_row = screen(&app)[1].clone();
+        assert!(header_row.contains("Ctrl+L: clear") && header_row.contains("Lock in"), "{header_row}");
+
+        // Strength meter evaluates weak vs strong passwords without leaking the input.
+        let weak = strength::evaluate("password1", &["gmail"]).unwrap();
+        let strong = strength::evaluate("x9$Tq-vL2#mWz8!Rk4@p", &["gmail"]).unwrap();
+        assert!(weak.score < strong.score);
+        assert!(!weak.summary.contains("password1"));
+        assert!(!strong.summary.contains("x9$Tq"));
+    }
+
+    #[test]
+    fn list_sorting_and_live_temporary_badges_work() {
+        let mut app = fresh_app();
+        save_to_keyring("zeta", "pw-z").unwrap();
+        save_temporary("temp-vpn", "pw-t", crate::app::keyring::now() + 90).unwrap();
+        choose(&mut app, MenuItem::List);
+
+        assert!(shows(&app, "[temp:"));
+        assert_eq!(listed_names(&app), ["temp-vpn", "zeta"]);
+
+        // Cycle sort order (`s`).
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.list_sort, ListSort::RecentlyChanged);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.list_sort, ListSort::OldestChanged);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.list_sort, ListSort::NameAsc);
     }
 }

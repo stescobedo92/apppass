@@ -3,10 +3,12 @@ use std::io;
 use std::time::Duration;
 
 /// Terminal events
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Event {
     /// Key press event
     Key(KeyEvent),
+    /// Bracketed paste event
+    Paste(String),
     /// Mouse event (currently unused)
     Mouse,
     /// Resize event
@@ -38,6 +40,7 @@ impl EventHandler {
                 // This prevents duplicate characters when typing
                 Ok(Some(Event::Key(key)))
             }
+            CrosstermEvent::Paste(text) => Ok(Some(Event::Paste(text))),
             CrosstermEvent::Mouse(_) => Ok(Some(Event::Mouse)),
             CrosstermEvent::Resize(_, _) => Ok(Some(Event::Resize)),
             _ => Ok(None), // Ignore other event types

@@ -1,8 +1,8 @@
-//! The vaults screen: to work in another one, or to create it.
+//! The vaults screen: to work in another one, create it, or delete it.
 
-use super::{App, Mode};
-use crate::app::{lock, vaults};
-use crate::ui::ui_render::{input_field, put_cursor_in, render_scrolling};
+use super::{App, Mode, Pending};
+use crate::app::{keyring, lock, vaults};
+use crate::ui::ui_render::{render_input_field, render_scrolling};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -12,7 +12,7 @@ use ratatui::{
 };
 use std::io;
 
-fn in_use() -> String {
+pub(super) fn in_use() -> String {
     vaults::current().unwrap_or_else(|| vaults::DEFAULT.to_string())
 }
 
@@ -47,12 +47,26 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.leave_vaults(),
-            KeyCode::Up => self.selected_vault = self.selected_vault.saturating_sub(1),
-            KeyCode::Down if self.selected_vault + 1 < self.vault_list.len() => self.selected_vault += 1,
+            KeyCode::Up | KeyCode::Char('k') => self.selected_vault = self.selected_vault.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') if self.selected_vault + 1 < self.vault_list.len() => {
+                self.selected_vault += 1;
+            }
             KeyCode::Char('n') => {
                 self.app_name_input.clear();
                 self.status_message.clear();
                 self.is_editing = true;
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(target) = self.vault_list.get(self.selected_vault).cloned() {
+                    if target == vaults::DEFAULT {
+                        self.status_message = "✗ The default vault cannot be deleted".to_string();
+                    } else if target != in_use() || lock::is_locked().unwrap_or(true) {
+                        self.status_message = format!("Open and unlock '{target}' first (Enter) before deleting it");
+                    } else {
+                        let entries = keyring::records().map_or(0, |records| records.len());
+                        self.ask(Pending::DestroyVault { name: target, entries });
+                    }
+                }
             }
             KeyCode::Enter => {
                 if let Some(name) = self.vault_list.get(self.selected_vault).cloned() {
@@ -124,8 +138,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     render_scrolling(f, rows[0], list, app.selected_vault, app);
     if app.is_editing {
         let title = "Name of the new vault (small letters, digits, - and _)";
-        input_field(f, rows[1], &app.app_name_input.value, title, true);
-        put_cursor_in(f, rows[1], &app.app_name_input, true);
+        render_input_field(f, rows[1], &app.app_name_input, title, true, true);
     }
 }
 

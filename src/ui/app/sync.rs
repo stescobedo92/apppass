@@ -3,8 +3,9 @@
 use super::{App, Mode};
 use crate::app::display::printable;
 use crate::app::error::{AppError, AppResult};
+use crate::app::keyring::get_from_keyring;
 use crate::app::sync::{is_there, synchronise, Report};
-use crate::ui::ui_render::{input_field, masked, put_cursor_in, render_scrolling, wrapped};
+use crate::ui::ui_render::{render_input_field, render_scrolling, wrapped};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -13,10 +14,12 @@ use ratatui::{
     Frame,
 };
 use std::io;
+use zeroize::Zeroizing;
 
 impl App {
     pub(super) fn open_sync(&mut self) {
         self.leave_sync();
+        self.sync_passphrase_from_entry = false;
         self.mode = Mode::Sync;
     }
 
@@ -29,16 +32,27 @@ impl App {
     }
 
     pub(super) fn handle_sync_key(&mut self, key: KeyEvent) -> io::Result<()> {
+        let field_count = if self.sync_passphrase_from_entry { 2 } else { 3 };
         match key.code {
             KeyCode::Esc => {
                 self.leave_sync();
                 self.mode = Mode::Menu;
             }
-            KeyCode::Tab => self.active_input = (self.active_input + 1) % 3,
-            KeyCode::BackTab => self.active_input = (self.active_input + 2) % 3,
+            KeyCode::Tab => self.active_input = (self.active_input + 1) % field_count,
+            KeyCode::BackTab => self.active_input = (self.active_input + field_count - 1) % field_count,
             KeyCode::Up => self.selected_line = self.selected_line.saturating_sub(1),
             KeyCode::Down if self.selected_line + 1 < self.synced.len() => self.selected_line += 1,
-            KeyCode::F(2) => self.reveal = !self.reveal,
+            KeyCode::F(2) if !self.sync_passphrase_from_entry => self.reveal = !self.reveal,
+            KeyCode::F(6) => {
+                self.sync_passphrase_from_entry = !self.sync_passphrase_from_entry;
+                self.password_input.clear();
+                self.current_master_input.clear();
+                self.reveal = false;
+                if self.active_input >= 2 {
+                    self.active_input = 1;
+                }
+                self.status_message.clear();
+            }
             KeyCode::F(5) => self.synchronise(true),
             KeyCode::Enter => self.synchronise(false),
             _ => {
@@ -76,14 +90,23 @@ impl App {
     }
 
     fn report_of(&self, path: &str, dry_run: bool) -> AppResult<Report> {
-        let passphrase = &self.password_input.value;
-        // A mistake in the passphrase of a new file would lock the others out of it.
-        if !is_there(path)? && !dry_run && *passphrase != self.current_master_input.value {
-            return Err(AppError::InvalidInput(
-                "there is no such file yet, and the passphrase for it is not the same in both fields".to_string(),
-            ));
-        }
-        synchronise(path, passphrase, dry_run)
+        let passphrase = if self.sync_passphrase_from_entry {
+            let entry = self.password_input.value.trim();
+            if entry.is_empty() {
+                return Err(AppError::InvalidInput("type the vault entry holding the passphrase".to_string()));
+            }
+            Zeroizing::new(get_from_keyring(entry)?)
+        } else {
+            let typed = Zeroizing::new(self.password_input.value.clone());
+            // A mistake in the passphrase of a new file would lock the others out of it.
+            if !is_there(path)? && !dry_run && *typed != self.current_master_input.value {
+                return Err(AppError::InvalidInput(
+                    "there is no such file yet, and the passphrase for it is not the same in both fields".to_string(),
+                ));
+            }
+            typed
+        };
+        synchronise(path, &passphrase, dry_run)
     }
 }
 
@@ -119,23 +142,57 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Min(3)])
         .split(area);
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(rows[1]);
-    let fields = [
-        (rows[0], &app.app_name_input, "File, in a folder that your computers share", true),
-        (halves[0], &app.password_input, "Its passphrase (F2: show/hide)", app.reveal),
-        (halves[1], &app.current_master_input, "The same again, if the file is new", app.reveal),
-    ];
-    for (number, (place, input, title, reveal)) in fields.iter().enumerate() {
-        input_field(f, *place, &masked(&input.value, *reveal), title, app.active_input == number);
+    let second_row = if app.sync_passphrase_from_entry {
+        vec![rows[1]]
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[1])
+            .to_vec()
+    };
+
+    render_input_field(
+        f,
+        rows[0],
+        &app.app_name_input,
+        "File, in a folder that your computers share",
+        app.active_input == 0,
+        true,
+    );
+    if app.sync_passphrase_from_entry {
+        render_input_field(
+            f,
+            second_row[0],
+            &app.password_input,
+            "Vault entry holding the passphrase (F6: type passphrase instead)",
+            app.active_input == 1,
+            true,
+        );
+    } else {
+        render_input_field(
+            f,
+            second_row[0],
+            &app.password_input,
+            "Its passphrase (F2: show/hide | F6: use vault entry)",
+            app.active_input == 1,
+            app.reveal,
+        );
+        render_input_field(
+            f,
+            second_row[1],
+            &app.current_master_input,
+            "The same again, if the file is new",
+            app.active_input == 2,
+            app.reveal,
+        );
     }
 
     if app.synced.is_empty() {
         let info = Paragraph::new(
             "What is new or changed on each side goes to the other, and what was deleted on one goes to the trash of \
-             the other. The file is encrypted with the passphrase, which is the same on all your computers. F5 only says what it would do.",
+             the other. The file is encrypted with the passphrase, which is the same on all your computers. \
+             F5 only says what it would do; F6 switches between typing a passphrase and reading it from a vault entry.",
         )
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Info"))
@@ -150,9 +207,6 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         let list = List::new(items).block(Block::default().borders(Borders::ALL).title("What it did (↑↓)"));
         render_scrolling(f, rows[2], list, app.selected_line, app);
     }
-
-    let (place, input, _, reveal) = fields[app.active_input.min(2)];
-    put_cursor_in(f, place, input, reveal);
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub use event::{Event, EventHandler};
 pub use pick::{pick, Ending};
 
 use crossterm::{
+    event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -22,7 +23,7 @@ use std::io;
 /// screen, with the cursor visible. Safe to call more than once.
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
 /// Restores the terminal when the interface ends, however it ends: normally, through an
@@ -58,7 +59,7 @@ pub fn run_tui() -> io::Result<()> {
     enable_raw_mode()?;
     let _guard = TerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -95,8 +96,10 @@ fn run_app(
     loop {
         terminal.draw(|f| ui_render::render(f, app))?;
 
-        if let Some(Event::Key(key)) = event_handler.next()? {
-            app.handle_key(key)?;
+        match event_handler.next()? {
+            Some(Event::Key(key)) => app.handle_key(key)?,
+            Some(Event::Paste(text)) => app.handle_paste(&text),
+            _ => {}
         }
         app.tick();
 

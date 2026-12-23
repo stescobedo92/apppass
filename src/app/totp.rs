@@ -130,6 +130,12 @@ impl Totp {
         ))
     }
 
+    /// How many seconds each code lasts.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn period(&self) -> u64 {
+        self.period
+    }
+
     /// The code at a moment, in seconds since the Unix epoch.
     pub fn code_at(&self, now: u64) -> Code {
         let message = (now / self.period).to_be_bytes();
@@ -273,6 +279,12 @@ pub fn code_of(name: &str) -> AppResult<Code> {
     let record = record_for(name)?;
     let link = link_of(&record)?.ok_or_else(|| has_none(name))?;
     Ok(Totp::parse(&link)?.code_at(crate::app::keyring::now()))
+}
+
+/// The parsed TOTP configuration of `record`, if it has one.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn of_record(record: &index::Record) -> AppResult<Option<Totp>> {
+    link_of(record)?.map(|link| Totp::parse(&link)).transpose()
 }
 
 /// The link with the seed of an entry, to export it. `None` if it has none.

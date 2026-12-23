@@ -106,6 +106,22 @@ pub fn last_copied() -> Option<String> {
     COPIED.with(|copied| copied.borrow().clone())
 }
 
+/// Empties the clipboard immediately.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn clear_now() -> AppResult<()> {
+    #[cfg(not(test))]
+    {
+        let mut clipboard = backend::open().map_err(AppError::Clipboard)?;
+        clipboard.clear();
+        Ok(())
+    }
+    #[cfg(test)]
+    {
+        COPIED.with(|copied| *copied.borrow_mut() = None);
+        Ok(())
+    }
+}
+
 /// Keeps the helper running after this process has ended and its terminal has closed.
 #[cfg(not(test))]
 pub fn detach(command: &mut std::process::Command) {

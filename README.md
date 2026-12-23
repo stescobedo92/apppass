@@ -1397,49 +1397,41 @@ Launch the interactive terminal user interface (requires `tui` feature):
 $ ./apppass --ui
 ```
 
-The TUI provides a menu-driven interface with keyboard navigation:
-- **↑↓**, **PgUp**, **PgDn**, **Home**, **End**: Move through a menu or a list, however long
-- **/**: Search the list as you type, in names, user names, addresses, tags and notes
-- **Enter**: Select option
-- **Tab**: Switch between input fields
-- **Esc**: Go back / Cancel (in a list, it clears the search first)
-- **q**: Quit
-- **l**: Lock the vault now, if it has a master password
-- **c**: Copy the selected password to the clipboard (in the list and in the view screen)
-- **s**: Show or hide the password in the view screen
-- **e**, **h**: Edit the details of an open entry, or see its previous passwords
-- **t**, **k**: Copy the current one-time code of an open entry, or keep the key that a site gives for them
-- **f**: The [other secrets](#other-secrets) of an open entry: see, copy, add, change and destroy them
-- **n**, **o**: Give an open entry another name, or open its page in the browser
-- **F2**: Show or hide a password while typing it
-- **F3**, **F4**: In the create screen, use symbols and leave out look-alike characters
-- **F3**, **F6**: In the unlock screen, use [Windows Hello](#windows-hello) if it was set up, or go to another vault
+The TUI provides a keyboard-driven interface with live timers, split-pane metadata previews, and contextual help (`?` or `F1`):
+- **↑↓** / **j k**, **PgUp**, **PgDn**, **Home**, **End**: Move through any menu or list
+- **/**: Live search (with fuzzy suggestions for typos) across names, user names, addresses, tags and notes
+- **f**, **s** (in the password list): Cycle quick filters (All, Due, 2FA, Temporary, Generated, Custom) and sort order
+- **Enter**: Select option or open entry details with live 2FA countdown
+- **Tab** / **BackTab**: Switch between input fields (with `Ctrl+W`/`Ctrl+U`/`Ctrl+A`/`Ctrl+E` editing and bracketed paste)
+- **Esc**: Go back / Cancel (in a list, clears search or filter first)
+- **q**: Quit from the main menu, or show QR code (including Wi-Fi QR) from an open entry or secret
+- **l**: Lock the vault immediately from the menu, or start Guided Sign-In from the list/view
+- **c**, **u**, **t**: Copy the password, user name, or live one-time code (`Ctrl+L` clears the clipboard immediately)
+- **a**, **g**, **p**, **d**: Create an entry (`a`), regenerate (`g`), set custom password (`p`), or delete (`d`) directly
+- **e**, **n**, **m**, **o**: Edit details (with multi-line notes), rename, move/copy to another vault, or open its web page
+- **f**, **k**, **h**, **S**: Manage other secrets, 2FA seed, password history, or Ed25519 SSH keys
+- **F2**: Show or hide a password/passphrase while typing
+- **F3**, **F4**, **F5** (in Create / Generator): Toggle symbols, exclude look-alike characters, or switch mode
+- **F3**, **F6**, **F7** (in Unlock): Use [Windows Hello](#windows-hello), switch vaults, or recover with a recovery code
 
-Passwords stay masked until you ask to see them. Lists hold only names: a password is read from
-the credential store at the moment you view, copy or edit it, and forgotten when you leave that
-screen. A newly generated password is copied to the clipboard instead of being displayed.
+Passwords stay masked until you ask to see them. Lists and split-pane previews hold only metadata: a
+password is read from the credential store at the moment you view, copy or edit it, and forgotten when
+you leave that screen or when auto-lock triggers.
 
 Features available in TUI:
-- Create auto-generated or custom passwords
-- List, search and view all passwords, with what is recorded about each
-- Update auto-generated passwords (regenerates new password)
-- Update custom passwords (edit password manually)
-- Delete passwords, and restore them from the trash
-- See the previous passwords of an entry and roll back to one
-- Generate temporary and memorizable passwords
-- Export (plain or encrypted) and import passwords
-- Configure default password length
-- Configure the auto-lock idle time
-- Set, change or remove the master password; with one, the interface starts locked
-- Audit the passwords and open the ones that should be changed; `l` looks for them in the leaks too, once
-  you agree
-- Synchronise with a file, and see before what it would do
-- Go to another vault, or create one
-- Keep other secrets and the key of the one-time codes of an entry, and rename it
-- Set how often a password should be changed, with the rest of the details
+- Unified entry creation (auto-generated, custom with live strength meter, memorizable Diceware, temporary) with optional details
+- Scratchpad generator for creating and copying passwords or passphrases without saving them
+- Split-pane password list with live badges (`[2FA]`, `[SSH]`, `[temp]`, rotation reminders), filters, sorting and guided sign-in
+- Live TOTP (2FA) countdown progress bar, QR codes (including Wi-Fi networks), and Ed25519 SSH key management
+- Full entry lifecycle from one place: regenerate, set custom password, rename, edit multi-line notes, history/rollback, move/copy across vaults, and trash/restore
+- Import (with `F5` dry-run preview and `F6` conflict policy) and Export (plain or encrypted)
+- Settings & Automatic Backups screen managing all 11 settings and instant encrypted backups
+- Security Hub: master password, 30-character recovery codes (creation and locked-vault recovery), Windows Hello, and Vault Doctor (diagnose, repair, adopt)
+- Audit passwords (weak, reused, old with adjustable threshold, quick regenerate, and non-blocking leak check)
+- Synchronise with a file (`F5` dry-run, `F6` read passphrase from a vault entry)
+- Switch, create, and delete vaults
 
-What the menu does not have is done with commands: moving entries between vaults, destroying a vault, copies,
-the recovery code, setting up Windows Hello, and everything about Git, SSH and running programs.
+What remains CLI-only is shell integration (`completions`, `man`, `run`, `git-credential`, `ssh-agent`, and background `unlock` sessions).
 
 ---
 

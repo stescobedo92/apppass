@@ -3,6 +3,7 @@
 use super::{App, Mode, Pending};
 use crate::app::audit::audit;
 use crate::app::display::printable;
+use crate::app::error::AppResult;
 use crate::app::keyring::now;
 use crate::app::leaks;
 use crate::ui::ui_render::{render_scrolling, wrapped};
@@ -15,13 +16,16 @@ use ratatui::{
     Frame,
 };
 use std::io;
+use std::sync::mpsc::Receiver;
 
 /// From how many days on a password is old: what `apppass audit` takes if it is not told.
-const OLD_DAYS: u32 = 365;
+pub(super) const OLD_DAYS: u32 = 365;
+const AGE_PRESETS: [u32; 5] = [30, 90, 180, 365, 730];
 
 impl App {
     pub(super) fn open_audit(&mut self) {
         self.audited = None;
+        self.audit_leaks_rx = None;
         self.selected_line = 0;
         self.mode = Mode::Audit;
         self.look_at_the_passwords(false);
@@ -30,7 +34,7 @@ impl App {
     /// Audits the passwords, and looks for them in the leaks if `leaked`. If it cannot be done,
     /// what was known stays.
     pub(super) fn look_at_the_passwords(&mut self, leaked: bool) {
-        self.status_message = match audit(OLD_DAYS, now(), leaked.then_some(&leaks::times_seen)) {
+        self.status_message = match audit(self.audit_old_days, now(), leaked.then_some(&leaks::times_seen)) {
             Ok(found) => {
                 self.selected_line = self.selected_line.min(found.findings.len().saturating_sub(1));
                 self.audited = Some(found);
@@ -40,33 +44,119 @@ impl App {
         };
     }
 
+    #[cfg(not(test))]
+    pub(super) fn start_leak_check(&mut self) {
+        let entries = match crate::app::keyring::records_with_passwords() {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.status_message = format!("✗ Error: {e}");
+                return;
+            }
+        };
+        let passwords: Vec<zeroize::Zeroizing<String>> = entries
+            .into_iter()
+            .filter(|(record, _)| record.kind != crate::app::index::Kind::Temporary)
+            .filter_map(|(_, pw)| pw.map(zeroize::Zeroizing::new))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = passwords.iter().map(|p| p.as_str()).collect();
+            let result = leaks::times_seen(&refs);
+            let _ = tx.send(result);
+        });
+        self.audit_leaks_rx = Some(rx);
+        self.status_message = "Checking Have I Been Pwned... (Esc cancels)".to_string();
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_leak_check(&mut self) {
+        self.look_at_the_passwords(true);
+    }
+
+    pub(super) fn poll_audit_leaks(&mut self) {
+        let result: Option<AppResult<Vec<u64>>> = match &self.audit_leaks_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.audit_leaks_rx = None;
+                    self.status_message = "✗ Leak check stopped unexpectedly".to_string();
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(counts) = result {
+            self.audit_leaks_rx = None;
+            match counts {
+                Ok(counts) => {
+                    let provider = |_: &[&str]| Ok(counts.clone());
+                    self.status_message = match audit(self.audit_old_days, now(), Some(&provider)) {
+                        Ok(found) => {
+                            self.selected_line = self.selected_line.min(found.findings.len().saturating_sub(1));
+                            self.audited = Some(found);
+                            "✓ The leaks were looked at too".to_string()
+                        }
+                        Err(e) => format!("✗ Error: {e}"),
+                    };
+                }
+                Err(e) => self.status_message = format!("✗ Error: {e}"),
+            }
+        }
+    }
+
     pub(super) fn handle_audit_key(&mut self, key: KeyEvent) -> io::Result<()> {
         let findings = self.audited.as_ref().map_or(&[][..], |found| &found.findings);
         match key.code {
             KeyCode::Esc => {
+                self.audit_leaks_rx = None;
                 self.audited = None;
                 self.status_message.clear();
                 self.mode = Mode::Menu;
             }
-            KeyCode::Up => self.selected_line = self.selected_line.saturating_sub(1),
-            KeyCode::Down if self.selected_line + 1 < findings.len() => self.selected_line += 1,
+            KeyCode::Up | KeyCode::Char('k') => self.selected_line = self.selected_line.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') if self.selected_line + 1 < findings.len() => self.selected_line += 1,
             KeyCode::Enter => {
                 if let Some(name) = findings.get(self.selected_line).map(|finding| finding.name.clone()) {
                     self.view(&name, Mode::Audit);
                 }
             }
-            KeyCode::Char('l') => self.ask(Pending::LookForLeaks),
+            KeyCode::Char('g') => {
+                if let Some(name) = findings.get(self.selected_line).map(|finding| finding.name.clone()) {
+                    self.ask(Pending::Regenerate { from: name.clone(), to: name });
+                }
+            }
+            KeyCode::Char('[' | '-') => {
+                if let Some(prev) = AGE_PRESETS.iter().rev().find(|d| **d < self.audit_old_days) {
+                    self.audit_old_days = *prev;
+                    self.look_at_the_passwords(false);
+                }
+            }
+            KeyCode::Char(']' | '+' | '=') => {
+                if let Some(next) = AGE_PRESETS.iter().find(|d| **d > self.audit_old_days) {
+                    self.audit_old_days = *next;
+                    self.look_at_the_passwords(false);
+                }
+            }
+            KeyCode::Char('l') if self.audit_leaks_rx.is_none() => self.ask(Pending::LookForLeaks),
             _ => {}
         }
         Ok(())
     }
 }
 
+pub type LeaksReceiver = Receiver<AppResult<Vec<u64>>>;
+
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let Some(found) = &app.audited else {
         return;
     };
-    let mut title = format!("Audit: {} of {} passwords should be changed", found.findings.len(), found.checked);
+    let mut title = format!(
+        "Audit: {} of {} passwords should be changed (old >= {}d, [ / ] adjusts)",
+        found.findings.len(),
+        found.checked,
+        app.audit_old_days
+    );
     if found.of_unknown_age > 0 {
         title.push_str(&format!(" ({} of unknown age)", found.of_unknown_age));
     }
