@@ -19,7 +19,7 @@ Without a master password, OS credential store protections apply directly to ent
 |---|---|
 | Key Derivation | **Argon2id** with random per-vault salt (`zeroize`-backed memory) |
 | Record & Secret Encryption | **XChaCha20-Poly1305** authenticated encryption (`AEAD`) |
-| Encrypted Scope | Passwords, history versions, trash, extra secrets, settings, **and** all index metadata (entry names, usernames, URLs, tags, notes) |
+| Encrypted Scope | Passwords, history versions, trash, extra secrets, settings, **and** what is recorded about each entry (usernames, URLs, tags, notes, dates). **Entry names are not hidden**: they are the labels of the entries in the OS credential store |
 | Recovery Key | 150-bit entropy (30 Crockford Base32 chars without ambiguous `I/L/O/U`) wrapping the vault key for paper backup (`master-password recover`) |
 | Biometrics (Windows) | Hardware-backed **Windows Hello** (`master-password biometric`) stores no master password plaintext in config |
 | Sync & Export Envelopes | Standalone Argon2id + XChaCha20-Poly1305 authenticated file envelope (`apppass export --encrypt`, `apppass sync`, `apppass backup`) |

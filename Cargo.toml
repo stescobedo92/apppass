@@ -8,11 +8,15 @@ rust-version = "1.89"
 authors = ["Sergio Triana Escobedo <stescobedo.31@gmail.com>"]
 # The same licence as the LICENSE file. Keep the package manifests under packaging/ in step.
 license = "GPL-3.0-only"
-description = "Generate secure passwords for your applications."
+description = "A password manager for the terminal that keeps your passwords in the credential store of your system, with one-time codes, SSH keys, sync and an interactive interface."
+homepage = "https://stescobedo92.github.io/apppass/"
 repository = "https://github.com/stescobedo92/apppass"
 keywords = ["cli", "password", "password-generator", "keyring", "tui"]
 readme = "README.md"
 categories = ["command-line-utilities"]
+# What building and testing the crate does not need: the documentation site, which is mostly
+# screenshots, and the workflows.
+exclude = ["/docs", "/.github"]
 
 [features]
 default = ["console", "tui"]

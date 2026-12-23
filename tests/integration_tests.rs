@@ -1682,6 +1682,9 @@ fn every_process_that_apppass_starts_is_started_without_the_master_password() {
             continue; // `Command` there is the description of the command line
         }
         let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        // Neither an example in the documentation starts anything nor a comment keeps it from it.
+        let code: Vec<_> = code.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        let code = code.join("\n");
         let starts = code.matches("Command::new(").count();
         let kept = code.matches("lock::keep_from(&mut command)").count();
         assert_eq!(starts, kept, "{name} starts {starts} processes and keeps the master password from {kept}");

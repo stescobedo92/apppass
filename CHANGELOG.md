@@ -54,6 +54,12 @@
   with everything they have.
 - Reminders to change a password: `apppass edit bank --rotate-every 90d`. It is said in the list and
   when the password is used, and `apppass list --due` lists the ones it is time to change.
+- The interactive interface also has the guided sign-in, SSH keys, QR codes, all the settings, copies of
+  the vault, the recovery code, a generator that saves nothing, and moving entries to another vault. The
+  list has filters and shows what is recorded about the selected entry, and `?` says which keys there are.
+- A [documentation site](https://stescobedo92.github.io/apppass/), and a page on
+  [docs.rs](https://docs.rs/apppass) with every command, the exit codes, the environment variables and
+  what protects your passwords.
 
 A vault that has other secrets, one-time codes or reminders cannot be opened by apppass 2.0, which says so
 instead of losing what it does not know. One that has none still can.

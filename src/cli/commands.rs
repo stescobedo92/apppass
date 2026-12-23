@@ -736,6 +736,27 @@ mod tests {
         command().debug_assert();
     }
 
+    /// The page of the crate on docs.rs is written by hand: this is what keeps it complete.
+    #[test]
+    fn the_page_of_the_crate_has_every_command_and_every_exit_code() {
+        let page: String = include_str!("../lib.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("//!"))
+            .map(|line| format!("{}\n", line.trim()))
+            .collect();
+
+        for command in command().get_subcommands() {
+            let name = command.get_name();
+            assert!(page.contains(&format!("| `{name}")), "the page does not say what `apppass {name}` does");
+        }
+        let help = args::command().get_after_help().unwrap().to_string();
+        let codes: Vec<_> = help.lines().filter_map(|line| line.trim().split_once("  ")).collect();
+        assert_eq!(codes.len(), 9, "{help}");
+        for (code, _) in codes {
+            assert!(page.contains(&format!("\n| {code} |")), "the page does not say what exit code {code} is");
+        }
+    }
+
     /// What `typed` stands for.
     fn options_for(typed: &[&str]) -> Vec<String> {
         let matches = command().try_get_matches_from([&["apppass"], typed].concat()).unwrap();
