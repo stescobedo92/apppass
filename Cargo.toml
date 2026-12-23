@@ -48,7 +48,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # two of each in the program.
 hmac = "0.12"
 sha1 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # QR codes: the one that a page shows to set up its one-time codes, from a picture of it, and a
 # password for a phone to read. PNG is what every system saves a screenshot as.
